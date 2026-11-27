@@ -12,8 +12,8 @@
 
 | 项 | 值 |
 | --- | --- |
-| 扫描范围 | `src/**` 全部源文件 **327** 个（`.css` **45** 个，其中 `*.module.css` **38** 个；其余 `.ts / .tsx / .html` 共 **282** 个） |
-| 口径拆分 | 45 `.css` + 225 `.ts` + 56 `.tsx` + 1 `.html` = 327 |
+| 扫描范围 | `src/**` 全部源文件 **332** 个（`.css` **45** 个，其中 `*.module.css` **38** 个；其余 `.ts / .tsx / .html` 共 **287** 个） |
+| 口径拆分 | 45 `.css` + 228 `.ts` + 58 `.tsx` + 1 `.html` = 332 |
 | 命中总数 | **355** 处，分布在 **39** 个文件 |
 | 运行时下限 | WebView **83**（Chromium 83）。**首支持 ≤ 83 的特性一律记「无风险」，与有没有兜底无关** |
 | 构建期因素 | `rspack.config.ts` 用 `builtin:lightningcss-loader`，`targets` 取自 `package.json` 的 `browserslist`（强制含 `chrome >= 83`）。**已被构建期翻译掉的写法不算运行时假设** |
@@ -77,10 +77,10 @@
 | `components/settings/AppUpdateField.module.css:24` | `@supports (max-height: 100dvh)`，块外 `:21` 有 `min(70vh, calc(…, 100vh) - 32px)` | 2 | 低 | 已有兜底 |
 | `components/settings/AppUpdateField.module.css:37` | 同上，`@media (max-height: 760px)` 内的孪生块，块外 `:33` | 2 | 低 | 已有兜底 |
 | `components/settings/OursServices.module.css:50` | `@supports (max-height: 100dvh)`，块外 `:49` 有 `vh` 基座 | 2 | 低 | 已有兜底 |
-| `components/settings/OursServices.module.css:256` | 同上（原 `:243`，代码位移后行号变了），块外有 `vh` 基座 | 2 | 低 | 已有兜底 |
-| `components/settings/Settings.module.css:804` | `.deleteConfirm`（原 `:781`），块外有 `vh` 基座 | 2 | 低 | 已有兜底 |
-| `components/settings/Settings.module.css:842` | `.feedbackDialog`（原 `:819`），块外有 `vh` 基座 | 2 | 低 | 已有兜底 |
-| `components/settings/Settings.module.css:861` | `.feedbackMain`（原 `:838`），块外有 `vh` 基座 | 2 | 低 | 已有兜底 |
+| `components/settings/OursServices.module.css:245` | 同上（原 `:243`，代码位移后行号变了），块外有 `vh` 基座 | 2 | 低 | 已有兜底 |
+| `components/settings/Settings.module.css:907` | `.deleteConfirm`（原 `:781`），块外有 `vh` 基座 | 2 | 低 | 已有兜底 |
+| `components/settings/Settings.module.css:945` | `.feedbackDialog`（原 `:819`），块外有 `vh` 基座 | 2 | 低 | 已有兜底 |
+| `components/settings/Settings.module.css:964` | `.feedbackMain`（原 `:838`），块外有 `vh` 基座 | 2 | 低 | 已有兜底 |
 
 ### 2.2 `:has()`（原 16 处，现 0 处 —— #213 已修复）
 
@@ -182,7 +182,7 @@
 | `components/markdown/markdown.css:370` | `.md-code-block-switch { display:flex; gap:4px }`，文件不是 CSS Module、原先不在 `check:gap` 扫描范围 | 2 | 低 | **#217 已补**：裸写 `html[data-flex-gap-fallback]` 兜底块（` :global()` 在非 module 文件里非法），扫描范围同时扩到全部 `.css` |
 | `components/messages/ReplyArea.module.css:224` | `.toolBody { display:flex; flex-wrap:wrap; row-gap:6px }`，原先被 `flex-wrap` 排除规则放过 | 2 | 低 | **#217 已补**：`margin-bottom: 6px`；排除规则改为「交叉轴 gap 只在**不换行**时才不需要兜底」 |
 | `components/messages/AssistantMessage.module.css:21,27` | `.waiting { display:flex; flex-wrap:wrap; column-gap:6px; row-gap:2px }`（#328 等待提示可能出现第二行） | 2 | 低 | **#328 已补**：`margin-right: 6px` + `margin-bottom: 2px`，由 `pnpm run check:gap` 生成 |
-| `components/settings/PaymentTrailDialog.module.css:71,113` | `.tabs { display:flex; flex-wrap:wrap; gap:6px }`（#326 状态筛选页签）与 `.moreError { display:flex; flex-wrap:wrap; gap:8px }`（#326 加载更多失败行） | 2 | 低 | **#326 已补**：两处都生成 `html[data-flex-gap-fallback]` 兜底块（`.tabs` 用 `margin-right/bottom: 6px`，`.moreError` 用 `margin-right/bottom: 8px`），`pnpm run check:gap` 报「已兜底 121 条」 |
+| `components/settings/PaymentTrailDialog.module.css:71,107` | `.tabs { display:flex; flex-wrap:wrap; gap:6px }`（#326 状态筛选页签）与 `.moreError { display:flex; flex-wrap:wrap; gap:8px }`（#326 加载更多失败行） | 2 | 低 | **#326 已补**：两处都生成 `html[data-flex-gap-fallback]` 兜底块（`.tabs` 用 `margin-right/bottom: 6px`，`.moreError` 用 `margin-right/bottom: 8px`），`pnpm run check:gap` 报「已兜底 121 条」 |
 
 > 口径（#217 之后统一）：`pnpm run check:gap` 报「扫描 **45** 个 CSS 文件（其中 **38** 个 CSS Module）：已兜底 **121** 条，跳过 **3** 条」。45 = `find src -name '*.css' | wc -l`；3 条跳过 = #159 的 `Settings.module.css:.backgroundRow` 1 条 + 非 flex 容器 2 条。原先的两种口径（38 module / 109 处 vs 含非 module 的 109 处）已合并成同一个口径。
 
@@ -202,16 +202,16 @@
 | `components/search/SearchPanel.module.css:60` | `inset: 0` | 2 | 低 | 已有兜底（构建期翻译） |
 | `components/session/SessionView.module.css:3` | `inset: 0` | 2 | 低 | 已有兜底（构建期翻译） |
 | `components/session/Welcome.module.css:3` | `inset: 0` | 2 | 低 | 已有兜底（构建期翻译） |
-| `components/sider/Sider.module.css:282` | `inset: 0` | 2 | 低 | 已有兜底（构建期翻译） |
+| `components/sider/Sider.module.css:343` | `inset: 0` | 2 | 低 | 已有兜底（构建期翻译） |
 
 ### 2.8 无风险特性（首支持 ≤ Chromium 83）
 
 | 文件:行 | 假设内容 | 类别 | 风险 | 处置 |
 | --- | --- | --- | --- | --- |
-| `components/base/Toast.module.css:9`<br>`components/markdown/markdown.css:184,195`<br>`components/messages/MessageFile.module.css:88`<br>`components/session/Welcome.module.css:43`<br>`components/settings/AppUpdateField.module.css:21,26,33,40`<br>`components/settings/PaymentRecords.module.css:4,5`<br>`components/settings/PaymentTrailDialog.module.css:4,5`<br>`components/settings/PurchaseRecordsDialog.module.css:6,7`<br>`components/settings/Settings.module.css:204,209,344,846,860,862` | CSS `min()` / `max()`（21 处） | 2 | 低 | 无需探测（79 ≤ 83） |
-| `app/global.css:52`<br>`components/base/Select.module.css:82`<br>`components/chatInput/ChatInput.module.css:193`<br>`components/messages/MessageList.module.css:42`<br>`components/settings/AppUpdateField.module.css:59`<br>`components/settings/Settings.module.css:866` | `overscroll-behavior[-y]`（6 处） | 2 | 低 | 无需探测（63 ≤ 83） |
-| `components/base/Toast.module.css:3`<br>`components/session/SessionView.module.css:68`<br>`components/session/Welcome.module.css:152`<br>`components/settings/Settings.module.css:689,846` | `env(safe-area-inset-*)`（5 处） | 2 | 低 | 无需探测（69 ≤ 83）；缺省值一致性见 §5 |
-| `components/messages/AssistantMessage.module.css:152,180`<br>`components/session/MobileHeader.module.css:29`<br>`components/settings/AppUpdateField.module.css:57`<br>`components/settings/Settings.module.css:875` | `touch-action`（5 处） | 2 | 低 | 无需探测（36 ≤ 83）；#347 / #353 给折叠区开关补了第 5 处 |
+| `components/base/Toast.module.css:9`<br>`components/markdown/markdown.css:184,195`<br>`components/messages/MessageFile.module.css:88`<br>`components/session/Welcome.module.css:43`<br>`components/settings/AppUpdateField.module.css:21,26,33,40`<br>`components/settings/PaymentRecords.module.css:4,5`<br>`components/settings/PaymentTrailDialog.module.css:4,5`<br>`components/settings/PurchaseRecordsDialog.module.css:6,7`<br>`components/settings/Settings.module.css:204,209,344,949,963,965` | CSS `min()` / `max()`（21 处） | 2 | 低 | 无需探测（79 ≤ 83） |
+| `app/global.css:52`<br>`components/base/Select.module.css:82`<br>`components/chatInput/ChatInput.module.css:193`<br>`components/messages/MessageList.module.css:42`<br>`components/settings/AppUpdateField.module.css:59`<br>`components/settings/Settings.module.css:969` | `overscroll-behavior[-y]`（6 处） | 2 | 低 | 无需探测（63 ≤ 83） |
+| `components/base/Toast.module.css:3`<br>`components/session/SessionView.module.css:68`<br>`components/session/Welcome.module.css:152`<br>`components/settings/Settings.module.css:699,949` | `env(safe-area-inset-*)`（5 处） | 2 | 低 | 无需探测（69 ≤ 83）；缺省值一致性见 §5 |
+| `components/messages/AssistantMessage.module.css:152,180`<br>`components/session/MobileHeader.module.css:29`<br>`components/settings/AppUpdateField.module.css:57`<br>`components/settings/Settings.module.css:968` | `touch-action`（5 处） | 2 | 低 | 无需探测（36 ≤ 83）；#347 / #353 给折叠区开关补了第 5 处 |
 | `components/base/Modal.module.css:25`<br>`components/chatInput/DragMask.module.css:12` | `backdrop-filter`（2 处；`DragMask.module.css:11` 另有 `-webkit-backdrop-filter` 前缀版） | 2 | 低 | 无需探测（76 ≤ 83） |
 | `components/base/Modal.module.css:95` | `:where(.content)[data-motion-state='closed']` | 2 | 低 | 可接受降级（88 > 83，只丢收起动画） |
 | 22 个文件 / 141 行 | 嵌套 `&`（`:hover` / `&.x` / `&[aria-…]`），逐文件行号见附录 A | 2 | 低 | 已有兜底（构建期 lightningcss 展开） |
@@ -250,13 +250,13 @@
 
 盘点过程中被 grep 出来、经核对**不属于** CSS 特性假设的，一并记下来，避免下一轮重复怀疑：
 
-- `src/services/chat/history/urlImport.ts:813` 的 `clamp(...)` 是 TypeScript 里的数值函数，不是 CSS `clamp()`。
+- `src/services/chat/history/urlImport.ts:822` 的 `clamp(...)` 是 TypeScript 里的数值函数，不是 CSS `clamp()`。
 - `src/services/uploadExts.ts:747` 的 `'svh'` 是文件扩展名白名单里的一项，不是 `svh` 长度单位。
 - `src/index.html` **没有任何 CSS**：它只有 ES5 时代的启动守卫（`Promise` / `fetch` / `ResizeObserver` / `CSS.escape` / `Intl.DisplayNames` 等 API 探测 + 12 秒启动超时），属于类别 1 的范围。
 - 仓库根的 `index.html`（APK 下载落地页，不进打包）`:12` 有一处 `env(safe-area-inset-bottom)`，**没有 `0px` 缺省值**。该页在外部浏览器里打开，不跑在 WebView 83 上，且 `env()` 首支持 Chromium 69，**无风险**。
-- `env(safe-area-inset-*)` 的缺省值写法不一致：`Settings.module.css:846` 写了 `, 0px`，而 `Toast.module.css:3`、`SessionView.module.css:68`、`Welcome.module.css:152`、`Settings.module.css:689` 与根 `src/index.html`（那里根本没有 `env()` 用法）都没写。`env()` 的缺省值不写时按 `0px` 处理，**不构成缺陷**，仅记录为一致性备注。
+- `env(safe-area-inset-*)` 的缺省值写法不一致：`Settings.module.css:949` 写了 `, 0px`，而 `Toast.module.css:3`、`SessionView.module.css:68`、`Welcome.module.css:152`、`Settings.module.css:699` 与根 `src/index.html`（那里根本没有 `env()` 用法）都没写。`env()` 的缺省值不写时按 `0px` 处理，**不构成缺陷**，仅记录为一致性备注。
 - `src/app/theme.ts:6,26,27,58`、`src/components/messages/ReadingBars.tsx:104,106`、`src/utils/usePresence.ts:18` 用 `matchMedia` 做媒体查询判断 —— 探的是**媒体查询结果**而不是 CSS 特性支持度，不属于本类。
-- `src/services/diagnostics/collector.ts:689` 的注释与 `:718` 的 `getComputedStyle(...).display` 用于诊断事实收集（判断元素是否可见），同一文件内有布局盒实测，判定为正确姿态。
+- `src/services/diagnostics/collector.ts:694` 的注释与 `:723` 的 `getComputedStyle(...).display` 用于诊断事实收集（判断元素是否可见），同一文件内有布局盒实测，判定为正确姿态。
 - **`CSS.supports` 现在藏在包装函数后面**：#212 统一能力探测后，`src/utils/capabilities.ts:107-114` 的 `cssSupports()` 先取 `host.CSS` 再以绑定形式调用 `css.supports(property, value)`，字面量不是 `CSS.supports(`，静态扫描抓不到（`collector.ts:465` 就是这样间接调用的）。记为探测盲区，见 §6 第 2 条。
 
 ## 6. 未测边界
@@ -288,10 +288,10 @@ components/search/SearchPanel.module.css: 51
 components/search/SiteLogo.module.css: 47
 components/session/MobileHeader.module.css: 31, 40, 44, 50
 components/session/Welcome.module.css: 76, 81, 91, 95
-components/settings/OursServices.module.css: 76, 167, 171, 180, 184, 229, 233, 237, 263
-components/settings/Settings.module.css: 49, 58, 60, 63, 72, 76, 101, 249, 254, 256, 259, 265, 269, 432, 581, 597, 620, 660, 686, 690, 791, 795, 921, 925, 929, 949, 1008, 1012, 1041, 1117, 1286, 1290, 1321, 1325, 1332, 1336
+components/settings/OursServices.module.css: 76, 167, 171, 180, 184, 218, 222, 226, 252
+components/settings/Settings.module.css: 49, 58, 60, 63, 72, 76, 101, 249, 254, 256, 259, 265, 269, 432, 581, 597, 620, 660, 686, 690, 791, 795, 1014, 1018, 1022, 1042, 1101, 1105, 1134, 1210, 1379, 1383, 1414, 1418, 1425, 1429
 components/sider/SessionItem.module.css: 15, 19, 28, 31, 33
-components/sider/Sider.module.css: 63, 68, 108, 149, 153, 157, 166, 170
+components/sider/Sider.module.css: 63, 68, 169, 210, 214, 218, 227, 231
 ```
 
 ## 附录 B：复现方式
@@ -335,3 +335,4 @@ node --test tests/unit/css-assumption-audit.test.mjs
 
 - 复核（2026-11-27，P3 合入后 `integration/p3` @ `e8613657`）：只动了扫描范围——306 → **313** 个源文件（其余 `.ts / .tsx / .html` 261 → **268**，`.css` 仍是 45 个、`*.module.css` 38）；`§0` 的「口径拆分」一行同步为 45 + 211 + 56 + 1 = 313。命中总数仍是 **355 处 / 39 个文件**，逐特性表、合计行（已兜底 310 / 无风险 39 / 可接受降级 1 / 真实缺陷 5 / 假阳性 0）与 §2 明细的 `文件:行` 复算无变化。
 - 复核（2026-11-27，WP W5-7 `docs/capabilities/*` 终态重算，基线 `integration/p3` @ `0f6ff34`）：Wave 4 / Wave 5 十四个分支合入后只动了扫描范围 —— 313 → **327** 个源文件（其余 `.ts / .tsx / .html` 268 → **282**；`.css` 仍是 45 个、`*.module.css` 38）；`§0` 的「口径拆分」同步为 45 + 225 + 56 + 1 = 327。命中总数仍是 **355 处 / 39 个文件**，逐特性表、合计行（已兜底 310 / 无风险 39 / 可接受降级 1 / 真实缺陷 5 / 假阳性 0）与 §2 明细的 `文件:行` 复算无变化（本轮新增的 `src/**` 文件全是 `.ts`，一处 CSS 特性都没有）。
+- 复核（2026-11-27，W6-DOC 按 `d35285cc` 终态重算，基线 `integration/p3` @ `d35285cc`）：W6-A/B/C 合入后新增 5 个源文件（3 个 `.ts` + 2 个 `.tsx`），其中**没有一个是 `.css`**，所以只动了扫描范围 —— 327 → **332** 个源文件（其余 `.ts / .tsx / .html` 282 → **287**；`.css` 仍是 45 个、`*.module.css` 38）；`§0` 的「口径拆分」同步为 45 + 228 + 58 + 1 = 332。**命中总数仍是 355 处 / 39 个文件**，§1 逐特性表与合计行（已兜底 310 / 无风险 39 / 可接受降级 1 / 真实缺陷 5 / 假阳性 0）均未变。**但 §2 明细里有 12 处行号早已落后于代码**（`Settings.module.css` 10 处、`OursServices.module.css` 1 处、`Sider.module.css` 1 处、`PaymentTrailDialog.module.css` 1 处 —— 前两者是更早几轮加代码时下移的，`check:gap` 口径不受影响）：本轮按实跑命中清单逐条改正（`OursServices:256` → **`:245`**、`Settings:804/842/861` → **`:907/945/964`**、`PaymentTrailDialog:113` → **`:107`**、`Sider:282` → **`:343`**、`Settings` 的 `min()/max()` `846/860/862` → **`949/963/965`**、`overscroll-behavior:866` → **`:969`**、`env() 689/846` → **`699/949`**、`touch-action:875` → **`:968`**），§5 的 3 处散文行号（`urlImport.ts:813` → `:822`、`collector.ts:689/:718` → `:694/:723`）一并校正；附录 A 的 3 个文件行号按复算重生成（`OursServices` / `Settings` / `Sider`，仍是 22 文件 / 141 行）。判定规则与 §4 的人工判定一个字未动。

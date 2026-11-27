@@ -8,7 +8,7 @@
 | 项目 | 值 |
 | --- | --- |
 | 兼容基线 | Android WebView **83**（Chromium 83.0.4103.106，Android 11 出厂镜像） |
-| 扫描范围 | `src/**` 共 **328** 个文件（**225** `.ts` / 56 `.tsx` / 45 `.css` / 1 `.html` / 1 `.md`） |
+| 扫描范围 | `src/**` 共 **333** 个文件（**228** `.ts` / 58 `.tsx` / 45 `.css` / 1 `.html` / 1 `.md`） |
 | 真值来源 | `scripts/check-bundle-syntax.mjs` 的 `LEGACY_RUNTIME_APIS`、`scripts/compat/matrix-scan.mjs` 的 `RUNTIME_APIS` / `LEGACY_POLYFILLED`、`src/polyfills/legacy.ts`；本单**没有**新建第四份清单 |
 
 ## 一、按类别的命中总数
@@ -30,7 +30,7 @@
 
 可接受，但**约束是隐式的**，这是本类别唯一的结构性风险：
 
-1. 生效方式正确：`src/main.tsx:3` 是文件里的第一条 import（`src/main.tsx:1-2` 有注释锁定），`rspack.config.ts:117` 只有一个入口 `./src/main.tsx`，没有第二条入口能绕过；
+1. 生效方式正确：`src/main.tsx:3` 是文件里的第一条 import（`src/main.tsx:1-2` 有注释锁定），`rspack.config.ts:138` 只有一个入口 `./src/main.tsx`，没有第二条入口能绕过；
 2. 兜底本身规矩：幂等（重复 install 方法引用不变）、不覆盖原生实现（新版内核等于什么都没做）、无第三方依赖、只用 ≤ ES2020 语法（自己不能被降级目标反噬）；
 3. **缺口**：这条「必须第一个 import」的顺序约束目前只靠注释和单测，没有构建期门禁（产物里若 legacy chunk 被排到调用方之后就会重演 #39 的 beta.8 白屏）。构建期校验归 `scripts/check-capabilities.mjs`（另一条 lane 的工作），本条只记录缺口，不在本单实现。
 
@@ -52,7 +52,7 @@
 | `src/services/api/openaiAdapter.ts:98` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/api/openaiAdapter.ts:354` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/appUpdate.ts:63` | `crypto.randomUUID` 存在（Chromium 92） | 1 | 中 | 已有兜底 |
-| `src/services/chat/backup.ts:158` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
+| `src/services/chat/backup.ts:211` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
 | `src/services/chat/db.ts:63` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/chat/db.ts:364` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/chat/history/toArchive.ts:83` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
@@ -126,7 +126,7 @@
 
 | 编号 | 文件:行 | 假设内容 | 实测结论 | 风险 | 对应 issue |
 | --- | --- | --- | --- | --- | --- |
-| V1 | ~~`src/index.html:72`~~（已删出 `REQUIRED`） | 启动守卫把 `Intl.DisplayNames`（Chromium 81）列为**硬性必需** | 缺该 API 时守卫写 `__DEEPSEEK_COMPATIBILITY_ERROR__` 并拦死启动，而 `src/services/location.ts:24` 早就有 `regionNameFallback` 兜底（#155）——两处结论互相矛盾，WebView 79/80 用户被误拦。**已修（#219 → #226，`57602b8`）**：`Intl.DisplayNames` 已从 `REQUIRED` 移出，`src/index.html:17` 只留一段解释「为什么不检查它」的注释；本节因此少 1 处命中 | 中（已关闭） | [#219](https://github.com/zzy-repo/deepseek-app/issues/219) ✅ |
+| V1 | ~~`src/index.html:72`~~（已删出 `REQUIRED`） | 启动守卫把 `Intl.DisplayNames`（Chromium 81）列为**硬性必需** | 缺该 API 时守卫写 `__DEEPSEEK_COMPATIBILITY_ERROR__` 并拦死启动，而 `src/services/location.ts:74` 早就有 `regionNameFallback` 兜底（#155）——两处结论互相矛盾，WebView 79/80 用户被误拦。**已修（#219 → #226，`57602b8`）**：`Intl.DisplayNames` 已从 `REQUIRED` 移出，`src/index.html:120` 只留一段解释「为什么不检查它」的注释；本节因此少 1 处命中 | 中（已关闭） | [#219](https://github.com/zzy-repo/deepseek-app/issues/219) ✅ |
 | V2 | `src/services/diagnostics/capabilityTruth.ts`（原 `src/services/diagnostics/collector.ts:452-454`） | 诊断能力探测假设 `typeof Object.hasOwn/toSorted/at === 'function'` 能反映内核原生能力 | 探针跑在入口 polyfill **之后**，WebView 83 上三项恒为 `true`（Node 里删原生→装兜底实测：`false,false` → `true,true`）；`legacyPolyfillReport()` 已存在却无人引用。**已修（#220）**：改报 `runtime` / `native` / `polyfilled` 两个维度 + 兜底台账，原生结论取自 `legacyPolyfillReport().installed`（见下节） | 中（已关闭） | [#220](https://github.com/zzy-repo/deepseek-app/issues/220) ✅ |
 | V3 | `src/polyfills/legacy.ts` 的 `String.prototype.at` 兜底（上面那段注释块） | 注释假设「原生 `String.prototype.at` 按 code point 取值，与兜底不同」 | 原生同样按 UTF-16 码元；7 字符串 × 8 索引共 56 组对照**零差异**。行为正确，错的是注释——但它会诱导后来者把正确实现「修正」成错的 | 低 | [#221](https://github.com/zzy-repo/deepseek-app/issues/221) |
 
@@ -213,3 +213,4 @@ node --test tests/unit/capabilities-docs-sync.test.mjs   # 文档与复算是否
 
 - 复核（2026-11-27，P3 合入后 `integration/p3` @ `e8613657`）：按 `tests/unit/capabilities-docs-sync.test.mjs` 的口径（`src/**` 去 vendored，`auditApiAssumptions` 实跑）重算：扫描范围 288 → **314** 个文件（`.ts` 185 → **211**，`.tsx` 56 / `.css` 45 / `.html` 1 / `.md` 1 未变）；命中总数 54 → **55**，分类分布（入口 polyfill **31** / 基线内 **23** / 真漏洞 **0 → 1**），差额是新增 `src/services/chat/protection/restorePreview.ts:65` 的 `{ cause: … }` 形状命中（记 `uncovered`，人工判定见 §三 下方备注）；按 API 分项新增 `Error 的 cause 选项` 一行（1 处 / 1 个文件），其余 7 行计数与涉及文件数未变。§二 逐条命中表由实跑命中清单整表核对（54 → 55 行，新增行已插入原位），其余 `文件:行` 全部命中。
 - 复核（2026-11-27，WP W5-7 `docs/capabilities/*` 终态重算，基线 `integration/p3` @ `0f6ff34`）：Wave 4 / Wave 5 十四个分支全部合入后重算，扫描范围 314 → **328** 个文件（`.ts` 211 → **225**，`.tsx` 56 / `.css` 45 / `.html` 1 / `.md` 1 未变）；命中总数 55 → **54**（入口 polyfill **31**、基线内 23 → **22**、真漏洞 **1**）。差额全在 `Array.prototype.flatMap`：16 → **15** 处（`src/services/chat/history/toLocal.ts` 四处 → 三处：`:77/:141/:214/:291` → **`:116/:187/:268`**；`src/services/chat/db.ts` `:48/:328` → **`:63/:364`**；`src/services/chat/history/toArchive.ts` `:61` → **`:83`**）。§二 逐条命中表已按实跑命中清单整表重生成（`toArchive.ts:258` → **`:349`**、`chat/store.ts` 五处 `Object.hasOwn` `:152/:157/:244/:264/:504` → **`:173/:178/:265/:285/:525`**、`chat/backup.ts:73` → **`:158`**、`chat/store.ts:1034` → **`:1055`**），§一 统计表与 §三 按 API 汇总（`flatMap` 命中 15 / 涉及文件 9）同步为复算值。
+- 复核（2026-11-27，W6-DOC 按 `d35285cc` 终态重算，基线 `integration/p3` @ `d35285cc`）：W6-A/B/C 合入后新增 5 个源文件（`services/net/probe.ts`、`services/chat/pure/autoTitleQueue.ts`、`components/settings/restoreEntry.ts`、`components/settings/RestoreSnapshots.tsx`、`components/settings/ArchivePassphraseField.tsx`），扫描范围 328 → **333** 个文件（`.ts` 225 → **228**，`.tsx` 56 → **58**，`.css` 45 / `.html` 1 / `.md` 1 未变）。**命中总数仍是 54 处**，分类分布（入口 polyfill **31** / 基线内 **22** / 真漏洞 **1**）、按 API 分项（`flatMap` 15 处 / 9 个文件、`Object.hasOwn` 14 / 7、`.at` 13 / 9、`randomUUID` 4 / 4、`DisplayNames` 3 / 1、`trimEnd` 3 / 3、`Error.cause` 1 / 1、`allSettled` 1 / 1）与 §一 统计表全部未变 —— 5 个新文件里一条类别 1 命中都没有。§二 逐条命中表只有 1 行行号位移：`src/services/chat/backup.ts:158` → **`:211`**（`Object.hasOwn`，W6-B 在文件前段插入了快照恢复相关代码），其余 53 行的 `文件:行` 复算仍逐条命中。另按当前 HEAD 校正了 3 处散文行号：`rspack.config.ts:117` → **`:138`**（`entry:` 那一行）、`src/services/location.ts:24` → **`:74`**（`regionNameFallback` 兜底）、`src/index.html:17` → **`:120`**（「为什么不检查 `Intl.DisplayNames`」那段注释）。判定规则与 §五 的人工判定一个字未动。
