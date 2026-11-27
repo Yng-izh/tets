@@ -27,6 +27,15 @@ W8-10。改动必须同步 `tests/unit/w8-10-feat-ops-protection.test.mjs` §2/�
 | 保护状态 | `getProtectionStatus({catalog, now, saved, externalCopy?})` | 三个维度各自读证据，互不顶替；`asOf` 由注入 `now` 给出 |
 | 类型 | `TruthState` / `RecoveryPointRow` / `RecoveryPointPreview` / `BackupOutcome` / `RecoveryPointListResult` / `RecoveryPointInspectResult` / `RestoreOutcome` / `ProtectionStatus` / `StatusDimension` / 各端口 | 端口与 DTO |
 
+W13-07 追加的**策略层**（`retention.ts` / `writeSpaceJudge.ts`，纯函数，无 IO / 无时钟）：
+
+| 用例 | 入口 | 说明 |
+|---|---|---|
+| 保留策略 | `planRetention({entries, keepManual, keepSafety, protectIds})` | 手动/自动取最新 **3**、安全备份取最新 **2**（上限 3+2=5）；`protectIds`（本次恢复目标）永不删且不占名额；时间戳 NaN **不占最新位**，只在被保护时保留 |
+| 安全备份闸 | `requiresSafetyBackupBeforeRestore({capturableObjects, datastoreReadable})` | 空库 / 丢库 → `required:false` 并给出原因，不拿「先备份」卡死恢复（#993） |
+| 写盘预判 | `judgeWriteSpace({freeBytes, payloadBytes, headroomRatio})` | 空间已知：够 → `allow`、够但不足 15% 余量 → `allow-with-warning`、真不够 → `block-insufficient`；空间未知：≤8 MiB → `allow`、>8 MiB → `block-unknown-large`（文案是「**无法确认**」不是「空间不足」） |
+| 写盘闸（不可忽略） | `assertWriteSpaceAllows(verdict)` | 阻断即抛 `WriteSpaceBlockedError`；URL 导入 / 附件落盘先过它再写 |
+
 ## 数据归属
 
 | 事实 | 归属 | 本模块的角色 |
@@ -59,3 +68,26 @@ W8-10。改动必须同步 `tests/unit/w8-10-feat-ops-protection.test.mjs` §2/�
 - 负向对照：把「校验通过才标 committed」改成「守卫返回即成功」，同一断言立刻变红；
 - `restore` 端口返回 `ok:true` 却缺计数 → 判失败（伪造成功）；
 - 结构断言：本目录不拥有第二份可编辑主库（没有 db/store/idb 直连）。
+
+W13-07 追加：
+
+- `tests/unit/w13-07-retention.test.mjs`：0/3/5/7 份穷举；NaN 时间戳不占最新位；
+  `protectIds` 命中不被删；3 手动 + 2 安全 = 5 上限；超出时删最旧且不删受保护项；
+  空库 / 丢库不挡死恢复（#993）。
+- `tests/unit/w13-07-write-space.test.mjs`：已知充足放行 / 已知不足阻断 / 未知 + 小负载放行 /
+  未知 + 超大负载阻断且文案是「无法确认」而不是「空间不足」。
+- `tests/unit/w13-07-backup-adapter.test.mjs`：`src/infrastructure/backup/privateDirBackupAdapter.ts`
+  的往返（真压真解 + 内存 FilePort）、清单最后写、中断后半成品不算有效备份、正文与原件 MIME 往返。
+
+## 与 `services/chat/protection/**` 内核的边界（W13-07）
+
+| 层 | 位置 | 负责 | 不负责 |
+|---|---|---|---|
+| 内核（已验收，不重写） | `src/services/chat/protection/**`（24 文件）+ `services/chat/backup.ts` | 一致性快照、PBKDF2 600k + AES-GCM 加密归档、墓碑防复活、流式检查点、作用域隔离、恢复安全模式、快照代配额（`restoreRetention.ts`） | 备份**产品行为**（留几份、空间够不够、zip 里放什么） |
+| 策略层（本模块，W13-07） | `retention.ts` / `writeSpaceJudge.ts` | 「留最新 3 + 安全备份 2、豁免恢复目标」「空间分级预判」的**判定**，纯函数、无 IO | 读写任何数据；不认识 IndexedDB / 文件系统 |
+| 文件适配层（W13-07） | `src/infrastructure/backup/privateDirBackupAdapter.ts` | `b-<ts>.zip` / `.attachments.zip` / `.manifest.json` / `status.json` 的落盘与回读，清单最后原子提交 | 恢复现场数据（只把正文与 MIME 解出来交回调用方，换库归内核的原子恢复入口） |
+
+一句话：**内核管「快照与恢复怎么做到不丢/不假」，本模块管「留哪几份、写不写得下、zip 长什么样」。**
+两套并存是因为分工不同，不是两份实现 —— `retention.ts` 不复制 `restoreRetention.ts`（输入形状不同：
+那边是 generation / dependsOn / quotaBytes 的快照代，这边是用户可见的备份文件清单），
+也没有第二套加密 / 快照算法。
