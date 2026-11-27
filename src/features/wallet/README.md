@@ -19,6 +19,7 @@ W8-08。端口增删必须同步 `tests/unit/w8-08-feat-commerce-account.test.mj
 | 缓存策略（纯） | `decideBalanceFetch(input)` | 在飞 → `join`；有待确认的权威写入 / 无服务端值 / 过期 → `fetch`；否则 `hit` |
 | 投影（纯） | `emptyProjection` / `projectFromServer` / `projectFromCache` / `projectPendingCredit` | 方向单向：服务端 → 投影 →（可选）缓存 |
 | 选择器（纯） | `selectBalanceCacheKey` / `selectIsDisplayStale` / `selectProjectionAgeMs` / `selectUsageTotal` / `selectLatestUsage` | 全部纯函数 |
+| 付款后自动兑现（纯，W13-03） | `planAutoRedeem(input)` / `settleRedeemAttempt(input)` / `redactCard` / `mergeRedeemedOrderIds` / `redeemRequestIdOf` | 数据源是「订单接口里最新的待兑现订单」，不是已兑流水；幂等键 `redeem:<orderId>` 由订单号确定，同一单不会二次扣；处理中/失败都给「去兑换」且 `autoRetry: false`；输出只带遮盖后的卡号（`CARD_MASK` + 后 4 位） |
 | 常量/错误/类型 | `WALLET_BALANCE_MAX_AGE_MS` / `WALLET_USAGE_PAGE_LIMIT` / `WalletError` / `WalletErrorKind`；`WalletSnapshot` / `BalanceProjection` / `UsageRecord` / `UsagePage` / `RedeemInput` / `RedeemOutcome` / `ClaimOutcome` / `WalletResult` / `WalletGateway` / `WalletCallOutcome` / `BalanceProjectionStore` / `ClockPort` | `WalletCallOutcome.timeout` = **结果未知**，单独一态 |
 
 ## 数据归属

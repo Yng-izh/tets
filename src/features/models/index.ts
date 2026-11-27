@@ -26,3 +26,81 @@ export {
   type CapabilitySnapshot,
 } from './application/resolveCapabilities.js'
 export { resolveTarget, type ResolvedTarget, type TargetRequest } from './application/target.js'
+
+// W13-03：内置服务托管 Key 对齐 / 三行手风琴 / 第三方协议自动适配（纯领域逻辑，无 UI）
+export type {
+  AlignInput,
+  AlignPlan,
+  AlignTrigger,
+  ManagedKeyEvent,
+  ManagedKeyPhase,
+  ManagedKeyState,
+  ManagedKeyView,
+} from './domain/managedKey.js'
+export {
+  MANAGED_KEY_MAX_ISSUE_ATTEMPTS,
+  MANAGED_KEY_TAIL_LENGTH,
+  MANAGED_KEY_TAIL_MASK,
+  initialManagedKeyState,
+  managedKeyReducer,
+  managedKeyView,
+  maskKeyTail,
+  maskKeyTailForDisplay,
+  planAlign,
+  selectCanRetryManagedKey,
+  selectIsAligning,
+} from './domain/managedKey.js'
+
+export type {
+  AccordionEvent,
+  AccordionState,
+  SourceDraft,
+  SourceRowId,
+  SourceRowMeta,
+  SourceRowView,
+  SubPageView,
+} from './domain/sourceAccordion.js'
+export {
+  EMPTY_DRAFT,
+  SOURCE_ROWS,
+  SOURCE_ROW_ORDER,
+  accordionReducer,
+  draftOf,
+  initialAccordionState,
+  isSourceRowId,
+  rowsView,
+  showKeySection,
+  sourceMetaOf,
+  subPageOf,
+} from './domain/sourceAccordion.js'
+
+export type {
+  ModelProtocol,
+  ProbeCommitInput,
+  ProbeCommitResult,
+  ProbeDecision,
+  ProbePolicyInput,
+  ProbeSurface,
+  ProtocolDetectInput,
+  ProtocolDetectResult,
+  ProtocolDraft,
+  ProtocolSlot,
+  ProtocolTier,
+} from './domain/protocolDetect.js'
+export {
+  ANTHROPIC_HOST_MARKER,
+  CLAUDE_MODEL_PREFIX,
+  DEFAULT_PROTOCOL,
+  EMPTY_SLOT,
+  PROBE_TIMEOUT_MS,
+  applyProtocolChange,
+  commitProbeResult,
+  detectProtocol,
+  detectProtocolWithReason,
+  editSlot,
+  hostOfBaseUrl,
+  initialProtocolDraft,
+  normalizeBaseUrl,
+  probePolicy,
+  slotOf,
+} from './domain/protocolDetect.js'

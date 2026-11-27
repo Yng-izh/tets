@@ -23,6 +23,25 @@ export { createWalletService, shouldShowSyncing } from './service.js'
 export type { BalanceFetchInput, FetchDecision } from './pure/cachePolicy.js'
 export { decideBalanceFetch } from './pure/cachePolicy.js'
 
+// W13-03：付款后自动兑现（幂等按订单号、不落卡密原文、处理中/失败都给「去兑换」）
+export type {
+  AutoRedeemInput,
+  AutoRedeemKind,
+  AutoRedeemPlan,
+  AutoRedeemSettlement,
+  PendingOrderLike,
+  RedeemAttemptOutcome,
+} from './pure/autoRedeem.js'
+export {
+  CARD_MASK,
+  MAX_TRACKED_REDEEMED_ORDERS,
+  mergeRedeemedOrderIds,
+  planAutoRedeem,
+  redactCard,
+  redeemRequestIdOf,
+  settleRedeemAttempt,
+} from './pure/autoRedeem.js'
+
 export {
   emptyProjection,
   projectFromCache,

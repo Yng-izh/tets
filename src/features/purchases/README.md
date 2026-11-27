@@ -18,6 +18,7 @@ W8-08。端口与状态机改动必须同步 `tests/unit/w8-08-feat-commerce-acc
 | 台账（纯） | `createLedger()` → `Ledger`（`record` → `RecordOutcome`） | 幂等台账，注入使用；`replay` 与 `recorded` 可区分 |
 | 缓存策略（纯） | `decideOrderFetch(input)` / `ORDER_ACTIVE_MAX_AGE_MS` | 在飞 → `join`；终态 → 永久 `hit`；非终态过期 → `fetch` |
 | 选择器（纯） | `selectOrderSummary` / `selectOrderCounts` / `selectActiveOrders` / `selectClosedOrders` / `selectCompensationOrderIds` / `selectNeedsBalanceRefresh` | 全部纯函数 |
+| 网页支付回跳对账（纯，W13-03） | `planWebPayReturn({url, alreadyFulfilledOrderIds})` / `parsePayReturnUrl` / `planPayReturnReconcile` / `payReturnIdempotencyKeyOf` | 回跳参数只当提示：第一步永远是 `queryOrderStatus`，第二步才 `autoRedeem`，第三步 `refreshBalance`；计划里不带金额字段（不可能照回跳数字入账）；同一订单 `pay-return:<orderId>` 幂等，已兑现只剩回读余额；缺订单号 → `manual` |
 | 错误/类型 | `PurchaseError` / `PurchaseErrorKind`；`OrderSnapshot` / `OrderStatus` / `PayOutcome` / `CallbackOutcome` / `CallbackReason` / `ReconcileAction` / `ReconcileOutcome` / `CompensationRecord` / `CompensationStep` / `CompensationStepCode` / `CreateOrderInput` / `PurchaseResult` / `ServerOrder` / `OrderCallOutcome` / `OrderGateway` / `BalanceRefreshPort` / `ClockPort` | `OrderCallOutcome.timeout` = **结果未知**，单独一态 |
 
 ## 数据归属

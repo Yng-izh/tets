@@ -54,3 +54,18 @@ export {
   selectOrderCounts,
   selectOrderSummary,
 } from './pure/selectors.js'
+
+// W13-03：网页支付回跳对账（回跳参数只当提示，第一步永远是查服务端订单；同一订单只兑现一次）
+export type {
+  PayReturnParams,
+  PayReturnPlan,
+  PayReturnReconcileInput,
+  PayReturnStatus,
+  PayReturnStep,
+} from './pure/webPayReturn.js'
+export {
+  parsePayReturnUrl,
+  payReturnIdempotencyKeyOf,
+  planPayReturnReconcile,
+  planWebPayReturn,
+} from './pure/webPayReturn.js'

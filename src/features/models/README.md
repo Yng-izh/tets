@@ -18,6 +18,14 @@ W8-07。渠道常量与能力矩阵的真源在 `services/api/providers.ts`，�
 
 错误码：`source-unknown` / `credential-missing` / `field-not-allowed` / `field-required`（`ModelsError.code`）。
 
+W13-03 追加的三块纯领域逻辑（`domain/`，无 UI、无网络、无时钟）：
+
+| 能力 | 入口 | 说明 |
+| --- | --- | --- |
+| 托管 Key 对齐 | `planAlign` + `managedKeyReducer` + `managedKeyView` | 内置服务的 Key 由服务端下发：状态里只有后 4 位（`keyTail`），`showKeyField` 恒为 `false`；失败先自动重试一次，仍失败落到 `retryable-failed`（可见可重试） |
+| 三行手风琴 | `accordionReducer` + `subPageOf` + `rowsView` | 内置 / 第三方 / DeepSeek 官方三行，点行才进子页；草稿按行保存，切源不丢数据；`showKeySection('builtin')` 恒 `false` |
+| 协议自动适配 | `detectProtocol`（五档）+ `probePolicy` + `commitProbeResult` + `applyProtocolChange` | 主机含 `anthropic` → 模型 `claude*` → 上次缓存 → 既有配置 → 兜底 OpenAI 兼容；发送链路零网络，只有进第三方子页才探一次（≤3s、同址一次），失败不改配置不落缓存 |
+
 ## 数据归属（谁拥有哪个事实）
 
 | 事实 | 归属 | 本模块的角色 |
@@ -57,6 +65,10 @@ D06 的落地方式：本模块**没有任何渠道常量**——没有渠道名
   传输层收到的 `secret` 必须是 A 的，且返回对象里不含 Key。
 - 能力矩阵不复制：源码扫描断言本目录内没有渠道名 / `caps` 字面表（负向对照喂一段违规样例必须被报出）。
 - 未知来源 / 内置钉死来源自填 → 明确拒绝，而不是兜底成默认来源。
+
+`tests/unit/w13-03-managed-key.test.mjs`（W13-03）：托管 Key 三种现场（下发成功 / 取回已存在 / 重试一次后仍失败）、
+旧状态「有 Key 缺下发标记」零网络解开、五档协议判定穷举、探测策略（发送链路不探 / 同址只探一次 / 失败不落缓存）、
+切源不丢数据与协议变化搬槽位。
 
 ## 已知边界
 
