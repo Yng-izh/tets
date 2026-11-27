@@ -179,9 +179,11 @@
           "tests/integration/domain01-session-load.test.mjs",
           "tests/golden/g01-*.test.mjs"
         ],
-        "src/services/chat/db.ts": ["tests/unit/session-*.test.mjs", "tests/integration/domain04-session-list-flow.test.mjs"],
-        "src/services/chat/storage/**": ["tests/unit/p3a-*.test.mjs"],
+        "src/services/chat/db.ts": ["tests/unit/session-*.test.mjs", "tests/unit/contract-c10-tri-storage-parity.test.mjs", "tests/integration/domain04-session-list-flow.test.mjs"],
+        "src/services/chat/storage/**": ["tests/unit/p3a-*.test.mjs", "tests/unit/contract-c10-tri-storage-parity.test.mjs"],
         "src/services/chat/storage/migration/**": ["tests/unit/p3b-*.test.mjs"],
+        "src/infrastructure/storage/sqlite/**": ["tests/unit/contract-c10-tri-storage-parity.test.mjs", "tests/unit/w8-11-sqlite-repository-contract.test.mjs"],
+        "src/infrastructure/storage/bridgeMigration/**": ["tests/unit/contract-c10-tri-storage-parity.test.mjs", "tests/unit/w8-12-idb-sqlite-bridge.test.mjs"],
         "src/services/chat/view.ts": ["tests/unit/domain04-session-load-matrix.test.mjs", "tests/integration/domain04-session-list-flow.test.mjs"],
         "src/services/chat/sessionGroups.ts": ["tests/unit/session-*.test.mjs", "tests/integration/domain04-session-list-flow.test.mjs"],
         "src/components/session/**": [
