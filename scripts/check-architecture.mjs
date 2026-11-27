@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url'
 export const RULES = [
   { id: 'ARCH-PURE-IMPORT', spec: 'D02', text: 'pure/ 与 kernel/ 目录文件不得 import react/idb/capacitor/平台适配(.web/.android/.ios)/store/i18n(值导入)/polyfills/app/components' },
   { id: 'ARCH-PURE-GLOBAL', spec: 'D02', text: 'pure/ 与 kernel/ 目录文件不得使用 window/document/localStorage/indexedDB/navigator/Capacitor/globalThis 等全局' },
+  { id: 'ARCH-PURE-NONDET', spec: 'D02', text: '纯文件（pure/ kernel/ 及 CONFIG.pureFiles）不得直接用 Date/performance/crypto/Math.random/setTimeout/setInterval/setImmediate/eval/new Function（含 globalThis./self./window. 前缀与方括号取值），时间/随机/定时器必须经注入' },
   { id: 'ARCH-PURE-CLOSURE', spec: 'D02', text: 'pure/ 与 kernel/ 的相对 import 传递闭包里的文件同样不得命中上面两条' },
   { id: 'ARCH-CYCLE', spec: 'D04', text: 'src 下 ts/tsx 文件级依赖图不得有环（含 type-only、re-export、字面量动态 import）' },
   { id: 'ARCH-DYNAMIC', spec: 'D04', text: 'src 下禁止说明符非字面量的 import()/require()（静态扫描会被绕过）' },
@@ -32,6 +33,8 @@ export const CONFIG = {
   // 目录名命中即视为 pure/kernel 层（相对 srcDir 的任意深度）
   pureDirNames: ['pure', 'kernel'],
   minPureFiles: 4,
+  // 不在 pure/ 目录里、但按设计是纯文件的显式清单（缺文件 = 工具故障，防止改名后守卫静默失效）
+  pureFiles: ['src/services/chat/pureMessages.ts', 'src/services/chat/pureSessions.ts', 'src/services/chat/waitHintController.ts'],
   contractsDirName: 'contracts',
   minContractsFiles: 2,
   servicesDir: 'src/services',
@@ -68,10 +71,11 @@ export const CONFIG = {
 // ───────────────────────── allowlist：已违反的规则，显式登记（只能减不能增） ─────────────────────────
 // key = rule + file + detail；detail 对 import 类是说明符，对 UI/依赖类是解析后的目标路径或外部包名。
 // 数量上限 ALLOW_MAX 是「当前存量」；新增违规不得靠加条目放行（条目数超上限即红），修掉后删条目并下调上限。
-export const ALLOW_MAX = { 'ARCH-UI-NO-INFRA': 9 }
+export const ALLOW_MAX = { 'ARCH-UI-NO-INFRA': 9, 'ARCH-PURE-NONDET': 1 }
 const UI = 'ARCH-UI-NO-INFRA'
 const LEGACY = '旧代码存量（59f9f84f 基线即存在）；迁移到用例/ViewModel 后删除条目并下调上限'
 export const ALLOWLIST = [
+  { rule: 'ARCH-PURE-NONDET', file: 'src/services/chat/pureSessions.ts', detail: 'Date', reason: 'startOfDay 用 new Date(time).setHours 按本地时区取日界；时间由调用方传入，非时钟读取，但依赖运行环境时区（P2 审查 F3）。后续改为注入 startOfDay/时区后删条目并把上限降到 0' },
   { rule: UI, file: 'src/components/messages/MessageFile.tsx', detail: 'src/services/chat/db.ts', reason: `${LEGACY}：组件直接 loadFile 读 IndexedDB` },
   { rule: UI, file: 'src/components/settings/ApiConfigFields.tsx', detail: 'src/services/api/client.ts', reason: `${LEGACY}：组件直接 probeProvider 发网络请求` },
   { rule: UI, file: 'src/components/settings/useApiKeyForm.ts', detail: 'src/services/api/client.ts', reason: `${LEGACY}：hook 直接 verifyApiKey 发网络请求` },
@@ -147,6 +151,93 @@ export const maskStrings = (code, quotes = '"\'`') => {
   return out
 }
 
+const REGEX_AFTER_WORD = /(?:^|[^\w$.])(?:return|typeof|case|void|delete|in|of|new|throw|else|do|yield|await)\s*$/
+
+/**
+ * 纯度扫描专用：去注释 + 抹掉字符串/正则字面量内容（保留引号/斜杠与换行，行号不漂移）。
+ * 模板字符串只抹文本部分，`${…}` 里的表达式保留（其中的 Date.now() 仍要抓到）。
+ * 正则字面量按「前一个有效字符」启发式识别，避免 /['"]/ 之类把后面的代码吞成字符串。
+ */
+export const codeOnly = (source) => {
+  const modes = ['code']
+  let out = ''
+  const blankOf = (c) => (c === '\n' ? '\n' : ' ')
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i]
+    const next = source[i + 1]
+    const mode = modes[modes.length - 1]
+    if (mode === 'tpl') {
+      if (ch === '\\') { out += ` ${blankOf(next ?? ' ')}`; i += 1 }
+      else if (ch === '`') { modes.pop(); out += ch }
+      else if (ch === '$' && next === '{') { modes.push('brace'); out += '${'; i += 1 }
+      else out += blankOf(ch)
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      const end = source.indexOf('*/', i + 2)
+      const stop = end === -1 ? source.length : end + 2
+      out += source.slice(i, stop).replace(/[^\n]/g, '')
+      i = stop - 1
+    } else if (ch === '/' && next === '/') {
+      while (i + 1 < source.length && source[i + 1] !== '\n') i += 1
+    } else if (ch === '"' || ch === "'") {
+      out += ch
+      for (i += 1; i < source.length && source[i] !== ch && source[i] !== '\n'; i += 1) out += source[i] === '\\' ? (i += 1, '  ') : ' '
+      out += source[i] === ch ? ch : ''
+    } else if (ch === '`') {
+      modes.push('tpl'); out += ch
+    } else if (ch === '/' && (/[(,=:[!&|?{};+\-*%<>~^]\s*$/.test(out) || /^\s*$/.test(out) || REGEX_AFTER_WORD.test(out))) {
+      out += ch
+      let cls = false
+      for (i += 1; i < source.length && source[i] !== '\n' && (cls || source[i] !== '/'); i += 1) {
+        if (source[i] === '\\') { out += '  '; i += 1; continue }
+        if (source[i] === '[') cls = true
+        else if (source[i] === ']') cls = false
+        out += ' '
+      }
+      out += source[i] === '/' ? '/' : ''
+    } else {
+      if (mode === 'brace' && ch === '{') modes.push('brace')
+      else if (mode === 'brace' && ch === '}') modes.pop()
+      out += ch
+    }
+  }
+  return out
+}
+
+// 纯度（D02 注入 clock/id/timer/平台）：直接纯文件里禁止的标识符。前缀 globalThis./self./window.（含 ?.）同样命中。
+const OWN = '(?<![\\w$.])'
+const VIA = '(?:(?<![\\w$.])|(?<=\\b(?:globalThis|self|window)\\s*\\??\\.\\s*))'
+const END = '(?![\\w$])'
+const viaName = (n) => new RegExp(`${VIA}${n}${END}`)
+export const PURE_STRICT = {
+  // 平台全局：裸标识符即命中（覆盖 window["x"] / window?.x / typeof window / 赋给别名）
+  global: [
+    ...['window', 'document', 'localStorage', 'sessionStorage', 'indexedDB', 'navigator', 'globalThis', 'self'].map((n) => [n, new RegExp(`${OWN}${n}${END}`)]),
+    ['Capacitor', /\bCapacitor[A-Za-z]*\b/],
+    ['fetch', viaName('fetch')], ['XMLHttpRequest', viaName('XMLHttpRequest')], ['WebSocket', viaName('WebSocket')], ['console', viaName('console')],
+  ],
+  // 非确定性：时钟 / 随机 / 定时器 / 动态求值
+  nondet: [
+    ['Date', viaName('Date')], ['performance', viaName('performance')], ['crypto', viaName('crypto')],
+    ['Math.random', new RegExp(`${VIA}Math\\s*\\??\\.\\s*random${END}`)], ['Math[', new RegExp(`${VIA}Math\\s*\\??\\.?\\s*\\[`)],
+    ...['setTimeout', 'setInterval', 'setImmediate', 'requestAnimationFrame', 'requestIdleCallback', 'queueMicrotask'].map((n) => [n, viaName(n)]),
+    ['eval', viaName('eval')], ['new Function', /\bnew\s+Function\b/], ['Function(', new RegExp(`${OWN}Function\\s*\\(`)],
+  ],
+}
+
+/** 在已 codeOnly 的源码上找 pure 严格命中：[{rule, name, line}] */
+export const pureStrictHits = (pureCode) => {
+  const hits = []
+  for (const [rule, list] of [['ARCH-PURE-GLOBAL', PURE_STRICT.global], ['ARCH-PURE-NONDET', PURE_STRICT.nondet]]) {
+    for (const [name, re] of list) {
+      const g = new RegExp(re.source, 'g')
+      for (const m of pureCode.matchAll(g)) hits.push({ rule, name, line: lineOf(pureCode, m.index) })
+    }
+  }
+  return hits
+}
+
 /** 返回 { specs:[{spec,line}], code, exempt }；exempt = 被 i18n 类型豁免整句擦除的条数 */
 export const parseSource = (source) => {
   let code = stripComments(source)
@@ -176,7 +267,7 @@ export const parseSource = (source) => {
     nonLiteral.push({ spec: `${m[1]}(<non-literal>)`, line: lineOf(code, m.index) })
   }
   // 全局 API 扫描：抹掉 ' " 字符串内容（文案里的 window. 不算），保留模板字符串（${window.x} 仍会被扫到）
-  return { specs, code: maskStrings(code, '"\''), exempt, nonLiteral }
+  return { specs, code: maskStrings(code, '"\''), pureCode: codeOnly(source), exempt, nonLiteral }
 }
 
 // ───────────────────────── 仓库扫描 ─────────────────────────
@@ -225,7 +316,7 @@ export const scan = (root) => {
 }
 
 const underDir = (file, dir) => file.startsWith(dir.endsWith('/') ? dir : `${dir}/`)
-const pureSegments = (file) => file.split('/').slice(0, -1).some((seg) => CONFIG.pureDirNames.includes(seg))
+const pureSegments = (file) => CONFIG.pureFiles.includes(file) || file.split('/').slice(0, -1).some((seg) => CONFIG.pureDirNames.includes(seg))
 const contractsDirOf = (file) => {
   const parts = file.split('/').slice(0, -1)
   const at = parts.lastIndexOf(CONFIG.contractsDirName)
@@ -251,6 +342,7 @@ const globalHits = (code) => {
 
 const pureRules = (files) => {
   const out = []
+  for (const f of CONFIG.pureFiles) if (!files.has(f)) throw new ToolFault(`pure 清单文件不存在：${f}（改名/删除后必须同步 CONFIG.pureFiles）`)
   const pure = [...files.keys()].filter(pureSegments)
   const checkFile = (file, closureRule, via) => {
     const info = files.get(file)
@@ -259,8 +351,11 @@ const pureRules = (files) => {
       const hit = specHit(dep, CONFIG.pureForbiddenTargets)
       if (hit) out.push(v(closureRule ?? 'ARCH-PURE-IMPORT', file, dep.line, dep.spec, `import '${dep.spec}' 命中 ${hit}${tag}`))
     }
-    for (const g of globalHits(info.parsed.code)) {
-      out.push(v(closureRule ?? 'ARCH-PURE-GLOBAL', file, g.line, g.name, `使用全局 ${g.name}${tag}`))
+    if (closureRule) {
+      for (const g of globalHits(info.parsed.code)) out.push(v(closureRule, file, g.line, g.name, `使用全局 ${g.name}${tag}`))
+    } else {
+      // 直接纯文件：严格口径（裸全局 / 时钟 / 随机 / 定时器 / eval），闭包文件只查旧的平台全局
+      for (const g of pureStrictHits(info.parsed.pureCode)) out.push(v(g.rule, file, g.line, g.name, `使用 ${g.name}（纯文件须经注入的 ports，不得直接用）`))
     }
   }
   for (const file of pure) checkFile(file, null, '')
