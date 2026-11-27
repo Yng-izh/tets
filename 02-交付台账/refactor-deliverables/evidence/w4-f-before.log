@@ -1,0 +1,409 @@
+(node:45660) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+TAP version 13
+# (node:29604) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+# (Use `node --trace-warnings ...` to show where the warning was created)
+# Subtest: application 里有 android:debuggable="true" → debuggable=true
+ok 1 - application 里有 android:debuggable="true" → debuggable=true
+  ---
+  duration_ms: 4.1651
+  type: 'test'
+  ...
+# Subtest: 显式 android:debuggable="false" → debuggable=false
+ok 2 - 显式 android:debuggable="false" → debuggable=false
+  ---
+  duration_ms: 0.6843
+  type: 'test'
+  ...
+# Subtest: 属性缺失（release 变体常见形态）→ debuggable=false
+ok 3 - 属性缺失（release 变体常见形态）→ debuggable=false
+  ---
+  duration_ms: 0.6818
+  type: 'test'
+  ...
+# Subtest: 不是 ZIP → 判不出来（null），不默认放行
+ok 4 - 不是 ZIP → 判不出来（null），不默认放行
+  ---
+  duration_ms: 0.3725
+  type: 'test'
+  ...
+# Subtest: zip 里没有 AndroidManifest.xml → 判不出来
+ok 5 - zip 里没有 AndroidManifest.xml → 判不出来
+  ---
+  duration_ms: 0.4094
+  type: 'test'
+  ...
+# Subtest: AndroidManifest.xml 不是 AXML → 判不出来
+ok 6 - AndroidManifest.xml 不是 AXML → 判不出来
+  ---
+  duration_ms: 0.2783
+  type: 'test'
+  ...
+# Subtest: CLI: debuggable 包 → exit 1，release 包 → exit 0
+ok 7 - CLI: debuggable 包 → exit 1，release 包 → exit 0
+  ---
+  duration_ms: 256.5526
+  type: 'test'
+  ...
+# Subtest: CLI: 混在一起只要有 debuggable 就整体失败，判不出来的算失败
+ok 8 - CLI: 混在一起只要有 debuggable 就整体失败，判不出来的算失败
+  ---
+  duration_ms: 256.4942
+  type: 'test'
+  ...
+# Subtest: CLI: 无参数 → exit 2（用法错误也不放行）
+ok 9 - CLI: 无参数 → exit 2（用法错误也不放行）
+  ---
+  duration_ms: 115.3351
+  type: 'test'
+  ...
+# (node:39676) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+# (Use `node --trace-warnings ...` to show where the warning was created)
+# Subtest: 域10 上传契约矩阵的表结构自洽（8 行 / id 唯一 / 功能点 ID 合法）
+ok 10 - 域10 上传契约矩阵的表结构自洽（8 行 / id 唯一 / 功能点 ID 合法）
+  ---
+  duration_ms: 1.7672
+  type: 'test'
+  ...
+# Subtest: U1 鉴权：令牌缺失 / 令牌错误 → 401 UNAUTHORIZED，且零副作用
+ok 11 - U1 鉴权：令牌缺失 / 令牌错误 → 401 UNAUTHORIZED，且零副作用
+  ---
+  duration_ms: 240.4873
+  type: 'test'
+  ...
+# Subtest: U2 不是 APK（aapt2 读不出元信息）→ 400 INVALID_APK，临时文件被清掉
+ok 12 - U2 不是 APK（aapt2 读不出元信息）→ 400 INVALID_APK，临时文件被清掉
+  ---
+  duration_ms: 193.5177
+  type: 'test'
+  ...
+# Subtest: U3 体积：声明长度超过 56MB 总上限 → 413 PAYLOAD_TOO_LARGE（读体之前就拒）
+ok 13 - U3 体积：声明长度超过 56MB 总上限 → 413 PAYLOAD_TOO_LARGE（读体之前就拒）
+  ---
+  duration_ms: 159.9604
+  type: 'test'
+  ...
+# Subtest: U4 方法：GET /api/v1/release → 405 METHOD_NOT_ALLOWED 且带 Allow: POST
+ok 14 - U4 方法：GET /api/v1/release → 405 METHOD_NOT_ALLOWED 且带 Allow: POST
+  ---
+  duration_ms: 174.3142
+  type: 'test'
+  ...
+# Subtest: U5 限流：每分钟 1 次额度用完后 → 429 RATE_LIMITED 且带 Retry-After
+not ok 15 - U5 限流：每分钟 1 次额度用完后 → 429 RATE_LIMITED 且带 Retry-After
+  ---
+  duration_ms: 310.7411
+  type: 'test'
+  location: 'C:\\Users\\gzb\\jingluo-rebuild\\05-工作仓库\\wt\\w4f\\deploy\\dl-release\\test\\domain10-server-contract.test.mjs:464:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    第 1 次上传应成功：{"ok":false,"error":{"code":"INVALID_APK","message":"无法解析 APK 元信息（不是合法 APK？）"}}
+    
+    400 !== 200
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 200
+  actual: 400
+  operator: 'strictEqual'
+  stack: |-
+    Object.send (file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/domain10-server-contract.test.mjs:367:14)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/domain10-server-contract.test.mjs:467:22
+    async withServer (file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/domain10-server-contract.test.mjs:209:5)
+    async TestContext.<anonymous> (file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/domain10-server-contract.test.mjs:465:5)
+    async Test.run (node:internal/test_runner/test:1054:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+  ...
+# Subtest: U6 防降级：versionCode 不大于线上 latest → 409 VERSION_CONFLICT，一个字节都不落盘
+not ok 16 - U6 防降级：versionCode 不大于线上 latest → 409 VERSION_CONFLICT，一个字节都不落盘
+  ---
+  duration_ms: 284.7181
+  type: 'test'
+  location: 'C:\\Users\\gzb\\jingluo-rebuild\\05-工作仓库\\wt\\w4f\\deploy\\dl-release\\test\\domain10-server-contract.test.mjs:464:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    U6 期望 409，实际 400
+    {"ok":false,"error":{"code":"INVALID_APK","message":"无法解析 APK 元信息（不是合法 APK？）"}}
+    
+    400 !== 409
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 409
+  actual: 400
+  operator: 'strictEqual'
+  stack: |-
+    file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/domain10-server-contract.test.mjs:474:16
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async withServer (file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/domain10-server-contract.test.mjs:209:5)
+    async TestContext.<anonymous> (file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/domain10-server-contract.test.mjs:465:5)
+    async Test.run (node:internal/test_runner/test:1054:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+  ...
+# Subtest: U7 变体冲突：APK 内标记 internal vs 服务器白名单 standard → 409 VARIANT_CONFLICT
+not ok 17 - U7 变体冲突：APK 内标记 internal vs 服务器白名单 standard → 409 VARIANT_CONFLICT
+  ---
+  duration_ms: 167.7928
+  type: 'test'
+  location: 'C:\\Users\\gzb\\jingluo-rebuild\\05-工作仓库\\wt\\w4f\\deploy\\dl-release\\test\\domain10-server-contract.test.mjs:464:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    U7 期望 409，实际 400
+    {"ok":false,"error":{"code":"INVALID_APK","message":"无法解析 APK 元信息（不是合法 APK？）"}}
+    
+    400 !== 409
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 409
+  actual: 400
+  operator: 'strictEqual'
+  stack: |-
+    file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/domain10-server-contract.test.mjs:474:16
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async withServer (file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/domain10-server-contract.test.mjs:209:5)
+    async TestContext.<anonymous> (file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/domain10-server-contract.test.mjs:465:5)
+    async Test.run (node:internal/test_runner/test:1054:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+  ...
+# Subtest: U8 同版本重传幂等：两次 200、回包 sha256 与字节一致、清单里只留一条
+not ok 18 - U8 同版本重传幂等：两次 200、回包 sha256 与字节一致、清单里只留一条
+  ---
+  duration_ms: 197.3008
+  type: 'test'
+  location: 'C:\\Users\\gzb\\jingluo-rebuild\\05-工作仓库\\wt\\w4f\\deploy\\dl-release\\test\\domain10-server-contract.test.mjs:464:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    同版本重传第一次应 200：{"ok":false,"error":{"code":"INVALID_APK","message":"无法解析 APK 元信息（不是合法 APK？）"}}
+    
+    400 !== 200
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 200
+  actual: 400
+  operator: 'strictEqual'
+  stack: |-
+    Object.after (file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/domain10-server-contract.test.mjs:428:14)
+    file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/domain10-server-contract.test.mjs:499:18
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async withServer (file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/domain10-server-contract.test.mjs:209:5)
+    async TestContext.<anonymous> (file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/domain10-server-contract.test.mjs:465:5)
+    async Test.run (node:internal/test_runner/test:1054:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+  ...
+# Subtest: 本目录的用例有执行入口：package.json 里必须有一条 npm script 能跑到它们
+ok 19 - 本目录的用例有执行入口：package.json 里必须有一条 npm script 能跑到它们
+  ---
+  duration_ms: 1.0199
+  type: 'test'
+  ...
+# (node:40356) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+# (Use `node --trace-warnings ...` to show where the warning was created)
+# Subtest: 非法 buildType（release/debug/空串/null）→ 400 BAD_BUILD_TYPE，且零 I/O
+ok 20 - 非法 buildType（release/debug/空串/null）→ 400 BAD_BUILD_TYPE，且零 I/O
+  ---
+  duration_ms: 73.1177
+  type: 'test'
+  ...
+# Subtest: 字段缺失 → 保留历史行为：按 versionName 推导（-beta → prerelease）
+not ok 21 - 字段缺失 → 保留历史行为：按 versionName 推导（-beta → prerelease）
+  ---
+  duration_ms: 12.5394
+  type: 'test'
+  location: 'C:\\Users\\gzb\\jingluo-rebuild\\05-工作仓库\\wt\\w4f\\deploy\\dl-release\\test\\server-buildtype.test.mjs:378:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    {"ok":false,"error":{"code":"INVALID_APK","message":"无法解析 APK 元信息（不是合法 APK？）"}}
+    
+    400 !== 200
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 200
+  actual: 400
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/server-buildtype.test.mjs:381:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1054:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+  ...
+# Subtest: 字段缺失 + 正式版本号 → stable（buildTypeFor 的另一个分支）
+not ok 22 - 字段缺失 + 正式版本号 → stable（buildTypeFor 的另一个分支）
+  ---
+  duration_ms: 8.9114
+  type: 'test'
+  location: 'C:\\Users\\gzb\\jingluo-rebuild\\05-工作仓库\\wt\\w4f\\deploy\\dl-release\\test\\server-buildtype.test.mjs:387:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    {"ok":false,"error":{"code":"INVALID_APK","message":"无法解析 APK 元信息（不是合法 APK？）"}}
+    
+    400 !== 200
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 200
+  actual: 400
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/server-buildtype.test.mjs:390:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1054:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+  ...
+# Subtest: 合法显式值原样写入（版本号推导会得 stable，显式 prerelease 必须写 prerelease）
+not ok 23 - 合法显式值原样写入（版本号推导会得 stable，显式 prerelease 必须写 prerelease）
+  ---
+  duration_ms: 8.6137
+  type: 'test'
+  location: 'C:\\Users\\gzb\\jingluo-rebuild\\05-工作仓库\\wt\\w4f\\deploy\\dl-release\\test\\server-buildtype.test.mjs:395:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    {"ok":false,"error":{"code":"INVALID_APK","message":"无法解析 APK 元信息（不是合法 APK？）"}}
+    
+    400 !== 200
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 200
+  actual: 400
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/server-buildtype.test.mjs:398:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1054:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+  ...
+# Subtest: 历史清单脏（buildType:"release"）→ 409 MANIFEST_DIRTY，APK 与 releases.json 都不落盘
+not ok 24 - 历史清单脏（buildType:"release"）→ 409 MANIFEST_DIRTY，APK 与 releases.json 都不落盘
+  ---
+  duration_ms: 8.327
+  type: 'test'
+  location: 'C:\\Users\\gzb\\jingluo-rebuild\\05-工作仓库\\wt\\w4f\\deploy\\dl-release\\test\\server-buildtype.test.mjs:404:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    {"ok":false,"error":{"code":"INVALID_APK","message":"无法解析 APK 元信息（不是合法 APK？）"}}
+    
+    400 !== 409
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 409
+  actual: 400
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/server-buildtype.test.mjs:415:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1054:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+  ...
+# Subtest: 清单干净 + 合法 buildType → 200，且落盘的清单整份合法
+not ok 25 - 清单干净 + 合法 buildType → 200，且落盘的清单整份合法
+  ---
+  duration_ms: 20.4204
+  type: 'test'
+  location: 'C:\\Users\\gzb\\jingluo-rebuild\\05-工作仓库\\wt\\w4f\\deploy\\dl-release\\test\\server-buildtype.test.mjs:429:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    {"ok":false,"error":{"code":"INVALID_APK","message":"无法解析 APK 元信息（不是合法 APK？）"}}
+    
+    400 !== 200
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 200
+  actual: 400
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///C:/Users/gzb/jingluo-rebuild/05-%E5%B7%A5%E4%BD%9C%E4%BB%93%E5%BA%93/wt/w4f/deploy/dl-release/test/server-buildtype.test.mjs:433:10)
+    process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    async Test.run (node:internal/test_runner/test:1054:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+  ...
+# (node:58920) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+# (Use `node --trace-warnings ...` to show where the warning was created)
+# Subtest: 真实线上包（beta.3）没有标记 → unknown，且不会被 androidx 的 meta-data 误判
+ok 26 - 真实线上包（beta.3）没有标记 → unknown，且不会被 androidx 的 meta-data 误判
+  ---
+  duration_ms: 1.842
+  type: 'test'
+  ...
+# Subtest: 真实带标记的 APK → internal
+ok 27 - 真实带标记的 APK → internal
+  ---
+  duration_ms: 0.5072
+  type: 'test'
+  ...
+# Subtest: 标记为 standard 时 → standard
+ok 28 - 标记为 standard 时 → standard
+  ---
+  duration_ms: 0.3636
+  type: 'test'
+  ...
+# Subtest: 标记值不在枚举内 → unknown（不猜、不降级 standard）
+ok 29 - 标记值不在枚举内 → unknown（不猜、不降级 standard）
+  ---
+  duration_ms: 0.3425
+  type: 'test'
+  ...
+# Subtest: 标记名对不上（只改大小写不同）→ marker_absent
+ok 30 - 标记名对不上（只改大小写不同）→ marker_absent
+  ---
+  duration_ms: 0.4365
+  type: 'test'
+  ...
+# Subtest: xmltree 缺失/空输出 → unknown
+ok 31 - xmltree 缺失/空输出 → unknown
+  ---
+  duration_ms: 0.1611
+  type: 'test'
+  ...
+# Subtest: 白名单条目归一化：只接受枚举内取值
+ok 32 - 白名单条目归一化：只接受枚举内取值
+  ---
+  duration_ms: 0.9695
+  type: 'test'
+  ...
+# Subtest: 合成优先级：标记 > 白名单 > unknown
+ok 33 - 合成优先级：标记 > 白名单 > unknown
+  ---
+  duration_ms: 0.2186
+  type: 'test'
+  ...
+# Subtest: 标记与白名单矛盾 → conflict（调用方必须拒绝写入）
+ok 34 - 标记与白名单矛盾 → conflict（调用方必须拒绝写入）
+  ---
+  duration_ms: 0.3666
+  type: 'test'
+  ...
+# (node:62644) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+# (Use `node --trace-warnings ...` to show where the warning was created)
+# Subtest: GET /api/v1/version：不需要令牌，sha256 == 仓库里 server.mjs 的真实哈希
+ok 35 - GET /api/v1/version：不需要令牌，sha256 == 仓库里 server.mjs 的真实哈希
+  ---
+  duration_ms: 199.609
+  type: 'test'
+  ...
+# Subtest: sha256 启动时算一次并缓存：文件被替换后端点仍报启动时那份
+ok 36 - sha256 启动时算一次并缓存：文件被替换后端点仍报启动时那份
+  ---
+  duration_ms: 153.233
+  type: 'test'
+  ...
+# Subtest: /api/v1/version 不吃限流额度、也不放行上传；POST 仍 401
+ok 37 - /api/v1/version 不吃限流额度、也不放行上传；POST 仍 401
+  ---
+  duration_ms: 200.264
+  type: 'test'
+  ...
+1..37
+# tests 37
+# suites 0
+# pass 28
+# fail 9
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 1894.3264
