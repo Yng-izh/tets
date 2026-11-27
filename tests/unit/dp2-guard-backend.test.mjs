@@ -70,9 +70,9 @@ const emptyManifest = async () => {
   return m
 }
 
-test('静态钉：DB 名与版本与 db.ts 一致（不改 DB_VERSION，保持 12）', () => {
+test('静态钉：DB 名与版本与 db.ts 一致（W13-01 起为 15）', () => {
   const dbSrc = readFileSync(new URL('../../src/services/chat/db.ts', import.meta.url), 'utf8')
-  assert.match(dbSrc, /const DB_VERSION = 12\b/)
+  assert.match(dbSrc, /const DB_VERSION = 15\b/)
   assert.match(dbSrc, /openDB<ChatDB>\('chat-demo', DB_VERSION/)
 })
 

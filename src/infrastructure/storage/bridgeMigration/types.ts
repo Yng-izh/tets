@@ -19,7 +19,7 @@ export const BRIDGE_JOURNAL_SCHEMA_VERSION = 1
  * 支持导入的旧库版本。
  *
  * 08 §5.2 第 2 步要求「至少覆盖 v12–v15 的支持路径」；`src/services/chat/db.ts` 的
- * `DB_VERSION` 现为 12，历史发布过的壳依次到过 v15。**白名单而不是「>= 12」**：
+ * `DB_VERSION` 自 W13-01 起为 15（历史发布过的壳依次到过 v12–v15）。**白名单而不是「>= 12」**：
  * v16 及以后的旧库结构我们没见过，`>=` 会把「未知 schema」当成「已知 schema 的升级」静默放过，
  * 那正好是 08 明令禁止的「假定能读」。未知版本一律拒绝，由上层的发布决策补支持路径。
  */
@@ -29,10 +29,96 @@ export const BRIDGE_SUPPORTED_SOURCE_VERSIONS: readonly number[] = [12, 13, 14, 
 export const BRIDGE_TARGET_SCHEMA_VERSION = 15
 
 /**
- * 需要搬运的旧 object store（都是用户数据）。
+ * **v12 就有的**、必须搬运的旧 object store（都是用户数据）。
  * 名字与 `db.ts` 的 v12 建库语句逐字对应——写错一个字母就等于「迁移成功但数据没搬」。
+ *
+ * 缺表语义（v12 旧库本该有）：登记为 0 条，而不是假装读过。
  */
 export const LEGACY_MIGRATED_STORES: readonly string[] = ['sessions', 'sessionSummaries', 'files', 'appAssets']
+
+/**
+ * **v13–v15 新增的**、需要搬运的旧 object store（同样是用户数据，不是残渣）。
+ *
+ * 为什么单列一层而不是直接并进 `LEGACY_MIGRATED_STORES`：这三张表在 v12 库里**根本不存在**。
+ * 真机覆盖升级时旧库可能是 v12（没有它们）也可能是 v13/v14/v15（有它们），所以口径是
+ * **「源库有就必搬，没有就不出现在快照里」**：
+ *   · 有 ⇒ 逐条搬运并对账（少搬一条就是静默丢失，见 tests/unit/w13-01-bridge-v15.test.mjs 的 v15 用例）；
+ *   · 没有 ⇒ 不登记成 0 条，避免把「这个旧库没有这张表」写成「这张表里 0 条数据」——
+ *     后者会让「快照形状」与「v12 的真正形状」不再一一对应（v12 的对账基准就是 4 张表）。
+ *
+ * 三个名字逐字抄自线上 2.0.2（IndexedDB `DB_VERSION = 15`，见 `db.ts` 的 `upgradeChatDB`）：
+ *   · `attachments`（v13）：文档附件元数据，索引 `sha256` / `parsedTextPath`，主键 `id`；
+ *   · `attachmentTexts`（v13）：解析全文，主键 `key`（= `${sha256}:${parserVersion}`），索引 `sha256`；
+ *   · `sessionMemory`（v14）：窗口记忆，主键 `id`（= `${sessionId}:${key}`），索引 `sessionId`。
+ */
+export const LEGACY_MIGRATED_OPTIONAL_STORES: readonly string[] = [
+  'attachments',
+  'attachmentTexts',
+  'sessionMemory',
+]
+
+/** 全部可能被搬运的 store（v12 层 + v13–v15 层）。只用于「认不认识这个名字」的判定。 */
+export const LEGACY_ALL_MIGRATED_STORES: readonly string[] = [
+  ...LEGACY_MIGRATED_STORES,
+  ...LEGACY_MIGRATED_OPTIONAL_STORES,
+]
+
+/**
+ * 每个 store 的主键字段名。
+ *
+ * 为什么必须逐 store 写死而不是统一 `id`：`attachmentTexts` 的主键是 `key`
+ * （`${sha256}:${parserVersion}`），`appAssets` 是固定 `key`。写错一个就等于
+ * 「条数对得上、主键全空」，而主键是 upsert 与对账的唯一依据。
+ */
+export const LEGACY_STORE_PRIMARY_KEYS: Readonly<Record<string, string>> = {
+  sessions: 'id',
+  sessionSummaries: 'id',
+  files: 'id',
+  appAssets: 'key',
+  attachments: 'id',
+  attachmentTexts: 'key',
+  sessionMemory: 'id',
+}
+
+/** 主键字段名（未登记的 store 按 `id`——它是 v12 四张表里三张的主键，也是新加 store 的主流形状）。 */
+export const legacyPrimaryKeyOf = (store: string): string => LEGACY_STORE_PRIMARY_KEYS[store] ?? 'id'
+
+/**
+ * 每个旧 store 在 **staging 库**里的表名。
+ *
+ * 为什么不能一律同名：`attachments` 这个名字在 staging 里已经被**桥自己的附件账**
+ * （`STAGING_TABLES.attachments`，行是 `{id, origin, sha256, bytes}`）占用。旧 store 的
+ * `attachments` 行（文档附件元数据）与它不是同一种东西，撞进同一张表就是「两份不同的数据
+ * 互相 upsert 覆盖」，对账会显示一致而实际两边都坏了。所以旧 store 落 staging 时一律加
+ * `legacy_` 前缀区分；未登记的 store（v12 四张）保持同名（历史对账基准不变）。
+ */
+export const LEGACY_STORE_STAGING_TABLES: Readonly<Record<string, string>> = {
+  attachments: 'legacy_attachments',
+  attachmentTexts: 'legacy_attachment_texts',
+  sessionMemory: 'legacy_session_memory',
+}
+
+/** 旧 store → staging 表名（未登记 = 同名）。staging 写入与对账读取必须都走这里，否则两端对不上。 */
+export const legacyStagingTableOf = (store: string): string => LEGACY_STORE_STAGING_TABLES[store] ?? store
+
+/**
+ * 每个旧 store 在**目标 SQLite 库**里落到哪张表（`sqlite/schema.ts` 的 `TABLE_SCHEMAS`）。
+ *
+ * 这张表是「不新增表」的落点：值必须全部是 schema 里已登记的表名
+ * （`tests/unit/w13-01-bridge-v15.test.mjs` 用 `TABLE_SCHEMAS` 反向断言，写个不存在的表就红）。
+ * 注意 SQLite 侧是**规范化**的（附件拆成 `attachment_meta` / `file_objects` / `attachment_texts`，
+ * 会话拆成 `sessions` / `messages` / …），所以这不是一一对应表，而是「这个旧 store 的数据归哪张表管」。
+ */
+export const LEGACY_STORE_TARGET_TABLES: Readonly<Record<string, string>> = {
+  sessions: 'sessions',
+  /** 摘要在 SQLite 侧没有独立表：它是 `sessions` 行的投影（标题 / 时间戳 / 引用原件由消息与大表派生）。 */
+  sessionSummaries: 'sessions',
+  files: 'file_objects',
+  appAssets: 'app_assets',
+  attachments: 'attachment_meta',
+  attachmentTexts: 'attachment_texts',
+  sessionMemory: 'session_memory',
+}
 
 /**
  * 只登记、不搬运的旧 store，理由逐条写死：
@@ -182,6 +268,28 @@ export type LegacySettingsSnapshot = {
   readonly semantics: Readonly<Record<string, string>>
 }
 
+/**
+ * 旧库规范化快照里的「二进制对象」清单（W13-01 B）。
+ *
+ * 为什么单独列：`files` 之外的行也可能带 `Blob`（`appAssets` 的聊天背景图就是），而 `Blob` 既进不了
+ * `postMessage` 的 JSON、也进不了 `canonicalJson`。做法是**两路并行**：
+ *   · 行里那一格换成确定性摘要 `{__blob, size, type, sha256}`（进规范化序列化、参与对账）；
+ *   · 真实字节在这里登记，由 staging 按 sha256 校验后落盘 —— 摘要是校验用的，**不是替换用的**，
+ *     用户的背景图必须原样搬过去。
+ *
+ * `ref` 是字节在 staging 里的存放键（`asset:<store>:<key>:<field>`），与附件的 `fileId` 命名空间
+ * 刻意分开：两类字节都经 `StagingTx.putOriginal(ref, bytes)` 落盘，键不能互相覆盖。
+ */
+export type SnapshotBinary = {
+  readonly ref: string
+  readonly store: string
+  readonly key: string
+  readonly field: string
+  readonly sha256: string
+  readonly bytes: number
+  readonly type: string
+}
+
 /** 旧库的规范化快照（迁移的唯一输入，也是对账的唯一基准）。 */
 export type SourceSnapshot = {
   readonly sourceVersion: number
@@ -193,17 +301,39 @@ export type SourceSnapshot = {
   readonly attachments: readonly AttachmentRecord[]
   /** 非空 = 旧数据已损坏，不允许开始迁移。 */
   readonly corruptAttachments: readonly CorruptAttachment[]
+  /**
+   * `files.blob` 之外的二进制字段（例如 `appAssets.blob` 的背景图）。可缺省以保持旧快照可构造；
+   * 导出器每次都填（可能是空数组）。空数组 = 这个旧库没有这类字段。
+   */
+  readonly binaries?: readonly SnapshotBinary[]
   readonly settings: LegacySettingsSnapshot
   readonly sourceFingerprint: string
 }
 
-/** 对账项 id。**六类都要过**，任何一项不一致即整体失败（08 §5.2 第 4 步）。 */
+/**
+ * 旧库里有、但**目标 SQLite 侧没有专用列**的字段（显式未投影，W13-01 A 的现场结论）。
+ *
+ * 为什么要有这张表，而不是「搬的时候顺手丢掉」：`sessions` 表的 DDL 里**没有**分支来源列
+ * （`schema.ts` 里那句注释写得很清楚：刻意不放 group_id / 分支来源列，加了就是永远 NULL 的死列，
+ * 等真正接线时按 schemaVersion+1 迁移补列）。没有列就不许硬塞，也**不许静默丢** ——
+ * 所以这里把它登记成「已知未投影」，由对账项 `branch-projection` 逐条数出来并写进报告：
+ *   · `branchOf` 在旧库 ⇒ 进快照 ⇒ 落 staging（payload 原样往返，一个字不丢）；
+ *   · 落到 SQLite 时它进 `sessions.payload`（整份会话对象的保真往返），不进列；
+ *   · 要变成可查询的列 = 单独开工作包加列 + 迁移（本 WP 的白名单里没有 schema.ts）。
+ */
+export const LEGACY_UNPROJECTED_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  sessionSummaries: ['branchOf'],
+  sessions: ['branchOf'],
+}
+
+/** 对账项 id。**七类都要过**，任何一项不一致即整体失败（08 §5.2 第 4 步）。 */
 export const RECONCILE_CHECKS = [
   'record-counts',
   'record-ids',
   'session-tree',
   'session-branch',
   'attachment-sha256',
+  'branch-projection',
   'settings-semantics',
   'source-fingerprint',
 ] as const

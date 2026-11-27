@@ -17,7 +17,7 @@
  *     原件的附件」是旧产品既有降级状态（contracts/chat.ts 里写明「只展示文件名、不进请求」），
  *     如实登记为 `origin: 'absent'`，不算迁移制造的丢失。
  */
-import { canonicalJson } from '../../../services/chat/protection/canonical.js'
+import { canonicalJson, withBinaryDescriptors } from '../../../services/chat/protection/canonical.js'
 import { originalBytes, utf8Bytes } from './bytes.js'
 import { BridgeRefusedError } from './errors.js'
 import type { ExportDeps } from './ports.js'
@@ -25,19 +25,23 @@ import { settingsEntriesWithPrefix, settingsSemantics } from './settings.js'
 import {
   BRIDGE_SUPPORTED_SOURCE_VERSIONS,
   BRIDGE_TARGET_SCHEMA_VERSION,
+  LEGACY_ALL_MIGRATED_STORES,
+  LEGACY_MIGRATED_OPTIONAL_STORES,
   LEGACY_MIGRATED_STORES,
   LEGACY_REQUIRED_STORES,
   LEGACY_SETTINGS_PREFIX,
   LEGACY_SKIPPED_STORES,
+  legacyPrimaryKeyOf,
   type AttachmentRecord,
   type CorruptAttachment,
   type LegacyRow,
+  type SnapshotBinary,
   type SnapshotStore,
   type SourceSnapshot,
 } from './types.js'
 
-/** 主键字段名。`appAssets` 用固定 key（背景图等全局素材），其余用 id。 */
-const primaryKeyOf = (store: string): string => (store === 'appAssets' ? 'key' : 'id')
+/** 主键字段名。逐 store 查表（`appAssets` / `attachmentTexts` 的键是 `key`，其余是 `id`）。 */
+const primaryKeyOf = (store: string): string => legacyPrimaryKeyOf(store)
 
 const isRecord = (value: unknown): value is LegacyRow =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -122,8 +126,62 @@ const normalizeFiles = async (
   return normalized
 }
 
-/** 会话里引用到的附件 id → 引用它的消息 id 列表（去重保序；只为定位方便，不参与判定）。 */
-const collectAttachmentRefs = (sessions: readonly LegacyRow[]): Map<string, string[]> => {
+/** 二进制字节在 staging 里的存放键（与附件的 `fileId` 命名空间分开，互不覆盖）。 */
+export const binaryRefOf = (store: string, key: string, fieldPath: string): string =>
+  `asset:${store}:${key}:${fieldPath}`
+
+/**
+ * `files` **之外**的 store 的规范化：把行里的二进制（`Blob` / `ArrayBuffer` / TypedArray）换成
+ * 确定性摘要描述，并把真实字节登记进 `binaries` 清单。
+ *
+ * 为什么 `files` 不走这里：`files.blob` 是**附件原件**，它有专门的两条通道
+ * （`attachment_meta` 的 digest 账 + 原件目录），且「行在、字节不在」属于损坏（`corruptAttachments`）。
+ * 这里处理的是别的 store 里的二进制 —— 典型是 `appAssets` 的聊天背景图：
+ *   · 摘要进规范化序列化（`{__blob, size, type, sha256}`）⇒ 参与 store 哈希与源指纹，保确定性；
+ *   · 字节进 `binaries` ⇒ staging 按 sha256 校验后落盘，**背景图不会因为「规范化不认识 Blob」而丢**。
+ *
+ * 之前这里直接 `canonicalJson(row)`，遇到 `Blob` 抛错 ⇒ 只要用户设过自定义背景图，迁移必然
+ * `record-corrupt`（W13-01 B 的现场证据）。现在的口径是：二进制有确定的表示，且字节照搬。
+ */
+const normalizeBinaryRows = async (
+  store: string,
+  rows: readonly LegacyRow[],
+  deps: ExportDeps,
+  binaries: SnapshotBinary[],
+): Promise<LegacyRow[]> => {
+  const keyField = primaryKeyOf(store)
+  const normalized: LegacyRow[] = []
+  for (const row of rows) {
+    const rawKey = row[keyField]
+    const keyText = typeof rawKey === 'string' ? rawKey : ''
+    let value: unknown
+    try {
+      value = await withBinaryDescriptors(row, deps.checksum.sha256, {
+        onBinary: (visit) => {
+          binaries.push({
+            ref: binaryRefOf(store, keyText, visit.path.join('.')),
+            store,
+            key: keyText,
+            field: visit.path.join('.'),
+            sha256: visit.sha256,
+            bytes: visit.bytes.byteLength,
+            type: visit.type,
+          })
+        },
+      })
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new BridgeRefusedError(
+        'record-corrupt',
+        `${store} 主键 ${keyText} 的行含无法规范化序列化的值（${detail}）：拒绝迁移`,
+      )
+    }
+    normalized.push(isRecord(value) ? value : row)
+  }
+  return normalized
+}
+
+/** 会话里引用到的附件 id → 引用它的消息 id 列表（去重保序；只为定位方便，不参与判定）。 */const collectAttachmentRefs = (sessions: readonly LegacyRow[]): Map<string, string[]> => {
   const refs = new Map<string, string[]>()
   const push = (fileId: string, messageId: string): void => {
     const list = refs.get(fileId) ?? []
@@ -165,12 +223,19 @@ export const exportLegacySnapshot = async (deps: ExportDeps): Promise<SourceSnap
   }
 
   const storeNames = [...(await deps.source.storeNames())]
-  const known = new Set([...LEGACY_MIGRATED_STORES, ...LEGACY_SKIPPED_STORES])
+  const known = new Set([...LEGACY_ALL_MIGRATED_STORES, ...LEGACY_SKIPPED_STORES])
   const unknownStores = storeNames.filter((name) => !known.has(name))
   if (unknownStores.length > 0) {
+    // 两种「没有」必须分开说（W13-01 A）：
+    //   · 不认识 → 继续拒绝迁移（搬不走的 store 就是静默丢失）；
+    //   · 认识但本机没有 → 不是错误（v12 库里根本没有 v13–v15 的三张表），下面按 0 条/不登记处理。
+    const knownButMissing = [...known].filter((name) => !storeNames.includes(name)).sort()
     throw new BridgeRefusedError(
       'unknown-object-store',
-      `旧库有未登记的 object store：${unknownStores.join(', ')}（搬不走 = 静默丢失，拒绝迁移）`,
+      `旧库有未登记的 object store：${unknownStores.join(', ')}（搬不走 = 静默丢失，拒绝迁移）。` +
+        `认识的 store 共 ${known.size} 个；本机没有的已知 store：` +
+        `${knownButMissing.length === 0 ? '（无）' : knownButMissing.join(', ')}` +
+        '。「本机没有」与「不认识」不是一回事：前者按 0 条或不进快照处理，只有后者才拒绝',
     )
   }
   const missingRequired = LEGACY_REQUIRED_STORES.filter((name) => !storeNames.includes(name))
@@ -183,8 +248,22 @@ export const exportLegacySnapshot = async (deps: ExportDeps): Promise<SourceSnap
 
   const originals = new Map<string, OriginalDigest>()
   const corruptAttachments: CorruptAttachment[] = []
+  const binaries: SnapshotBinary[] = []
   const stores: SnapshotStore[] = []
   let sessionRows: readonly LegacyRow[] = []
+
+  /** 读一张表 → 规范化 → 记账。`files` 之外的表还要把二进制摘成「描述 + 字节清单」。 */
+  const pushStore = async (name: string, raw: readonly LegacyRow[]): Promise<void> => {
+    const records = name === 'files'
+      ? await normalizeFiles(raw, deps, originals, corruptAttachments)
+      : await normalizeBinaryRows(name, raw, deps, binaries)
+    if (name === 'sessions') {
+      sessionRows = raw
+    }
+    const ids = collectIds(name, raw)
+    const sha256 = await deps.checksum.sha256(utf8Bytes(canonicalOf(records, name)))
+    stores.push({ name, count: records.length, ids, sha256, records })
+  }
 
   for (const name of LEGACY_MIGRATED_STORES) {
     if (!storeNames.includes(name)) {
@@ -192,16 +271,17 @@ export const exportLegacySnapshot = async (deps: ExportDeps): Promise<SourceSnap
       stores.push({ name, count: 0, ids: [], sha256: await deps.checksum.sha256(utf8Bytes(canonicalOf([], name))), records: [] })
       continue
     }
-    const raw = await deps.source.readAll(name)
-    const records = name === 'files'
-      ? await normalizeFiles(raw, deps, originals, corruptAttachments)
-      : raw
-    if (name === 'sessions') {
-      sessionRows = raw
+    await pushStore(name, await deps.source.readAll(name))
+  }
+
+  // v13–v15 新增的三张表：**源库有就必搬**（少搬一条就是静默丢失），没有就不进快照。
+  // 为什么不登记成 0 条：v12 的对账基准就是那 4 张表，把「这个旧库没有这张表」写成
+  // 「这张表 0 条」会让快照形状与 v12 的真实形状不再对应（分层理由见 types.ts）。
+  for (const name of LEGACY_MIGRATED_OPTIONAL_STORES) {
+    if (!storeNames.includes(name)) {
+      continue
     }
-    const ids = name === 'files' ? collectIds(name, raw) : collectIds(name, records)
-    const sha256 = await deps.checksum.sha256(utf8Bytes(canonicalOf(records, name)))
-    stores.push({ name, count: records.length, ids, sha256, records })
+    await pushStore(name, await deps.source.readAll(name))
   }
 
   const refs = collectAttachmentRefs(sessionRows)
@@ -245,6 +325,8 @@ export const exportLegacySnapshot = async (deps: ExportDeps): Promise<SourceSnap
     stores,
     attachments,
     corruptAttachments,
+    // 二进制字节的搬运清单（`files.blob` 之外）：staging 会重读源、核 sha256 后落盘。
+    binaries,
     settings: { entries, semantics },
     sourceFingerprint,
   }

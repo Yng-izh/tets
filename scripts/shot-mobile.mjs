@@ -96,7 +96,7 @@ export const DEFAULT_PORT = 5420
 export const DEFAULT_DIST = 'dist'
 
 /** 与 src/services/chat/db.ts 的 DB_VERSION 保持一致；fixture 建库结构必须与之一致 */
-export const DB_VERSION = 12
+export const DB_VERSION = 15
 /** 假 Key：只喂给界面让「服务配置」不是空态；订单接口被 route 拦掉，不会真的发出去 */
 const FIXTURE_API_KEY = 'sk-shot-mobile-fixture-0000'
 /**
