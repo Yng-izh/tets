@@ -4,7 +4,7 @@
 >
 > **快照基准：`acf6826`**（`origin/main` tip，2026-11-19 12:28:21 +0800）· 采集时间：2026-11-19 18:55 (+0800)
 >
-> **扫描范围**：`src/**` 的 **219** 个源文件。
+> **扫描范围**：`src/**` 的 **242** 个源文件。
 >
 > 拆分：`.ts` 162 / `.tsx` 56 / `.html` 1 = 219（P2-5 新增 `src/services/chat/pureSessions.ts` 与 `src/services/chat/sessionRepository.ts` 后 +2）。上一版写 190，是缺了 `#237`（`fetch` 通道计数、`readBytesOf`）与 `#243`（设备指纹）新增的 5 个文件。
 >
@@ -36,7 +36,7 @@
 
 ## 盘点表
 
-**总计 123 条命中**（`已有兜底` 71 / `无风险` 38 / `真实漏洞` 5 / `需动态验证` 9）；风险分布：高 4、中 10、低 109。
+**总计 124 条命中**（`已有兜底` 71 / `无风险` 39 / `真实漏洞` 5 / `需动态验证` 9）；风险分布：高 4、中 10、低 110。
 
 | 文件:行 | 假设内容 | 类别 | 风险(高/中/低) | 处置(已有兜底/需探测/需动态验证/拆单) |
 | --- | --- | --- | --- | --- |
@@ -238,7 +238,7 @@
 | --- | --- | --- | --- | --- | --- |
 | `localStorage` | 16 | 15 | 1 | 0 | 0 |
 | `AbortController` | 14 | 14 | 0 | 0 | 0 |
-| `Body.text/arrayBuffer` | 16 | 10 | 6 | 0 | 0 |
+| `Body.text/arrayBuffer` | 17 | 10 | 7 | 0 | 0 |
 | `Capacitor.isNativePlatform` | 10 | 2 | 8 | 0 | 0 |
 | `URL.createObjectURL` | 7 | 3 | 4 | 0 | 0 |
 | `URL.revokeObjectURL` | 7 | 2 | 5 | 0 | 0 |
@@ -289,3 +289,4 @@
 - 复核（2026-11-20 12:20，基准 `e5ee313`，本单 #386 分支 `feat/scroll-to-bottom-386`）：新增 1 个 `.tsx`（`src/components/session/ScrollToBottomButton.tsx`）与 1 个 `.ts`（同名 `.module.css.d.ts` 类型声明），扫描范围 212 → **214** 个源文件。新文件不碰 storage / clipboard / fetch / Capacitor，也不直接调 `matchMedia`（reduced-motion 判定走既有的 `src/utils/usePresence.ts` 的 `prefersReducedMotion()`），**命中总数仍是 122 条**，各能力计数与风险分布（高 4 / 中 9 / 低 109）未变；`src/components/messages/MessageList.tsx` 因新增 import 与一段按钮状态逻辑整体下移，`ResizeObserver` 两处从 `:110` / `:125` → **`:195` / `:212`**、`CSS.escape` 从 `:195` → **`:282`**。
 
 - 复核（2026-11-27，P2-5 分支 `refactor/p2-5`）：新增 2 个 `.ts` 源文件（`src/services/chat/pureSessions.ts`、`src/services/chat/sessionRepository.ts`），扫描范围 217 → **219** 个源文件。两文件不触碰任何宿主能力，**命中总数仍是 123**，结论分布（已有兜底 71 / 无风险 38 / 真实漏洞 5 / 需动态验证 9）与风险分布（高 4 / 中 10 / 低 109）未变。
+- 复核（2026-11-27，C6-fix，P2 统一复审 §8-5）：扫描范围 219 → **242** 个源文件。命中总数 123 → **124**（`无风险` 38 → **39**，风险分布低 109 → **110**；`已有兜底` 71、`真实漏洞` 5、`需动态验证` 9 不变），差额是 `Body.text/arrayBuffer` 16 → **17**（新增 `src/services/chat/protection/idbBackends.ts:64` 的 `blob.arrayBuffer()`，无风险）。注意：本表 §明细里的部分 `文件:行` 已落后于代码（P2 抽离后行号位移，测试只钉统计数字不钉 host 明细行号），不在本次范围，需要时另开单按实跑命中清单重生成。

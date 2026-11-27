@@ -13,10 +13,17 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const pureDir = path.join(root, 'src/services/chat/pure')
+// 严格口径（裸全局 / 时钟 / 随机 / 定时器 / eval / 方括号 / 前缀）与 scripts/check-architecture.mjs 共用同一实现，保证两道守卫对齐
+const arch = await import(pathToFileURL(path.join(root, 'scripts', 'check-architecture.mjs')).href)
+// 带理由的存量豁免与 check-architecture 的 ALLOWLIST 同源（file → 被豁免的名字）
+const PURITY_ALLOW = new Map()
+for (const e of arch.ALLOWLIST) {
+  if (e.rule === 'ARCH-PURE-NONDET' || e.rule === 'ARCH-PURE-GLOBAL') PURITY_ALLOW.set(e.file, [...(PURITY_ALLOW.get(e.file) ?? []), `global:${e.detail}`])
+}
 
 /**
  * 去掉块注释与行注释：注释里提到 window / i18n 不算依赖。
@@ -120,8 +127,8 @@ const FORBIDDEN_GLOBAL = [
   { name: 'require:non-literal', re: /\brequire\s*\(\s*(?!['"][^'"]*['"]\s*\))/ },
 ]
 
-/** 扫一段源码，返回命中的违规名（去重） */
-export const scanSource = (source) => {
+/** 扫一段源码，返回命中的违规名（去重）。closure=true 只用旧口径（闭包里的 utils/format 等合法使用 Date，不在纯度范围内） */
+export const scanSource = (source, { closure = false } = {}) => {
   const code = stripI18nTypeImports(stripComments(source))
   const hits = new Set()
   for (const specifier of specifiersOf(code)) {
@@ -134,6 +141,11 @@ export const scanSource = (source) => {
   for (const rule of FORBIDDEN_GLOBAL) {
     if (rule.re.test(code)) {
       hits.add(`global:${rule.name}`)
+    }
+  }
+  if (!closure) {
+    for (const hit of arch.pureStrictHits(arch.codeOnly(source))) {
+      hits.add(`global:${hit.name}`)
     }
   }
   return [...hits].sort()
@@ -184,7 +196,7 @@ const closureOf = (entries) => {
 const rel = (file) => path.relative(root, file).split(path.sep).join('/')
 
 // pureMessages.ts 不在 pure/ 下（P2-4 切片），单列并入扫描，作为 p2-messages-pure 之外的第二道守卫
-const extraPureFiles = [path.join(root, 'src/services/chat/pureMessages.ts')]
+const extraPureFiles = arch.CONFIG.pureFiles.map((file) => path.join(root, file))
 const pureFiles = [
   ...(fs.existsSync(pureDir) ? walk(pureDir).filter((file) => /\.(ts|tsx|js|mjs)$/.test(file)) : []),
   ...extraPureFiles.filter((file) => fs.existsSync(file)),
@@ -200,7 +212,8 @@ test('[0] pure/ 目录存在且非空（防止守卫扫空目录后空转通过�
 test('[1] 直接依赖：pure/ 下每个文件零平台依赖', () => {
   const violations = []
   for (const file of pureFiles) {
-    const hits = scanSource(fs.readFileSync(file, 'utf8'))
+    const allowed = PURITY_ALLOW.get(rel(file)) ?? []
+    const hits = scanSource(fs.readFileSync(file, 'utf8')).filter((hit) => !allowed.includes(hit))
     if (hits.length > 0) {
       violations.push(`${rel(file)}: ${hits.join(', ')}`)
     }
@@ -213,7 +226,7 @@ test('[2] 传递依赖：pure/ 的相对 import 闭包同样零平台依赖，�
   assert.deepEqual(unresolved, [], '闭包里有解析不到的相对 import，守卫会漏扫')
   const violations = []
   for (const [file, source] of files) {
-    const hits = scanSource(source)
+    const hits = scanSource(source, { closure: true })
     if (hits.length > 0) {
       violations.push(`${rel(file)}: ${hits.join(', ')}`)
     }
@@ -254,6 +267,22 @@ test('[3] 负向自证：违规样本逐条被扫出，干净样本零命中', (
     ["const m = await import('@capacitor' + '/core')", 'global:dynamic-import:non-literal'],
     ['const m = await import(name)', 'global:dynamic-import:non-literal'],
     ["const r = require('@cap' + 'acitor/core')", 'global:require:non-literal'],
+    // C6-fix：非确定性 / 裸全局 / 方括号 / 可选链（与 check-architecture 同口径）
+    ['const t = Date.now()', 'global:Date'],
+    ['const t = new Date()', 'global:Date'],
+    ['const r = Math.random()', 'global:Math.random'],
+    ['const t = performance.now()', 'global:performance'],
+    ['const u = crypto.randomUUID()', 'global:crypto'],
+    ['setTimeout(() => 1, 0)', 'global:setTimeout'],
+    ['setInterval(f, 1)', 'global:setInterval'],
+    ['setImmediate(f)', 'global:setImmediate'],
+    ["const w = window['x']", 'global:window'],
+    ["const g = globalThis['Date']", 'global:globalThis'],
+    ['const w = window?.x', 'global:window'],
+    ['const w = typeof window', 'global:window'],
+    ["const e = eval('1')", 'global:eval'],
+    ["const f = new Function('return 1')", 'global:new Function'],
+    ['const t = `${Date.now()}`', 'global:Date'],
   ]
   for (const [source, expected] of dirty) {
     assert.ok(scanSource(source).includes(expected), `扫描器没报出 ${expected}：${source}`)
@@ -266,6 +295,8 @@ test('[3] 负向自证：违规样本逐条被扫出，干净样本零命中', (
     // 字面量动态 import、字符串里含 // 或 /* 但不含违规，均不误报
     "const u = 'http://example.com/*'\nexport const d = () => import('./other.js')",
     "export const s = 'self-contained'\nexport const t = 'myself.'",
+    "// Date.now() window setTimeout\nexport const g = 'new Date() eval'\nexport const h = `Math.random window ${1}`",
+    'export const k = { createdAt: 1 }\nexport const m = k.createdAt + obj.Date + obj.performance',
     // P2-8 唯一豁免：语句级 import type 从 i18n 取类型（含多行写法）
     "import type { TranslationKey } from '../../../i18n/index.js'\nexport const e = 1",
     "import type {\n  TranslationKey,\n  TranslationMessage,\n} from '../../../i18n/index.js'\nexport const f = 1",
@@ -273,6 +304,14 @@ test('[3] 负向自证：违规样本逐条被扫出，干净样本零命中', (
   for (const source of clean) {
     assert.deepEqual(scanSource(source), [], `干净样本被误报：${source}`)
   }
+})
+
+test('[3b] pure 文件集合含 pureMessages / pureSessions / waitHintController；存量豁免只有 pureSessions 的 Date', () => {
+  const names = pureFiles.map(rel)
+  for (const f of ['src/services/chat/pureMessages.ts', 'src/services/chat/pureSessions.ts', 'src/services/chat/waitHintController.ts']) {
+    assert.ok(names.includes(f), `${f} 应在扫描集合里`)
+  }
+  assert.deepEqual([...PURITY_ALLOW], [['src/services/chat/pureSessions.ts', ['global:Date']]])
 })
 
 test('[4] 负向自证：真实闭包里临时注入违规后会被抓到', () => {

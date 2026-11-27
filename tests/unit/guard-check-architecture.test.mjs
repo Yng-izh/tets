@@ -26,6 +26,10 @@ const CLEAN = {
   'src/services/chat/pure/b.ts': 'export const b = 1\n',
   'src/services/chat/pure/c.ts': "export const c = 'window. in a string is text, import (x) too'\n",
   'src/services/chat/pure/d.ts': "import type { K } from '../../../i18n/index.js'\nexport const d: K = 'k'\n",
+  // CONFIG.pureFiles 显式清单里的纯文件（不在 pure/ 目录下）
+  'src/services/chat/pureMessages.ts': 'export const m = 1\n',
+  'src/services/chat/pureSessions.ts': 'export const ps = 1\n',
+  'src/services/chat/waitHintController.ts': 'export const w = 1\n',
   'src/services/contracts/api.ts': 'export type Api = { id: string }\n',
   'src/services/contracts/chat.ts': "import type { Api } from './api.js'\nexport type Chat = Api\n",
   'src/i18n/index.ts': "export type K = string\nexport const translate = (k: K) => k\n",
@@ -195,7 +199,7 @@ test('[10] allowlist：登记的存量放行并计数；新增违规 / 超上限
 })
 
 test('[11] 失败关闭：扫描范围异常 / 解析不到 / 缺 src → exit 2（不是静默通过）', () => {
-  const fewPure = makeTree({ 'src/services/chat/pure/c.ts': null, 'src/services/chat/pure/d.ts': null })
+  const fewPure = makeTree({ [A]: null, 'src/services/chat/pure/b.ts': null, 'src/services/chat/pure/c.ts': null, 'src/services/chat/pure/d.ts': null })
   assert.equal(run(fewPure).code, 2)
   const noContracts = makeTree({ 'src/services/contracts/chat.ts': null })
   assert.equal(run(noContracts).code, 2)
@@ -219,5 +223,109 @@ test('[13] 真实仓库：check:architecture exit 0，且 allowlist 数量与上
   const r = exec([])
   assert.equal(r.code, 0, r.out)
   assert.match(r.out, /check:architecture PASS/)
-  assert.match(r.out, /规则 9 条/)
+  assert.match(r.out, /规则 10 条/)
+})
+
+// ───────────── C6-fix：纯度守卫（非确定性 / 平台全局 / 显式纯文件清单）─────────────
+const NONDET = [
+  ['new Date', 'export const t = new Date(1)'],
+  ['Date()', 'export const t = Date()'],
+  ['Date.now', 'export const t = Date.now()'],
+  ['Math.random', 'export const t = Math.random()'],
+  ['Math[random]', "export const t = Math['random']()"],
+  ['performance', 'export const t = performance.now()'],
+  ['crypto', 'export const t = crypto.randomUUID()'],
+  ['setTimeout', 'export const t = setTimeout(() => 1, 0)'],
+  ['setInterval', 'export const t = setInterval(() => 1, 5)'],
+  ['setImmediate', 'export const t = setImmediate(() => 1)'],
+  ['globalThis.Date', 'export const t = globalThis.Date.now()'],
+  ['globalThis[Date]', "export const t = globalThis['Date'].now()"],
+  ['self.setTimeout', 'export const t = self.setTimeout(() => 1, 0)'],
+  ['window?.setTimeout', 'export const t = window?.setTimeout(() => 1, 0)'],
+  ['eval', "export const t = eval('1')"],
+  ['new Function', "export const t = new Function('return 1')"],
+  ['Function(', "export const t = Function('return 1')"],
+  ['模板 ${} 内', 'export const t = `${Date.now()}`'],
+]
+const GLOBALS_BAD = [
+  ['裸 window', 'export const t = typeof window'],
+  ['window["x"]', "export const t = window['innerWidth']"],
+  ['window?.x', 'export const t = window?.innerWidth'],
+  ['globalThis[...]', "export const t = globalThis['localStorage']"],
+  ['裸 document', 'export const t = [document]'],
+  ['fetch', 'export const t = fetch'],
+  ['globalThis.fetch', 'export const t = globalThis.fetch'],
+]
+const PURE_TARGETS = ['src/services/chat/pure/b.ts', 'src/services/chat/pureMessages.ts', 'src/services/chat/pureSessions.ts', 'src/services/chat/waitHintController.ts']
+
+test('[14] ARCH-PURE-NONDET：时钟/随机/定时器/eval 在 pure/ 与显式纯文件清单里逐个变红', () => {
+  for (const file of PURE_TARGETS) {
+    for (const [label, code] of NONDET) {
+      const dir = makeTree({ [file]: `${code}\n` })
+      const { code: exit, out } = run(dir)
+      assert.equal(exit, 1, `${file} ${label} 应变红：\n${out}`)
+      assert.match(out, new RegExp(`${file}:1  ARCH-PURE-(NONDET|GLOBAL)`), `${file} ${label}：\n${out}`)
+      // 不经全局对象前缀的写法必须归到 NONDET；globalThis/self/window 前缀至少被 GLOBAL 或 NONDET 拦下
+      if (!/^(globalThis|self|window)/.test(label)) assert.ok(out.includes(`${file}:1  ARCH-PURE-NONDET`), `${file} ${label} 应为 NONDET：\n${out}`)
+    }
+  }
+})
+
+test('[15] ARCH-PURE-GLOBAL：裸全局 / 方括号 / 可选链 / fetch 变红（含显式纯文件清单）', () => {
+  for (const file of PURE_TARGETS) {
+    for (const [label, code] of GLOBALS_BAD) {
+      const dir = makeTree({ [file]: `${code}\n` })
+      const { code: exit, out } = run(dir)
+      assert.equal(exit, 1, `${file} ${label} 应变红：\n${out}`)
+      assert.ok(out.includes(`${file}:1  ARCH-PURE-GLOBAL`), `${file} ${label}：\n${out}`)
+    }
+  }
+})
+
+test('[16] 纯度守卫不误报：注释 / 字符串 / 正则字面量 / 属性名 / 注入参数里的同名词', () => {
+  const clean = [
+    '// Date.now() window setTimeout\n/* new Date() globalThis */\nexport const a = 1',
+    "export const a = 'Date.now() window[x] new Function'\nexport const b = \"setTimeout eval\"",
+    'export const a = `Date.now() window ${1 + 1} Math.random`',
+    "export const a = /['\"]window/.test('x')\nexport const b = 2",
+    'export const a = { createdAt: 1, updatedAt: 2 }\nexport const b = a.createdAt + mydate + isDated',
+    'export const f = (now: () => number, setTimer: (fn: () => void, ms: number) => void) => setTimer(() => now(), 1)',
+    'export const a = x.performance + obj.crypto + o.Date + o.window',
+    "export const a = 'x'\n// 以下是 Datetime、selfie、windowing\nexport const Dated = a, selfish = 1",
+  ]
+  for (const code of clean) {
+    for (const file of PURE_TARGETS) {
+      const dir = makeTree({ [file]: `${code}\n` })
+      const { code: exit, out } = run(dir)
+      assert.equal(exit, 0, `${file} 误报：${code}\n${out}`)
+    }
+  }
+})
+
+test('[17] 模板字符串 ${} 里的违规仍抓到，且违规行号不被前面的多行字符串/注释带偏', () => {
+  const dir = makeTree({ [A]: "/* a\nb */\nexport const t = `line\n${Date.now()}`\n" })
+  assertRed(dir, 'ARCH-PURE-NONDET', `${A}:4`)
+})
+
+test('[18] 显式纯文件清单：文件缺失 → exit 2（失败关闭）；非 pure 文件里的 Date 不受该规则约束', () => {
+  const missing = makeTree({ 'src/services/chat/pureSessions.ts': null })
+  const r = run(missing)
+  assert.equal(r.code, 2)
+  assert.match(r.out, /pureSessions\.ts/)
+  const ok = makeTree({ 'src/services/svc.ts': 'export const s = Date.now()\n' })
+  assert.equal(run(ok).code, 0)
+})
+
+test('[19] 纯度 allowlist：登记后放行；超上限、过期、新增同类命中仍红', () => {
+  const file = 'src/services/chat/pureSessions.ts'
+  const entry = { rule: 'ARCH-PURE-NONDET', file, detail: 'Date', reason: '本地时区取日界，后续改注入' }
+  const dir = makeTree({ [file]: 'export const t = new Date(1).setHours(0)\n' })
+  assert.equal(run(dir, allowFile(dir, [entry], { 'ARCH-PURE-NONDET': 1 })).code, 0)
+  assertRed(dir, 'ARCH-ALLOWLIST', GOV, allowFile(dir, [entry], { 'ARCH-PURE-NONDET': 0 }))
+  // 同文件新增另一类（Math.random）不能靠 Date 条目放行
+  const more = makeTree({ [file]: 'export const t = new Date(1).setHours(0)\nexport const r = Math.random()\n' })
+  assertRed(more, 'ARCH-PURE-NONDET', `${file}:2`, allowFile(more, [entry], { 'ARCH-PURE-NONDET': 1 }))
+  // 违规已修 → 条目过期
+  const fixed = makeTree()
+  assertRed(fixed, 'ARCH-ALLOWLIST', GOV, allowFile(fixed, [entry], { 'ARCH-PURE-NONDET': 1 }))
 })

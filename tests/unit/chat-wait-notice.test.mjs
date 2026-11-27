@@ -10,7 +10,8 @@
 //   [3] 60s 档带「停止 / 重试」入口标记
 //   [4] 三档文案在 zh / en 都存在且真的翻译了，中文措辞按任务书
 //   [5] 定时器清单与分档一一对应（store 挂载用）
-//   [6] 挂载点契约：store 按档写入提示、AssistantMessage 渲染提示并给出停止/重试按钮
+//   [6] 挂载点契约：store 有 waitHint 状态、AssistantMessage 渲染提示并给出停止/重试按钮
+//   [7] 行为：控制器（假 ports）按 waitDeadlines 挂时、到点才发布、clear 后清掉定时器且不再发布（取代原先对 store.ts 源码文本的 streamNotice / clearTimeout 正则）
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -24,6 +25,8 @@ installTsResolve()
 
 const { STREAM_NOTICE_TIERS, STREAM_NOTICE_DELAYS, streamNoticeTier } =
   await import('../../src/services/chat/streamNotice.ts')
+const { createWaitHintController } = await import('../../src/services/chat/waitHintController.ts')
+const { waitDeadlines } = await import('../../src/services/chat/waitStage.ts')
 const { zh } = await import('../../src/i18n/zh.ts')
 const { en } = await import('../../src/i18n/en.ts')
 
@@ -75,11 +78,97 @@ test('首字等待提示：定时器清单与分档一一对应', () => {
 test('挂载点契约：store 写提示、消息组件渲染并给出口', () => {
   const store = read('../../src/services/chat/store.ts')
   assert.match(store, /waitHint/i, 'store 要有首字等待提示状态')
-  assert.match(store, /streamNotice/, 'store 要按分档规则写入提示')
-  assert.match(store, /clearTimeout/, '首字或收尾后必须清掉升级定时器')
+  // 「按分档规则写入」与「收尾清定时器」原先靠对 store.ts 源码文本的正则（一句注释就能过、控制器去掉 clearTimer 仍绿），
+  // 已由下面 [7] 的行为断言承接。
 
   const component = read('../../src/components/messages/AssistantMessage.tsx')
   assert.match(component, /waitHint/i, '等待占位要显示分级提示文案')
   assert.match(component, /stopReply/, '最高档要能停止')
   assert.match(component, /regenerateReply/, '最高档要能重新生成')
+})
+
+// ───────────── [7] 行为：控制器 + 假 ports（不读源码文本）─────────────
+const START = 1_700_000_000_000
+
+const makeFake = (startNow = START) => {
+  const clock = { now: startNow }
+  const timers = []
+  const published = []
+  const ports = {
+    now: () => clock.now,
+    setTimer: (fn, ms) => {
+      const handle = { fn, ms, cleared: false }
+      timers.push(handle)
+      return handle
+    },
+    clearTimer: (handle) => {
+      handle.cleared = true
+    },
+    publish: (sessionId, hint) => published.push({ sessionId, hint }),
+  }
+  return { clock, timers, published, ports }
+}
+
+test('[7a] arm：按 waitDeadlines 离 startedAt 的剩余时间挂三档定时器；已过去的时间不重算', () => {
+  const fake = makeFake()
+  const controller = createWaitHintController(fake.ports)
+  controller.arm('s1', START)
+  assert.deepEqual(fake.timers.map((t) => t.ms), waitDeadlines(START).map((d) => d - START))
+  assert.deepEqual(fake.timers.map((t) => t.ms), STREAM_NOTICE_DELAYS)
+  assert.ok(fake.timers.every((t) => !t.cleared))
+
+  // 点发送后 2s 才 arm（比如先补传附件）：定时器按剩余时间挂，而不是重新数 5s/30s/60s
+  const late = makeFake(START + 2_000)
+  createWaitHintController(late.ports).arm('s1', START)
+  assert.deepEqual(late.timers.map((t) => t.ms), [3_000, 28_000, 58_000])
+})
+
+test('[7b] 定时器到点才发布提示；未到点（不足 5s）发布 undefined', () => {
+  const fake = makeFake()
+  const controller = createWaitHintController(fake.ports)
+  controller.arm('s1', START)
+  fake.published.length = 0
+  fake.clock.now = START + 4_000
+  fake.timers[0].fn()
+  assert.deepEqual(fake.published.map((p) => p.hint), [undefined], '4s 时不显示')
+  fake.clock.now = START + 5_000
+  fake.timers[0].fn()
+  const hint = fake.published.at(-1).hint
+  assert.ok(hint, '5s 到点要有提示')
+  fake.clock.now = START + 60_000
+  fake.timers[2].fn()
+  assert.notDeepEqual(fake.published.at(-1).hint, hint, '60s 档与 5s 档提示不同')
+  assert.equal(fake.published.at(-1).sessionId, 's1')
+})
+
+test('[7c] clear：清掉所有没到点的定时器、撤下提示，之后迟到的定时器回调不再 publish', () => {
+  const fake = makeFake()
+  const controller = createWaitHintController(fake.ports)
+  controller.arm('s1', START)
+  const handles = [...fake.timers]
+  fake.published.length = 0
+  controller.clear('s1')
+  assert.ok(handles.every((t) => t.cleared), '三个定时器都经 clearTimer 清掉')
+  assert.deepEqual(fake.published, [{ sessionId: 's1', hint: undefined }], 'clear 只撤下提示一次')
+  // 即使某个已排队的回调漏网触发，也不得复活提示
+  fake.clock.now = START + 60_000
+  for (const t of handles) t.fn()
+  assert.equal(fake.published.length, 1, 'clear 之后不再 publish')
+  // setStage 在未 armed 时是 no-op
+  controller.setStage('s1', 'connecting')
+  assert.equal(fake.published.length, 1)
+})
+
+test('[7d] 重新 arm 先清掉上一轮的定时器；各会话互不影响', () => {
+  const fake = makeFake()
+  const controller = createWaitHintController(fake.ports)
+  controller.arm('s1', START)
+  controller.arm('s2', START)
+  const firstRound = fake.timers.slice(0, 3)
+  const other = fake.timers.slice(3, 6)
+  controller.arm('s1', START + 1_000)
+  assert.ok(firstRound.every((t) => t.cleared), '重 arm 清掉旧定时器')
+  assert.ok(other.every((t) => !t.cleared), '别的会话的定时器不受影响')
+  controller.clear('s1')
+  assert.ok(other.every((t) => !t.cleared))
 })

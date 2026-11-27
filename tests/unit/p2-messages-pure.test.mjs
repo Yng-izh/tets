@@ -84,6 +84,8 @@ const stripCode = (source) => {
 const GLOBALS = [
   'window', 'document', 'localStorage', 'sessionStorage', 'indexedDB', 'navigator', 'Capacitor',
   'Date', 'performance', 'crypto', 'Math.random', 'fetch', 'console', 'setTimeout', 'setInterval', 'setImmediate',
+  // C6-fix：与 scripts/check-architecture.mjs 的 PURE_STRICT 对齐
+  'self', 'globalThis', 'XMLHttpRequest', 'WebSocket', 'requestAnimationFrame', 'requestIdleCallback', 'queueMicrotask', 'eval', 'Function',
 ]
 
 /** 违规清单：非 ./types.js 的依赖、非 type-only 的 import、平台全局 */
@@ -97,9 +99,12 @@ const violations = (source) => {
     }
   }
   const stripped = stripCode(source)
+  if (/(?<![\w$.])Math\s*\??\.?\s*\[/.test(stripped)) {
+    out.push('global:Math[')
+  }
   for (const name of GLOBALS) {
     // 行首/非标识符字符之后，或 globalThis. / self. / window. 前缀之后
-    const re = new RegExp(`(?:(?<![\\w$.])|(?<=\\b(?:globalThis|self|window)\\s*\\.\\s*))${name.replace('.', '\\.')}(?![\\w$])`)
+    const re = new RegExp(`(?:(?<![\\w$.])|(?<=\\b(?:globalThis|self|window)\\s*\\??\\.\\s*))${name.replace('.', '\\.')}(?![\\w$])`)
     if (re.test(stripped)) {
       out.push(`global:${name}`)
     }
@@ -255,6 +260,16 @@ test('[5] 负向自证：扫描器与冻结检测确实能抓到违规', () => {
     ['export const f = () => setInterval(g, 1)\n', 'global:setInterval'],
     ['export const f = () => setImmediate(g)\n', 'global:setImmediate'],
     ['export const f = () => `${Date.now()}`\n', 'global:Date'],
+    // C6-fix：方括号 / 可选链 / 裸全局 / 动态求值 / Math 方括号
+    ["export const f = () => window['x']\n", 'global:window'],
+    ["export const f = () => globalThis['Date'].now()\n", 'global:globalThis'],
+    ['export const f = () => window?.x\n', 'global:window'],
+    ['export const f = () => typeof window\n', 'global:window'],
+    ['export const f = () => window?.setTimeout(g, 1)\n', 'global:setTimeout'],
+    ["export const f = () => eval('1')\n", 'global:eval'],
+    ["export const f = () => new Function('return 1')\n", 'global:Function'],
+    ["export const f = () => Math['random']()\n", 'global:Math['],
+    ['export const f = () => requestAnimationFrame(g)\n', 'global:requestAnimationFrame'],
   ]
   for (const [code, expected] of leaks) {
     assert.ok(violations(code).includes(expected), `应抓到 ${expected}：${code.trim()}`)
