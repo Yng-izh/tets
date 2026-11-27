@@ -49,7 +49,7 @@
 | 停止生成 | ✅可用 —— `AbortController.abort()` 中断流，`settleReply('stopped')` 收尾（`store.ts` 的 `stopReply()`、`src/services/chat/pure/reply.ts:165-182`） | ✅可用 —— 纯客户端逻辑，与协议无关（同左） | ✅可用 —— 同左，翻译器不会因 abort 抛脏错（`client.ts:534-547`） |
 | 重新生成 | ✅可用 —— 本地加同父分支后重发同一问题，旧回答与后续对话保留（`store.ts` 的 `regenerateReply()`） | ✅可用 —— 同上（`pureMessages.ts:208-232`） | ✅可用 —— 同上 |
 | 编辑消息 | ✅可用 —— 编辑后新增同父版本，附件沿用（`store.ts` 的 `editMessage()`、`UserMessage.tsx` 的编辑态（`editMessage()`）） | ✅可用 —— 同上 | ✅可用 —— 同上 |
-| 消息分支（切换版本） | ✅可用 —— 纯本地 `branches.ts`，不依赖上游任何字段（`pureMessages.ts:168-248`、`BranchSwitcher.tsx:28-30`） | ✅可用 —— 同上 | ✅可用 —— 同上 |
+| 消息分支（切换版本） | ✅可用 —— 纯本地 `branches.ts`，不依赖上游任何字段（`pureMessages.ts:168-248`、`apps/mobile/src/presentation/chat/BranchSwitcher.tsx:26`） | ✅可用 —— 同上 | ✅可用 —— 同上 |
 | 继续生成 | ✅可用 —— assistant prefill，本轮思考与签名一并回传（`src/services/chat/pure/reply.ts:496-508,283-286`） | ✅可用 —— 原生 prefill，语义完全一致 | ⚠️部分 —— OpenAI 没有 prefill 字段，只能把 assistant 消息挂到 messages 末尾碰运气续写（`openaiAdapter.ts:77-86`） |
 | 复制 | ✅可用 —— 本地拼接全部 text 块（`AssistantMessage.tsx:145`、`src/services/chat/pure/reply.ts:185-186`） | ✅可用 —— 同上 | ✅可用 —— 同上 |
 | Markdown/KaTeX/Mermaid 渲染 | ✅可用 —— 全本地渲染（AST → 组件），与上游无关（`Markdown.tsx:1-20`、`MathFormula.tsx:1-10`、`MermaidDiagram.tsx` 的 `MermaidDiagram`） | ✅可用 —— 同上 | ✅可用 —— 同上 |
@@ -146,7 +146,7 @@
 | 停止生成 | `AbortSignal`（`client.ts` 的 `streamMessage`） | 中断 → `settleReply('stopped')`（`settleReply('stopped')`、`src/services/chat/pure/reply.ts:165-182`） | `ChatInput.tsx:290`（发送键切换为停止键，`store.ts` 的 `stopReply()`） |
 | 重新生成 | 重新构造请求（同一 `question`，`history` 截到前一轮） | 全新一轮 block | `AssistantMessage.tsx` 的 `regenerateReply` 按钮（`store.ts` 的 `regenerateReply()`） |
 | 编辑消息 | 同上（`question` 内容替换） | 同上 | `UserMessage.tsx` 的编辑态（`editMessage()`）（`store.ts` 的 `editMessage()`） |
-| 消息分支 | 无（纯本地） | 无（纯本地） | `BranchSwitcher.tsx:28-30`（`pureMessages.ts:168-248`、`branches.ts` 的 `MessageVersions` / `selectVersion()`） |
+| 消息分支 | 无（纯本地） | 无（纯本地） | `apps/mobile/src/presentation/chat/BranchSwitcher.tsx:26`（`pureMessages.ts:168-248`、`branches.ts` 的 `MessageVersions` / `selectVersion()`） |
 | 继续生成 | 尾部 assistant 消息（prefill）：`src/services/chat/pure/reply.ts:496-508`；OpenAI 只能原样排在末尾（`openaiAdapter.ts:77-86`） | 新事件继续追加到原有 block（`src/services/chat/pure/reply.ts:94-159` 的 `blockIndexes` 映射） | `AssistantMessage.tsx:160-173`（`src/services/chat/orchestrators/streamOrchestrator.ts:359`） |
 | 复制 | 无 | 本地拼接 text block（`src/services/chat/pure/reply.ts:185-186`） | `AssistantMessage.tsx:145`、`CopyButton.tsx` |
 | Markdown/KaTeX/Mermaid | 无 | 无（纯本地渲染） | `Markdown.tsx:1-20`、`MarkdownAstRenderer.tsx`、`MathFormula.tsx:1-10`、`MermaidDiagram.tsx` 的 `MermaidDiagram`、`CodeBlock.tsx` |
