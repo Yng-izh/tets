@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { TtsVoice } from './api/speech.js'
+import type { TtsVoice } from './ttsVoice.js'
 import { normalizeLocation, type UserLocation } from './location.js'
 
 export type Locale = 'zh-CN' | 'en-US'

@@ -1,4 +1,4 @@
-import { INTERNAL_BUILD } from '../services/api/internalBuild.js'
+import { INTERNAL_BUILD } from '../services/internalBuildFlag.js'
 import { useSettings, type Locale } from '../services/settings.js'
 import { en } from './en.js'
 import { zh } from './zh.js'
