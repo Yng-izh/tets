@@ -1,0 +1,249 @@
+/**
+ * P3-f：恢复用 IDB 端口（快照目录 / 现场写入目标 / 感知保护点与配额的快照存储）。
+ *   - 快照库 `chat-demo-protection` v1，结构与 DP-2 相同（generations / objects）；记录上新增可选字段 operation / protected。
+ *   - 现场库 `chat-demo`：不带 upgrade 逻辑地只读打开（库不存在则中止版本变更事务，绝不创建空库，F6）；
+ *     不改 DB_VERSION，写入只经 sessionsStaging/filesStaging，再在一个事务里原子替换。
+ * 注意：生产 guard（guard.ts）仍用 DP-2 的 openIdbSnapshotStore（固定「最近 N 代」剪枝，不认保护点）；
+ * 切换到 openRetentionGuardBackends 是 P3-i 的接线工作。
+ */
+import { openDB, type IDBPDatabase } from 'idb'
+
+import { webCryptoSha256 } from './canonical.js'
+import { createIdbSnapshotPort, readLiveCountsFrom, referencedFileIds } from './idbAdapter.js'
+import { openIdbLiveSource, openIdbSnapshotStore, KEEP_COMMITTED_GENERATIONS, LIVE_DB_NAME, PROTECTION_DB_NAME } from './idbBackends.js'
+import { planRetention } from './restoreRetention.js'
+import type { GenerationInfo, RestoreTarget, SnapshotCatalog } from './restoreTypes.js'
+import type { SnapshotRequest } from './types.js'
+
+export type CatalogHandle = SnapshotCatalog & { close(): void; raw: IDBPDatabase }
+
+const keyOf = (backupId: string, objectId: string): string => `${backupId}|${objectId}`
+
+const openProtectionRaw = (): Promise<IDBPDatabase> => {
+  if (typeof indexedDB === 'undefined') {throw new Error('indexedDB is not available')}
+  return openDB(PROTECTION_DB_NAME, 1, {
+    upgrade(db) {
+      db.createObjectStore('generations', { keyPath: 'backupId' })
+      db.createObjectStore('objects')
+    },
+  })
+}
+
+export const openIdbSnapshotCatalog = async (): Promise<CatalogHandle> => {
+  const db = await openProtectionRaw()
+  const patch = async (backupId: string, fn: (rec: GenerationInfo) => GenerationInfo): Promise<void> => {
+    const tx = db.transaction('generations', 'readwrite')
+    const rec = (await tx.store.get(backupId)) as GenerationInfo | undefined
+    if (!rec) {
+      tx.abort()
+      throw new Error(`generation ${backupId} not found`)
+    }
+    await tx.store.put(fn(rec))
+    await tx.done
+  }
+  return {
+    raw: db,
+    close: () => db.close(),
+    listGenerations: async () => (await db.getAll('generations')) as GenerationInfo[],
+    readManifest: async (id) => ((await db.get('generations', id)) as GenerationInfo | undefined)?.manifest,
+    readObject: async (id, objectId) => {
+      const v: unknown = await db.get('objects', keyOf(id, objectId))
+      return v === undefined ? undefined : (v as Uint8Array)
+    },
+    setProtected: (id, value) =>
+      patch(id, (rec) => {
+        const next: GenerationInfo = { ...rec }
+        if (value) {next.protected = true} else {delete next.protected}
+        return next
+      }),
+    setOperation: (id, operation) => patch(id, (rec) => ({ ...rec, operation })),
+  }
+}
+
+const NEED_STORES = ['sessions', 'files', 'sessionsStaging', 'filesStaging', 'sessionSummaries'] as const
+
+/** 只读打开已存在的现场库：库不存在时在升级事务里中止，不会留下空库（F6）。 */
+const openExistingLive = async (): Promise<IDBPDatabase> => {
+  if (typeof indexedDB === 'undefined') {throw new Error('indexedDB is not available')}
+  let missing = false
+  try {
+    return await openDB(LIVE_DB_NAME, undefined, {
+      upgrade(_db, oldVersion, _newVersion, tx) {
+        if (oldVersion === 0) {
+          missing = true
+          tx.done.catch(() => {})
+          tx.abort()
+        }
+      },
+    })
+  } catch (err) {
+    throw missing ? new Error('live database does not exist') : err
+  }
+}
+
+type StoredFileRow = { id: string; blob: Blob }
+type SessionRow = { id: string; title?: string; createdAt?: number; updatedAt?: number; pinnedAt?: number; messages?: unknown }
+
+/** 与 db.ts storedSummary 同口径：只带列表元数据 + fileIds（只统计 user 消息的附件）。 */
+const summaryOf = (s: SessionRow) => ({
+  id: s.id,
+  title: s.title,
+  createdAt: s.createdAt,
+  updatedAt: s.updatedAt,
+  ...(s.pinnedAt === undefined ? {} : { pinnedAt: s.pinnedAt }),
+  fileIds: referencedFileIds(s),
+})
+
+const abortQuietly = (tx: { abort(): void }): void => {
+  try {
+    tx.abort()
+  } catch {
+    // 事务已因请求失败而中止
+  }
+}
+
+export type TargetHandle = RestoreTarget & { close(): void }
+
+export const openIdbRestoreTarget = async (): Promise<TargetHandle> => {
+  const db = await openExistingLive()
+  const lacking = NEED_STORES.filter((name) => !db.objectStoreNames.contains(name))
+  if (lacking.length > 0) {
+    db.close()
+    throw new Error(`live database is missing stores: ${lacking.join(',')}`)
+  }
+  const ids = async (store: 'sessionsStaging' | 'filesStaging'): Promise<string[]> =>
+    (await db.getAllKeys(store)).map(String)
+  return {
+    close: () => db.close(),
+    clearStaging: async () => {
+      const tx = db.transaction(['sessionsStaging', 'filesStaging'], 'readwrite')
+      await Promise.all([tx.objectStore('sessionsStaging').clear(), tx.objectStore('filesStaging').clear(), tx.done])
+    },
+    discardStaging: async () => {
+      const tx = db.transaction(['sessionsStaging', 'filesStaging'], 'readwrite')
+      await Promise.all([tx.objectStore('sessionsStaging').clear(), tx.objectStore('filesStaging').clear(), tx.done])
+    },
+    stageSession: async (_id, session) => {
+      await db.put('sessionsStaging', session)
+    },
+    stageFile: async (id, bytes, mimeType) => {
+      const row: StoredFileRow = { id, blob: new Blob([bytes as BlobPart], { type: mimeType }) }
+      await db.put('filesStaging', row)
+    },
+    listStagedSessionIds: () => ids('sessionsStaging'),
+    listStagedFileIds: () => ids('filesStaging'),
+    readStagedSession: async (id) => (await db.get('sessionsStaging', id)) as unknown,
+    readStagedFile: async (id) => {
+      const row = (await db.get('filesStaging', id)) as StoredFileRow | undefined
+      return row === undefined ? undefined : new Uint8Array(await row.blob.arrayBuffer())
+    },
+    commitStaged: async () => {
+      const tx = db.transaction([...NEED_STORES], 'readwrite')
+      const counts = { sessions: 0, files: 0 }
+      const run = async (): Promise<void> => {
+        const summaries = tx.objectStore('sessionSummaries')
+        await Promise.all([tx.objectStore('sessions').clear(), summaries.clear(), tx.objectStore('files').clear()])
+        for (let c = await tx.objectStore('sessionsStaging').openCursor(); c; c = await c.continue()) {
+          await tx.objectStore('sessions').put(c.value)
+          await summaries.put(summaryOf(c.value as SessionRow))
+          counts.sessions += 1
+        }
+        for (let c = await tx.objectStore('filesStaging').openCursor(); c; c = await c.continue()) {
+          await tx.objectStore('files').put(c.value)
+          counts.files += 1
+        }
+        await Promise.all([tx.objectStore('sessionsStaging').clear(), tx.objectStore('filesStaging').clear()])
+      }
+      try {
+        await Promise.all([run(), tx.done])
+      } catch (err) {
+        abortQuietly(tx) // 同步抛错不会让事务自动回滚；显式中止，正式数据保持原样
+        throw err
+      }
+      return counts
+    },
+  }
+}
+
+const rangeOf = (backupId: string): IDBKeyRange => IDBKeyRange.bound(`${backupId}|`, `${backupId}|\uffff`)
+
+export class SnapshotQuotaError extends Error {
+  constructor(detail: string) {
+    super(`snapshot quota exceeded: ${detail}`)
+    this.name = 'QuotaExceededError'
+  }
+}
+
+/**
+ * B07 提交：与 DP-2 同一事务语义（对象数对账 → 标记 committed），剪枝改由 planRetention 决定：
+ * 受保护点与最后一个有效非空点永不淘汰；超配额时先淘汰最旧的可淘汰点，仍超限则**整体中止**（新代不提交、旧点不删）。
+ * 每个快照都是自包含的完整副本（无增量依赖链），所以 dependsOn 恒为空。
+ */
+const commitWithRetention = async (db: IDBPDatabase, backupId: string, quotaBytes?: number): Promise<void> => {
+  const tx = db.transaction(['generations', 'objects'], 'readwrite')
+  const run = async (): Promise<void> => {
+    const gens = tx.objectStore('generations')
+    const rec = (await gens.get(backupId)) as GenerationInfo | undefined
+    if (!rec || rec.state !== 'staging' || !rec.manifest) {throw new Error(`generation ${backupId} is unknown, not staging, or has no manifest`)}
+    const stored = await tx.objectStore('objects').count(rangeOf(backupId))
+    if (stored !== rec.manifest.objects.length) {throw new Error(`object count mismatch: stored ${stored}, manifest ${rec.manifest.objects.length}`)}
+    await gens.put({ ...rec, state: 'committed' })
+    const committed = ((await gens.getAll()) as GenerationInfo[]).filter((g) => g.state === 'committed')
+    const plan = planRetention(
+      committed.map((g) => ({
+        backupId: g.backupId,
+        generation: g.generation,
+        valid: g.manifest !== undefined,
+        nonEmpty: (g.manifest?.objects.length ?? 0) > 0,
+        protected: g.protected === true,
+        bytes: g.manifest?.objects.reduce((sum, o) => sum + o.byteLength, 0) ?? 0,
+      })),
+      { keepRecent: KEEP_COMMITTED_GENERATIONS, quotaBytes }
+    )
+    if (plan.overQuota) {throw new SnapshotQuotaError(`limit ${quotaBytes}`)}
+    for (const id of plan.drop) {
+      await gens.delete(id)
+      await tx.objectStore('objects').delete(rangeOf(id))
+    }
+  }
+  try {
+    await Promise.all([run(), tx.done])
+  } catch (err) {
+    abortQuietly(tx)
+    throw err
+  }
+}
+
+export type RetentionBackendOptions = { quotaBytes?: number }
+
+/** guard.ts 的 GuardBackends 形状：快照存储换成「认保护点 + 配额」的提交，并把操作名落到代记录上。 */
+export const openRetentionGuardBackends = async (opts: RetentionBackendOptions = {}) => {
+  const live = await openIdbLiveSource()
+  let store: Awaited<ReturnType<typeof openIdbSnapshotStore>>
+  let catalog: CatalogHandle
+  try {
+    store = await openIdbSnapshotStore()
+    catalog = await openIdbSnapshotCatalog()
+  } catch (err) {
+    live.close()
+    throw err
+  }
+  const retention = { ...store, commit: (id: string) => commitWithRetention(catalog.raw, id, opts.quotaBytes) }
+  const base = createIdbSnapshotPort({ live, store: retention, hash: webCryptoSha256 })
+  return {
+    port: {
+      ...base,
+      capture: async (request: SnapshotRequest) => {
+        const manifest = await base.capture(request)
+        await catalog.setOperation(manifest.backupId, request.operation)
+        return manifest
+      },
+    },
+    readLiveCounts: () => readLiveCountsFrom(live),
+    close: () => {
+      live.close()
+      store.close()
+      catalog.close()
+    },
+  }
+}
