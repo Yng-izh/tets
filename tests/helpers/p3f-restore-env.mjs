@@ -1,5 +1,5 @@
 // P3-f：恢复侧公共装配（懒加载，模块未实现时抛错 = 红）。
-import { backends, guardFor, webCryptoSha256 } from './p3f-env.mjs'
+import { backends, DEVICE_SCOPE_ID, guardFor, snapshotKeyRing, webCryptoSha256 } from './p3f-env.mjs'
 
 const P = '../../src/services/chat/protection/'
 export const loadRestore = async () => ({
@@ -7,6 +7,21 @@ export const loadRestore = async () => ({
   ...(await import(`${P}restorePreview.ts`)),
   ...(await import(`${P}restoreSnapshot.ts`)),
   ...(await import(`${P}restoreIdb.ts`)),
+})
+
+/**
+ * W9-03：恢复入口的默认判定上下文。
+ *
+ * 三样都是**显式给出**的（不是漏传）：归属 = `DEVICE_SCOPE_ID`（本仓库单账号，设备全局就是当前归属）、
+ * 墓碑集 = `[]`（本仓库尚无墓碑落盘后端，空集 = 声明"本机没有永久删除记录"）、密钥环 = 共享 fake
+ * SecureStore（W9-03 之前这条路径根本没有密钥端口，判定会 `key-ring-unreadable` 拒绝）。
+ * 想验墓碑 / 擦除 / 跨账号的用例自己传 `protection` 覆盖。
+ */
+export const defaultProtection = async (catalog) => ({
+  activeScopeId: DEVICE_SCOPE_ID,
+  tombstones: [],
+  scopeClaims: { readScopeClaim: catalog.readScopeClaim, writeScopeClaim: catalog.writeScopeClaim },
+  keyRing: await snapshotKeyRing(),
 })
 
 /** 打开真实 IDB 的 catalog / target / live；wrap 可以包一层注入故障。close() 全部关闭。 */
@@ -33,11 +48,18 @@ export const takeLegacySnapshot = (operation = 'clear-history') => guardFor(oper
 export const retentionGuard = (operation) =>
   guardFor(operation, { open: async () => (await loadRestore()).openRetentionGuardBackends() })
 
-export const restoreWith = async (snapshotId, { wrap, guard = retentionGuard('pre-restore') } = {}) => {
+export const restoreWith = async (snapshotId, { wrap, guard = retentionGuard('pre-restore'), protection } = {}) => {
   const m = await loadRestore()
   const d = await openDeps(wrap)
   try {
-    return await m.restoreSnapshot(snapshotId, { guard, catalog: d.catalog, target: d.target, hash: d.hash, live: d.live })
+    return await m.restoreSnapshot(snapshotId, {
+      guard,
+      catalog: d.catalog,
+      target: d.target,
+      hash: d.hash,
+      live: d.live,
+      protection: protection ?? (await defaultProtection(d.catalog)),
+    })
   } finally { d.close() }
 }
 

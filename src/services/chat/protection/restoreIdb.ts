@@ -15,14 +15,17 @@
 import { openDB, type IDBPDatabase } from 'idb'
 
 import { webCryptoSha256 } from './canonical.js'
-import { createIdbSnapshotPort, readLiveCountsFrom, referencedFileIds } from './idbAdapter.js'
+import { DEVICE_SCOPE_ID, createIdbSnapshotPort, readLiveCountsFrom, referencedFileIds } from './idbAdapter.js'
+import { createHistoryCommitGuard } from './guard.js'
 import { openIdbLiveSource, openIdbSnapshotStore, KEEP_COMMITTED_GENERATIONS, LIVE_DB_NAME, PROTECTION_DB_NAME } from './idbBackends.js'
 import { snapshotEncryptionDeclaration } from './snapshotKeyManager.js'
 import { planRetention } from './restoreRetention.js'
-import type { GenerationInfo, RestoreTarget, SnapshotCatalog } from './restoreTypes.js'
+import { readScopeClaim, restoreSnapshot, type RestoreProtectionDeps, type RestoreResult, type RestoreScopeClaim } from './restoreSnapshot.js'
+import { RestoreError, type GenerationInfo, type RestoreTarget, type SnapshotCatalog } from './restoreTypes.js'
 import {
   createSnapshotCryptoWiring,
   createSnapshotKekCache,
+  createSnapshotKeyRing,
   openSnapshotBlob,
   openSnapshotManifest,
   SNAPSHOT_SEALED_FROM_STORE_KEY,
@@ -33,7 +36,22 @@ import {
 } from './snapshotCrypto.js'
 import type { SnapshotManifest, SnapshotRequest } from './types.js'
 
-export type CatalogHandle = SnapshotCatalog & { close(): void; raw: IDBPDatabase }
+/**
+ * W9-03：快照目录额外提供「恢复判定上下文」与「归属认领记录」。
+ * 认领记录写在代记录的 `scopeClaim` 字段上（不新建 object store，**不 bump** `chat-demo-protection`
+ * 的版本号 —— 版本一变，任何还按 v1 打开的调用方（`openProtectionRaw` / 其他进程）就会被
+ * `VersionError` 打死）。代记录本来就是 schemaless，`commitWithRetention` 的 `{...rec}` 会保留它。
+ */
+export type CatalogHandle = SnapshotCatalog & {
+  close(): void
+  raw: IDBPDatabase
+  /** 读认领记录（落盘字节逐字段重校验；坏形状抛错 ⇒ 恢复拒绝）。 */
+  readScopeClaim(backupId: string): Promise<RestoreScopeClaim | undefined>
+  /** 写认领记录（一次性：已有不同 scope 的认领必须抛错，不得覆盖）。 */
+  writeScopeClaim(backupId: string, claim: RestoreScopeClaim): Promise<void>
+  /** 默认判定上下文：设备全局 scope + 「本机没有墓碑来源」+ 当前密钥环。 */
+  restoreProtection(): Promise<RestoreProtectionDeps>
+}
 
 /**
  * 代记录 + W6-A 的密封 manifest 副本。`GenerationInfo` 在 restoreTypes.ts（本批不动），
@@ -122,9 +140,57 @@ export const openIdbSnapshotCatalog = async (cryptoPorts?: SnapshotCryptoOptions
       throw err
     }
   }
+  /** 归属认领记录：读 `generations/<backupId>.scopeClaim`（落盘字节重新校验）。 */
+  const readClaim = async (backupId: string): Promise<RestoreScopeClaim | undefined> => {
+    const rec = (await db.get('generations', backupId)) as { scopeClaim?: unknown } | undefined
+    if (rec === undefined || rec.scopeClaim === undefined) {
+      return undefined
+    }
+    return readScopeClaim(rec.scopeClaim)
+  }
+  /**
+   * 写归属认领（一次性）。已有不同 scope 的认领 ⇒ 抛错，**绝不覆盖**：覆盖等于把一份归档
+   * 从一个账号转到另一个账号名下，比拒绝恢复更危险。
+   */
+  const writeClaim = async (backupId: string, claim: RestoreScopeClaim): Promise<void> => {
+    const tx = db.transaction('generations', 'readwrite')
+    const rec = (await tx.store.get(backupId)) as ({ scopeClaim?: unknown } & GenerationInfo) | undefined
+    if (rec === undefined) {
+      tx.abort()
+      throw new Error(`generation ${backupId} not found`)
+    }
+    if (rec.scopeClaim !== undefined) {
+      const existing = readScopeClaim(rec.scopeClaim)
+      void tx.done.catch(() => {})
+      abortQuietly(tx)
+      if (existing.scopeId !== claim.scopeId) {
+        throw new Error(`generation ${backupId} is already claimed by another account scope`)
+      }
+      return
+    }
+    await tx.store.put({ ...rec, scopeClaim: readScopeClaim(claim) })
+    await tx.done
+  }
+  /**
+   * 默认判定上下文。两条取值都是**本仓库当前的客观状态**，不是"为了放行而填的默认值"：
+   *   - 归属 = `DEVICE_SCOPE_ID`：本仓库还没有账号体系，一份快照只属于这台设备（`idbAdapter` 写 manifest 时
+   *     用的就是这个值）。账号层一旦落地，必须由调用方显式注入真实 scope（见 `restoreFromIdb`），
+   *     否则多账号设备的隔离只靠这一条会退化成"谁登录都算设备全局"。
+   *   - 墓碑 = `[]`：本仓库尚无墓碑落盘后端（W8-14 交付的是合同层）。**等价于「本机没有永久删除记录」**，
+   *     所以一键删除 / 注销落盘的墓碑一旦存在，这条默认值就成了漏口 —— 删除层必须显式注入。
+   */
+  const restoreProtection = async (): Promise<RestoreProtectionDeps> => ({
+    activeScopeId: DEVICE_SCOPE_ID,
+    tombstones: [],
+    scopeClaims: { readScopeClaim: readClaim, writeScopeClaim: writeClaim },
+    ...(cryptoOptions === undefined ? {} : { keyRing: createSnapshotKeyRing(cryptoOptions.store) }),
+  })
   return {
     raw: db,
     close: () => db.close(),
+    readScopeClaim: readClaim,
+    writeScopeClaim: writeClaim,
+    restoreProtection,
     listGenerations: async () => {
       const records = (await db.getAll('generations')) as SealedGenerationInfo[]
       const out: GenerationInfo[] = []
@@ -377,5 +443,87 @@ export const openRetentionGuardBackends = async (opts: RetentionBackendOptions =
       store.close()
       catalog.close()
     },
+  }
+}
+
+// ───────────────────── W9-03：带判定的恢复入口（墓碑 / 擦除 / 账号归属） ─────────────────────
+
+/**
+ * 归属与删除事实的**输入**。两个字段都必须由调用方给出，本层不提供默认值：
+ * `activeScopeId` 是"现在是谁"（账号层），`tombstones` 是"哪些东西已被永久删掉"（删除层）。
+ * 两者本层都不知道，猜一个就是 DS07 明令禁止的"未知状态当没删"。
+ */
+export type IdbRestoreProtection = {
+  /** 当前活动账号 scope。未知（`undefined` / 空串 / 非字符串）⇒ 拒绝恢复。 */
+  activeScopeId: unknown
+  /** 墓碑集。`undefined` = **没有墓碑来源**（判定不了 ⇒ 拒绝）；空数组才能表达"没有删除记录"。 */
+  tombstones: readonly unknown[] | undefined
+}
+
+export type IdbRestoreOptions = {
+  protection: IdbRestoreProtection
+  /**
+   * 密钥端口。不传 = 没有密钥环 ⇒ 判定不了"某代密钥是否已被擦除" ⇒ 拒绝恢复（失败关闭）。
+   * 生产默认由调用方 `openSnapshotCryptoOptions()` 开机后传入。
+   */
+  crypto?: SnapshotCryptoOptions
+  /** 判定时钟（归属认领的时间戳）。 */
+  now?: () => number
+}
+
+/**
+ * 生产恢复入口：把目录 / 现场写入目标 / 现场只读视图 / pre-restore 守卫与**判定上下文**装在一起，
+ * 再交给 `restoreSnapshot`。判定在写任何东西之前完成（墓碑命中的对象不写回、密钥已擦除或
+ * 跨账号直接拒绝），除 post-commit 外失败都不动正式数据。
+ *
+ * 与 `backup.openRestoreRuntime` 的关系：那里目前走目录自带的默认判定上下文（设备全局 + 无墓碑来源），
+ * 本函数是"账号层 / 删除层接进来之后应该改用的入口"，见 W9-03 报告。
+ */
+export const restoreFromIdb = async (snapshotId: string, options: IdbRestoreOptions): Promise<RestoreResult> => {
+  const { protection } = options
+  if (protection.tombstones === undefined) {
+    throw new RestoreError(
+      'preview',
+      'tombstones-unavailable',
+      'no deletion tombstone source was provided; refusing to restore (unknown deletion state)'
+    )
+  }
+  const catalog = await openIdbSnapshotCatalog(options.crypto)
+  let live: Awaited<ReturnType<typeof openIdbLiveSource>>
+  try {
+    live = await openIdbLiveSource()
+  } catch (err) {
+    catalog.close()
+    throw err
+  }
+  let target: TargetHandle
+  try {
+    target = await openIdbRestoreTarget()
+  } catch (err) {
+    live.close()
+    catalog.close()
+    throw err
+  }
+  try {
+    return await restoreSnapshot(snapshotId, {
+      catalog,
+      target,
+      live,
+      hash: webCryptoSha256,
+      guard: createHistoryCommitGuard('pre-restore', {
+        open: async () => openRetentionGuardBackends(options.crypto === undefined ? {} : { crypto: options.crypto }),
+      }),
+      protection: {
+        activeScopeId: protection.activeScopeId,
+        tombstones: protection.tombstones,
+        scopeClaims: { readScopeClaim: catalog.readScopeClaim, writeScopeClaim: catalog.writeScopeClaim },
+        ...(options.crypto === undefined ? {} : { keyRing: createSnapshotKeyRing(options.crypto.store) }),
+      },
+      ...(options.now === undefined ? {} : { now: options.now }),
+    })
+  } finally {
+    target.close()
+    live.close()
+    catalog.close()
   }
 }
