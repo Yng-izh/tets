@@ -46,6 +46,11 @@ import {
   toRequestMessages,
 } from '../reply.js'
 import { assembleRequest, buildMessageBody, SYSTEM_PROMPT } from '../requestBody.js'
+import { utf8 } from '../protection/canonical.js'
+import type {
+  StreamCheckpointPorts,
+  StreamCheckpointSink,
+} from '../protection/streamCheckpointWiring.js'
 import type { SessionRepositoryWithFiles } from '../storage/sessionRepository.js'
 import {
   toSessionSummary,
@@ -105,7 +110,23 @@ export type StreamOrchestratorPorts = {
   diagnostics: ChatDiagnostics
   /** 重试阈值（装配处从 limits.ts 取出后传入） */
   retry: StreamRetryConfig
+  /**
+   * L2 流式检查点端口（W9-02，09 §5.4 / A19）：装配处传 `createStreamCheckpointWiring(deps).ports`。
+   *
+   * 可选是刻意的：装配处没接这一条时，本轮**不做**检查点、也一个字的「已保存」都不声称
+   * （不伪造 `savedChars`、不写终态）。真正的失败关闭在端口内部：一旦落盘失败就抛错，
+   * 编排器让整轮按 error 收尾，不会静默继续往后吐字。
+   */
+  checkpoint?: StreamCheckpointPorts
 }
+
+/**
+ * 当前已收到的正文全文（只算 `text` 块）。
+ * 思考块不算「已保存的字」：用户能数出来的是正文，把思考也算进去会让「有 N 字已保存」这个
+ * 数字在恢复后对不上（A19：数字必须来自实际保存的正文）。
+ */
+const replyText = (reply: AssistantMessage): string =>
+  reply.blocks.reduce((total, block) => (block.type === 'text' ? total + block.text : total), '')
 
 /**
  * 重试判定的纯逻辑在 pure/streamOutcome.ts；这里只把「上限」与「可重试分类」注入进去，
@@ -169,6 +190,58 @@ export const createStreamOrchestrator = (ports: StreamOrchestratorPorts) => {
   }
 
   const stopReply = (sessionId: string) => runtime.getStreamController(sessionId)?.abort()
+
+  /**
+   * 主记录落盘，并**等到它真的写完**（W9-02）。
+   *
+   * `runtime.persist` 是发起即返回（void）——检查点的清理必须排在主记录持久化之后，
+   * 否则「先清检查点、主记录后到」中间崩一次，唯一的正文副本就没了（09 §5.3 的顺序要求）。
+   * 所以这里自己再等一次 `saveSession`：交出去的 `writeMainRecord` 因此是可以 await 的。
+   */
+  const persistMainRecord = async (sessionId: string): Promise<void> => {
+    const session = runtime.getSession(sessionId)
+    if (!session) {
+      // 会话已经不在了（流式途中被删除 / 被导入替换）：主记录写不进去，检查点就不许清。
+      throw new Error('stream-checkpoint: 主记录不存在，检查点不清')
+    }
+    runtime.persist(sessionId)
+    await repository().saveSession(session, runtime.pendingFiles.get(sessionId))
+  }
+
+  /**
+   * 中断 / 失败收尾（W9-02）：把已经显示出来的正文强制落最后一笔，检查点**保留**。
+   *
+   * 这里**不重抛**，因为本轮已经以 stopped / error 收尾（绝不可能是 done），再抛出去只会变成
+   * `void streamReply(...)` 的未处理 rejection；但也不装作成功：落一条 error 诊断，并把
+   * 「未保存」写进结构化字段（09 §5.4 要求失败时界面能显示未保存状态，而不是显示「已保存」）。
+   */
+  const suspendCheckpoint = async (
+    sink: StreamCheckpointSink | null,
+    reply: AssistantMessage,
+    path: 'stopped' | 'error'
+  ): Promise<void> => {
+    if (!sink) {
+      return
+    }
+    try {
+      const outcome = await sink.suspend({ text: replyText(reply) })
+      // 一个字都没落过盘时不打点：那种轮次什么也没保存，报「0 字已保存」只是噪音
+      if (outcome.forced || outcome.notice.savedChars > 0) {
+        record('chat_send', 'info', 'stream checkpoint suspended', {
+          reason: path,
+          'checkpoint.status': outcome.notice.status,
+          'checkpoint.savedChars': outcome.notice.savedChars,
+          'checkpoint.seq': outcome.savedSeq,
+        })
+      }
+    } catch (error) {
+      record('chat_send', 'error', 'stream checkpoint flush failed', {
+        reason: path,
+        'checkpoint.unsaved': true,
+        'error.msg': error instanceof Error ? error.message : 'unknown',
+      })
+    }
+  }
 
   /**
    * 提交指定会话的最新草稿；null 表示新建会话。
@@ -508,6 +581,29 @@ export const createStreamOrchestrator = (ports: StreamOrchestratorPorts) => {
       messages.applyReply(sessionId, reply)
     }
     runtime.streamFlushes.set(sessionId, flush)
+    /**
+     * 本轮 L2 检查点句柄（W9-02）：装配处没接 `checkpoint` 端口时为 null，
+     * 之后所有检查点动作整体跳过 —— 不落盘，也**不**对外声称「已保存 N 字」。
+     */
+    const checkpoint = ports.checkpoint?.open({ messageId: initial.id }) ?? null
+    /** 本轮检查点是否已经收过尾（commit / suspend 都算）；`finally` 只补漏，不重做 */
+    let checkpointSettled = false
+    /**
+     * 完成路径的提交：补落最后一笔 → 在**同一事务**里先写主记录、再清检查点。
+     * 抛错交给调用方定性：正常结束路径让它冒到 catch（整轮按 error 收尾，失败关闭）。
+     */
+    const commitCheckpoint = async (
+      sink: StreamCheckpointSink,
+      settled: AssistantMessage
+    ): Promise<void> => {
+      await sink.commit({
+        text: replyText(settled),
+        writeMainRecord: async () => {
+          messages.applyReply(sessionId, settled)
+          await persistMainRecord(sessionId)
+        },
+      })
+    }
     // 等待提示从「点发送」就开始计时（#328）：附件补齐也在这段里，不再等请求发出才挂表
     wait.arm(sessionId, startedAt)
 
@@ -639,13 +735,38 @@ export const createStreamOrchestrator = (ports: StreamOrchestratorPorts) => {
               wait.clear(sessionId)
             }
             reply = applyEvent(reply, event, Date.now(), blockIndexes)
+            /**
+             * L2 检查点（W9-02，09 §5.4）：每个**正文** chunk 到达后过一遍判定
+             * （1 秒或 4 KiB 先到者落盘）。字节数按 UTF-8 真实字节算，与「4 KiB」同一个单位。
+             *
+             * 这里 `await` 是刻意的：落盘失败必须让本轮失败（异常冒到 catch ⇒ 按 error 收尾），
+             * 不许「这次写不进去、接着往后吐字、最后显示成完成」。
+             */
+            if (
+              checkpoint &&
+              event.type === 'content_block_delta' &&
+              event.delta.type === 'text_delta' &&
+              event.delta.text.length > 0
+            ) {
+              await checkpoint.onChunk({
+                text: replyText(reply),
+                bytes: utf8(event.delta.text).length,
+              })
+            }
             if (document.visibilityState === 'hidden') {
               flush()
             } else {
               frame ||= requestAnimationFrame(flush)
             }
           }
-          reply = settleReply(reply, 'done', Date.now())
+          const settledDone = settleReply(reply, 'done', Date.now())
+          if (checkpoint) {
+            // 正常结束（路径①）：补落最后一笔，并与主记录同事务提交。
+            // 抛错就冒到下面的 catch ⇒ 整轮按 error 收尾（落盘失败不许显示成完成）。
+            await commitCheckpoint(checkpoint, settledDone)
+            checkpointSettled = true
+          }
+          reply = settledDone
           const timing = meter.snapshot()
           recordEvent('chat_done', `chat done in ${Date.now() - startedAt}ms`, {
             ...buildMeta({
@@ -668,6 +789,10 @@ export const createStreamOrchestrator = (ports: StreamOrchestratorPorts) => {
         } catch (error) {
           if (controller.signal.aborted) {
             reply = settleReply(reply, 'stopped', Date.now())
+            // 用户中断（路径②）：强制 flush 已收正文，检查点保留 —— 重启后按「中断、有 N 字已保存」恢复，
+            // 这条路径**绝不**写终态（半截正文不许标成完成，A19）。
+            await suspendCheckpoint(checkpoint, reply, 'stopped')
+            checkpointSettled = true
             const abortedTiming = meter.snapshot()
             recordEvent('chat_abort', `chat aborted after ${Date.now() - startedAt}ms`, {
               ...buildMeta({
@@ -759,6 +884,10 @@ export const createStreamOrchestrator = (ports: StreamOrchestratorPorts) => {
               localMessage: describeUploadError(error),
               retryable: isRetryableApiError(error),
             })
+            // 附件补传失败：请求都没发出，检查点里通常一个字都没有；照样走一次收尾，
+            // 免得「已经有过一次中断的检查点 + 这一轮失败」这种组合漏掉 flush（幂等，0 字节不写）。
+            await suspendCheckpoint(checkpoint, reply, 'error')
+            checkpointSettled = true
             break
           }
           // 附件失效是 400（补传后才可自愈）：先确认「本来就要再发一次」再补传，避免白清 serverId。
@@ -782,15 +911,37 @@ export const createStreamOrchestrator = (ports: StreamOrchestratorPorts) => {
             await waitForRetry(attempt, controller.signal)
             if (controller.signal.aborted) {
               reply = settleReply(reply, 'stopped', Date.now())
+              await suspendCheckpoint(checkpoint, reply, 'stopped')
+              checkpointSettled = true
               break
             }
             continue
           }
           if (isCompletedInterruption(error, reply.stopReason, isApiError)) {
-            // 已收到 message_delta 的结束原因，只是缺了结尾的 message_stop
-            reply = settleReply(reply, 'done', Date.now())
+            // 已收到 message_delta 的结束原因，只是缺了结尾的 message_stop：这是完成
+            const settledDone = settleReply(reply, 'done', Date.now())
+            if (checkpoint) {
+              try {
+                await commitCheckpoint(checkpoint, settledDone)
+                reply = settledDone
+              } catch (commitError) {
+                // 正文没能落进主记录：不许显示成完成（09 §5.4「失败显示未保存状态」）
+                reply = settleReply(reply, 'error', Date.now())
+                record('chat_send', 'error', 'stream checkpoint commit failed', {
+                  reason: 'completed-interruption',
+                  'checkpoint.unsaved': true,
+                  'error.msg': commitError instanceof Error ? commitError.message : 'unknown',
+                })
+              }
+              checkpointSettled = true
+            } else {
+              reply = settledDone
+            }
           } else {
             reply = settleReply(reply, 'error', Date.now(), replyError)
+            // 网络错误 / 断流（路径③）：同用户中断 —— 强制 flush，检查点保留，不写终态。
+            await suspendCheckpoint(checkpoint, reply, 'error')
+            checkpointSettled = true
           }
           break
         }
@@ -800,6 +951,14 @@ export const createStreamOrchestrator = (ports: StreamOrchestratorPorts) => {
         scheduleAutoTitle(sessionId)
       }
     } finally {
+      /**
+       * 三条收尾路径各自都会收检查点；这里只补「一条都没走过」的漏网情况
+       * （例如循环被外面的异常打断）。补的是 suspend，不是 commit：没确认完成就不许清检查点。
+       */
+      if (checkpoint && !checkpointSettled) {
+        await suspendCheckpoint(checkpoint, reply, 'error')
+        checkpointSettled = true
+      }
       runtime.titleRequests.delete(controller)
       runtime.streamFlushes.delete(sessionId)
       // 失效自愈的登记只在同一轮的重试间有效：收尾即清，别让下一轮拿旧附件重传（#379）
