@@ -4,13 +4,21 @@
  * 契约（对应 09 §5.3 L5、§5.5 “快照不得读到不存在的文件；被引用对象缺失时报告损坏”）：
  *   - capture：枚举现场 → 逐对象 canonical 序列化 / 取字节 → 写入暂存代 → 返回 manifest。
  *     任何枚举 / 读取 / 写入失败都抛错并丢弃暂存代，绝不返回空 manifest。
- *   - 被会话引用但现场不存在的文件仍写进 dependsOn，由 verifySnapshot 报 dangling-reference。
+ *   - 被会话引用但现场不存在的文件（导入时「缺图只显示文件名」的合法状态）写进 dependsOn，并在 manifest.missingObjects
+ *     显式登记（D6/F1）；未登记的悬空引用仍由 verifySnapshot 报 dangling-reference。
  *   - readObject 从存储读回（与 capture 写入路径独立）；commit / discard 转交存储。
  *   - 范围：sessions + files（历史覆盖导入 / 清空历史会替换的两个存储）；appAssets 不被这些操作触碰，不纳入。
  */
 
 import { canonicalBytes } from './canonical.js'
-import type { HashFn, RecordCounts, SnapshotManifest, SnapshotObjectEntry, SnapshotPort } from './types.js'
+import type {
+  HashFn,
+  RecordCounts,
+  SnapshotManifest,
+  SnapshotMissingEntry,
+  SnapshotObjectEntry,
+  SnapshotPort,
+} from './types.js'
 import { SNAPSHOT_FORMAT_VERSION } from './types.js'
 
 /** 现场只读视图。所有方法失败必须 reject；list 必须返回数组。 */
@@ -26,6 +34,8 @@ export interface SnapshotStore {
   begin(backupId: string): Promise<{ generation: number; parentBackupId: string | null }>
   putObject(backupId: string, objectId: string, bytes: Uint8Array): Promise<void>
   putManifest(backupId: string, manifest: SnapshotManifest): Promise<void>
+  /** D6/F5：读回落盘的 manifest（commit 前再校验）。 */
+  getManifest(backupId: string): Promise<SnapshotManifest | undefined>
   getObject(backupId: string, objectId: string): Promise<Uint8Array | undefined>
   commit(backupId: string): Promise<void>
   discard(backupId: string): Promise<void>
@@ -68,13 +78,41 @@ export const referencedFileIds = (session: SessionLike): string[] => {
   return [...ids]
 }
 
-/** 现场计数（与 capture 同一套枚举）；枚举失败抛错，不回 0。assets 不在本切片范围，恒为 0。 */
+/** 把「会话引用了、但不在 present 里」的附件整理成显式 missing 条目（按 id 升序，referencedBy 升序）。 */
+const collectMissing = (refs: Map<string, Set<string>>, present: ReadonlySet<string>): SnapshotMissingEntry[] =>
+  [...refs]
+    .filter(([fileObjectId]) => !present.has(fileObjectId))
+    .map(([id, by]) => ({ id, referencedBy: [...by].sort() }))
+    .sort((a, b) => (a.id < b.id ? -1 : 1))
+
+const addRefs = (refs: Map<string, Set<string>>, sessionObjectId: string, session: SessionLike): void => {
+  for (const f of referencedFileIds(session)) {
+    const key = `file:${f}`
+    const by = refs.get(key) ?? new Set<string>()
+    by.add(sessionObjectId)
+    refs.set(key, by)
+  }
+}
+
+/**
+ * 现场计数（与 capture 同一套枚举与同一 missing 口径）；枚举 / 读取失败抛错，不回 0。assets 不在本切片范围，恒为 0。
+ * missingFiles = 会话引用但不在 files 存储里的附件个数（D6/F1，与 manifest.recordCounts.missingFiles 对账）。
+ */
 export const readLiveCountsFrom = async (
   live: LiveSource
-): Promise<{ sessions: number; files: number; assets: number }> => {
+): Promise<{ sessions: number; files: number; assets: number; missingFiles: number }> => {
   const sessions = asIdList(await live.listSessionIds(), 'listSessionIds')
   const files = asIdList(await live.listFileIds(), 'listFileIds')
-  return { sessions: sessions.length, files: files.length, assets: 0 }
+  const refs = new Map<string, Set<string>>()
+  for (const id of sessions) {
+    const session = await live.readSession(id)
+    if (session === undefined || session === null) {
+      throw new Error(`session "${id}" listed but not readable (changed during live count?)`)
+    }
+    addRefs(refs, `session:${id}`, session as SessionLike)
+  }
+  const missing = collectMissing(refs, new Set(files.map((f) => `file:${f}`)))
+  return { sessions: sessions.length, files: files.length, assets: 0, missingFiles: missing.length }
 }
 
 const defaultNewId = (): string => {
@@ -96,6 +134,7 @@ export const createIdbSnapshotPort = (deps: IdbSnapshotPortDeps): SnapshotPort =
     try {
       const objects: SnapshotObjectEntry[] = []
       let messages = 0
+      const refs = new Map<string, Set<string>>()
       const put = async (id: string, kind: SnapshotObjectEntry['kind'], bytes: Uint8Array, dependsOn: string[]) => {
         await store.putObject(backupId, id, bytes)
         objects.push({ id, kind, byteLength: bytes.byteLength, sha256: await hash(bytes), dependsOn })
@@ -107,6 +146,7 @@ export const createIdbSnapshotPort = (deps: IdbSnapshotPortDeps): SnapshotPort =
         }
         const sl = session as SessionLike
         if (Array.isArray(sl.messages)) {messages += sl.messages.length}
+        addRefs(refs, `session:${id}`, sl)
         await put(`session:${id}`, 'session', canonicalBytes(session), referencedFileIds(sl).map((f) => `file:${f}`))
       }
       for (const id of fileIds) {
@@ -116,7 +156,14 @@ export const createIdbSnapshotPort = (deps: IdbSnapshotPortDeps): SnapshotPort =
         }
         await put(`file:${id}`, 'file', bytes, [])
       }
-      const recordCounts: RecordCounts = { sessions: sessionIds.length, messages, files: fileIds.length, assets: 0 }
+      const missingObjects = collectMissing(refs, new Set(fileIds.map((f) => `file:${f}`)))
+      const recordCounts: RecordCounts = {
+        sessions: sessionIds.length,
+        messages,
+        files: fileIds.length,
+        assets: 0,
+        missingFiles: missingObjects.length,
+      }
       const unsealed: SnapshotManifest = {
         formatVersion: SNAPSHOT_FORMAT_VERSION,
         schemaVersion: deps.schemaVersion ?? IDB_SCHEMA_VERSION,
@@ -130,6 +177,7 @@ export const createIdbSnapshotPort = (deps: IdbSnapshotPortDeps): SnapshotPort =
         lastDurableSequence: null,
         recordCounts,
         objects,
+        missingObjects,
         encryption: { algorithm: 'none', keyVersion: null },
         verification: { state: 'unverified' },
         manifestSha256: '',
@@ -145,6 +193,7 @@ export const createIdbSnapshotPort = (deps: IdbSnapshotPortDeps): SnapshotPort =
 
   return {
     capture,
+    readManifest: (backupId) => store.getManifest(backupId),
     readObject: (backupId, objectId) => store.getObject(backupId, objectId),
     commit: (backupId) => store.commit(backupId),
     discard: (backupId) => store.discard(backupId),

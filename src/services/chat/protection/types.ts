@@ -36,7 +36,20 @@ export type RecordCounts = {
   messages: number
   files: number
   assets: number
+  /** D6/F1：会话引用但本地不存在的附件数（= missingObjects.length）；旧 manifest 无此字段，按 0 处理。 */
+  missingFiles?: number
 }
+
+/** D6/F1：capture 时就不存在的被引用附件（导入时「缺图只显示文件名」是合法状态），显式登记而不是拦截。 */
+export type SnapshotMissingEntry = {
+  /** 形如 `file:<id>`；只允许 file 类型。 */
+  id: string
+  /** 引用它的会话对象 id（`session:<id>`），升序。 */
+  referencedBy: readonly string[]
+}
+
+/** 现场计数（readLiveCounts 的返回）；missingFiles 缺省表示调用方不提供该项对账。 */
+export type LiveCounts = { sessions: number; files: number; assets: number; missingFiles?: number }
 
 export type SnapshotVerificationState = 'unverified' | 'verified' | 'failed'
 
@@ -55,6 +68,8 @@ export type SnapshotManifest = {
   lastDurableSequence: number | null
   recordCounts: RecordCounts
   objects: readonly SnapshotObjectEntry[]
+  /** D6/F1：显式 missing 条目；旧 manifest 无此字段按空处理。 */
+  missingObjects?: readonly SnapshotMissingEntry[]
   encryption: { algorithm: string; keyVersion: string | null }
   /** 端口写入的声明值；`verifySnapshot` 从不信任它，一律重新对账。 */
   verification: { state: SnapshotVerificationState }
@@ -73,6 +88,8 @@ export type SnapshotRequest = {
  */
 export interface SnapshotPort {
   capture(request: SnapshotRequest): Promise<SnapshotManifest>
+  /** D6/F5：从存储读回已落盘的 manifest（commit 前再校验）；读不到返回 undefined。 */
+  readManifest(backupId: string): Promise<SnapshotManifest | undefined>
   /** 读回已写入暂存代的对象字节；对象不存在返回 undefined（对账按“损坏”处理，不是成功）。 */
   readObject(backupId: string, objectId: string): Promise<Uint8Array | undefined>
   commit(backupId: string): Promise<void>
@@ -109,6 +126,9 @@ export type VerifyFailureCode =
   | 'dangling-reference'
   | 'count-mismatch'
   | 'live-mismatch'
+  | 'missing-invalid'
+  | 'manifest-unreadable'
+  | 'manifest-divergent'
 
 export type VerifyFailure = {
   code: VerifyFailureCode

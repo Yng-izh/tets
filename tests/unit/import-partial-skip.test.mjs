@@ -189,13 +189,16 @@ test('整个会话都坏时，该会话进 skipped 而不是抛错', () => {
   assert.equal(result.skipped.at(-1).reason, 'backupInvalidBranches')
 })
 
+// D6：guard 已必填；本用例不测快照，用显式 passthrough 代替「不传」。
+const noopGuard = (run) => run()
+
 test('replaceHistory：写入返回 skipped 时照常提交，并把 skipped 记进 state', async () => {
   resetDB()
   const count = await store.replaceHistory(async () => {
     await db.addStagingSession({ id: 'chat/ok' })
     await db.addStagingSession({ id: 'chat/ok2' })
     return { skipped: [brokenMessage] }
-  })
+  }, noopGuard)
 
   assert.equal(count, 2, '两条写成功的会话都要提交')
   assert.deepEqual(
@@ -233,7 +236,7 @@ test('replaceHistory：写入中途失败时，已写入的会话不整包回滚
       await db.addStagingSession({ id: 'chat/ok2' })
       // 第三条写不进去
       throw failure
-    })
+    }, noopGuard)
   } catch (error) {
     thrown = error
   }

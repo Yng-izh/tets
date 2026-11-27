@@ -1,4 +1,4 @@
-// [layer: unit | 依赖: guard 部分无；IDB 后端部分用 fake-indexeddb（未在 package.json 声明，装不上则 skip） | 耗时: <3s]
+// [layer: unit | 依赖: guard 部分无；IDB 后端部分用 fake-indexeddb（devDependencies 已声明；缺失则失败，不 skip） | 耗时: <3s]
 // DP-2 guard 工厂（失败关闭、readLiveCounts 必传、连接必关）+ IDB 后端（快照库 chat-demo-protection、现场读取 chat-demo）。
 // fake-indexeddb 不是真机 IDB：强杀 / 断电 / 磁盘满 / 权限拒绝仍是 NOT_RUN，见 dp-2-report.md。
 //   node --import ./tests/helpers/injected.mjs tests/unit/dp2-guard-backend.test.mjs
@@ -20,6 +20,7 @@ const goodBackends = (over = {}) => {
       port: {
         capture: async () => { throw new Error('capture-not-used') },
         readObject: async () => undefined,
+        readManifest: async () => emptyManifest(), // D6/F5
         commit: async () => {},
         discard: async () => {},
       },
@@ -75,13 +76,9 @@ test('静态钉：DB 名与版本与 db.ts 一致（不改 DB_VERSION，保持 1
 })
 
 // ───────────── IDB 后端（fake-indexeddb） ─────────────
-let idbReady = true
-try {
-  await import('fake-indexeddb/auto')
-} catch {
-  idbReady = false
-}
-const skip = idbReady ? false : 'fake-indexeddb 不可用'
+// D6/F4：fake-indexeddb 已在 devDependencies 声明；缺依赖时这里抛错使本文件失败，不再静默 skip。
+await import('fake-indexeddb/auto')
+const skip = false
 
 const { openDB } = await import('idb')
 const backends = await import('../../src/services/chat/protection/idbBackends.ts')

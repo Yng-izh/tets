@@ -139,9 +139,9 @@ test('部分成功导入（#49 路径）：guard 拦截同样阻止 commitStagin
   assert.equal(db.calls.at(-1), 'clearStaging')
 })
 
-test('store.importHistoryInto 不传 guard 时保持原行为（向后兼容；生产入口在 backup.ts 注入）', async () => {
+test('store.importHistoryInto 显式传入 passthrough guard 时原行为不变（D6：guard 已必填，不传则拒绝，见 dp6-guard-required）', async () => {
   reset()
-  const summary = await store.importHistoryInto(async () => { await db.addStagingSession({ id: 'z' }) }, 'overwrite')
+  const summary = await store.importHistoryInto(async () => { await db.addStagingSession({ id: 'z' }) }, 'overwrite', (run) => run())
   assert.equal(summary.count, 1)
   assert.equal(has('commitStaging'), true)
 })

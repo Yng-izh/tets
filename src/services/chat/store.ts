@@ -585,8 +585,10 @@ export type HistoryImportSummary = {
  *
  * 返回写入的会话数（= 提交后本地会话总数），供旧调用方沿用。
  */
-export const replaceHistory = async (write: () => Promise<unknown>): Promise<number> =>
-  (await importHistoryInto(write, 'overwrite')).count
+export const replaceHistory = async (
+  write: () => Promise<unknown>,
+  guardOverwrite: <T>(run: () => Promise<T>) => Promise<T>
+): Promise<number> => (await importHistoryInto(write, 'overwrite', guardOverwrite)).count
 
 /**
  * 历史导入（#390）：与 `replaceHistory` 同一条解析 / 暂存路径，只在**提交**这一步按模式分叉——
@@ -599,8 +601,12 @@ export const importHistoryInto = async (
   write: () => Promise<unknown>,
   mode: ImportMode = 'overwrite',
   // 覆盖提交前的快照守卫（DP-2；merge/skip 由 D4 的预判守卫传入）：守卫抛错则不提交，走既有失败路径清暂存、旧数据不动。
-  guardOverwrite?: <T>(run: () => Promise<T>) => Promise<T>
+  guardOverwrite: <T>(run: () => Promise<T>) => Promise<T>
 ): Promise<HistoryImportSummary> => {
+  // D6：guard 必填——JS 调用方漏传时拒绝执行，不退化成无保护覆盖（在占锁之前检查）。
+  if (typeof guardOverwrite !== 'function') {
+    throw new TypeError('importHistoryInto requires a snapshot guard (guardOverwrite)')
+  }
   if (get().importingHistory) {
     throw new Error('History replacement is already in progress')
   }
@@ -620,9 +626,9 @@ export const importHistoryInto = async (
     /** 提交暂存：整包覆盖是「清空 + 整体搬入」，增量模式是「按冲突口径合并」。 */
     const commit = async (): Promise<Committed> => {
       if (mode === 'overwrite') {
-        return { summaries: await (guardOverwrite ? guardOverwrite(db.commitStaging) : db.commitStaging()), plan: null }
+        return { summaries: await (guardOverwrite(db.commitStaging)), plan: null }
       }
-      const plan = await (guardOverwrite ? guardOverwrite(() => db.mergeStaging(mode)) : db.mergeStaging(mode))
+      const plan = await (guardOverwrite(() => db.mergeStaging(mode)))
       // 合并后本地会话是「原有的 + 新增的」，与包内会话数无关，必须重新读一遍列表。
       return { summaries: await db.loadSessionSummaries(), plan }
     }

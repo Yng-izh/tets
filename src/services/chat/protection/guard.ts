@@ -8,11 +8,11 @@ import { webCryptoSha256 } from './canonical.js'
 import { createIdbSnapshotPort, readLiveCountsFrom } from './idbAdapter.js'
 import { openIdbLiveSource, openIdbSnapshotStore } from './idbBackends.js'
 import { snapshotBeforeDestructive } from './snapshotBeforeDestructive.js'
-import type { DestructiveOperation, HashFn, SnapshotPort } from './types.js'
+import type { DestructiveOperation, HashFn, LiveCounts, SnapshotPort } from './types.js'
 
 export type GuardBackends = {
   port: SnapshotPort
-  readLiveCounts: () => Promise<{ sessions: number; files: number; assets: number }>
+  readLiveCounts: () => Promise<LiveCounts>
   close: () => void
 }
 

@@ -61,6 +61,7 @@ const fakePort = (manifest, store) => {
   return {
     calls,
     capture: async () => manifest,
+    readManifest: async () => manifest, // D6/F5：落盘 manifest 读回
     readObject: async (_b, id) => store.get(id),
     commit: async (id) => { calls.push(`commit:${id}`) },
     discard: async (id) => { calls.push(`discard:${id}`) },
