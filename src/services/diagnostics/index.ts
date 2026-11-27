@@ -279,6 +279,15 @@ export { recordAction, recordError, recordEvent, recordUserAction, setSnapshotFa
 /** 提示是否真的渲染出来了（chat / import 失败路径已在采集层自动探测，也可手动确认） */
 export { captureUiNotice, readRenderedNotice, readNetworkStatus, redactHost, type RenderedNotice }
 
+/**
+ * 脱敏内存 sink 的**装配入口**（P3-i / 白名单批 4）：不传 `redactor` 会默认注入真脱敏器，
+ * 并用金丝雀实测「密钥必须被改掉」，恒等 / 缺失的端口一律拒收（见 `memorySink.ts`）。
+ *
+ * 这里**只导出**，不在任何启动路径上构造：是否开机采集是产品决策（涉及隐私与存储开销），
+ * 不属接线范围。需要采集的调用方自己 `createDiagnosticsMemorySink({ capacity, writer })`。
+ */
+export { createDiagnosticsMemorySink } from './memorySink.js'
+
 /** 两套 transport 实现都对外暴露，便于测试注入与后端扩展后切换 */
 export { HttpTransport } from './transport.http.js'
 export { LegacyTransport, buildLegacyLog, buildLegacyRequest } from './transport.legacy.js'

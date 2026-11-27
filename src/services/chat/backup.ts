@@ -7,8 +7,11 @@ import { fail } from './history/errors.js'
 import { formatImportBytes, maxImportMegabytes, resolveMaxImportBytes } from './history/importLimit.js'
 import { parseSessionPath } from './history/paths.js'
 import { listArchivePaths } from './history/zipReader.js'
-import { createHistoryCommitGuard } from './protection/guard.js'
+import type { CryptoPort } from './history/encryptedArchive.js'
+import { createHistoryCommitGuard, type HistoryCommitGuard } from './protection/guard.js'
 import { createMergeCommitGuard } from './protection/mergeGuard.js'
+import { openRetentionGuardBackends } from './protection/restoreIdb.js'
+import { DEFAULT_SNAPSHOT_LIMITS } from './protection/types.js'
 import type { ImportMode } from './history/mergeSessions.js'
 import {
   importHistoryInto,
@@ -30,15 +33,97 @@ const enqueueBackup = <T>(run: () => Promise<T>): Promise<T> => {
 
 const backupFileName = (date: Date) => `deepseek_data-${formatDate(date)}.zip`
 
+// ───────────────────────────────────────────────────────────── 快照守卫装配（P3-i / B07）
+
+/**
+ * 快照库总量配额：超过就从最旧的可淘汰点开始删。
+ * 取值与 `DEFAULT_SNAPSHOT_LIMITS.maxTotalBytes` 是同一个数，不在这里另写一个魔法数字。
+ */
+export const SNAPSHOT_QUOTA_BYTES = DEFAULT_SNAPSHOT_LIMITS.maxTotalBytes
+
+export type SnapshotGuardOptions = {
+  /** 配额（字节）；不传用 `SNAPSHOT_QUOTA_BYTES`。 */
+  quotaBytes?: number
+}
+
+/** 三个生产快照守卫共用的后端开法：认受保护点、按配额淘汰（B07）。
+ *
+ * 接线前：`guard.ts` 的默认后端是 DP-2 的 `openIdbSnapshotStore`，提交时只按「最近 N 代」剪枝，
+ * 完全不认受保护点 —— 用户在恢复页标好的保护点会被配额淘汰一起删掉（B07 的失效点）。
+ * 接线后：换成 `restoreIdb.openRetentionGuardBackends`，提交走 `commitWithRetention` →
+ * `planRetention`（最近 N 代 ∪ 最近一代非空 ∪ 受保护点；配额淘汰只从「可淘汰点」里挑）。
+ * 打开失败一律向上抛，守卫照旧失败关闭（不跑破坏性操作）。
+ */
+const openRetentionBackends = (options: SnapshotGuardOptions) => () =>
+  openRetentionGuardBackends({ quotaBytes: options.quotaBytes ?? SNAPSHOT_QUOTA_BYTES })
+
+/**
+ * 覆盖导入前的保护点（操作名 `'import-overwrite'`）。
+ * P3-i 之前这里走 DP-2 的 `openDefault`，不认保护点也不算配额：配额淘汰会把用户标了保护的代一起删掉。
+ */
+export const createImportOverwriteSnapshotGuard = (
+  options: SnapshotGuardOptions = {}
+): HistoryCommitGuard =>
+  createHistoryCommitGuard('import-overwrite', { open: openRetentionBackends(options) })
+
+/** 清空历史前的保护点（操作名 `'clear-history'`）。 */
+export const createClearHistorySnapshotGuard = (
+  options: SnapshotGuardOptions = {}
+): HistoryCommitGuard => createHistoryCommitGuard('clear-history', { open: openRetentionBackends(options) })
+
+/**
+ * 恢复前回滚点守卫（T4 链路 3）：操作名 `'pre-restore'` 随代记录落盘。
+ * P3-i 之前这个操作名不在 `DestructiveOperation` 里，生产代码要接恢复入口只能写假类型。
+ */
+export const createPreRestoreSnapshotGuard = (
+  options: SnapshotGuardOptions = {}
+): HistoryCommitGuard => createHistoryCommitGuard('pre-restore', { open: openRetentionBackends(options) })
+
+// ───────────────────────────────────────────────────── 加密导出 / 导入（P3-g + P3-h）
+
+/** 加密包后缀：内容形态由文件头判定（`JLENCARC`），后缀只让人在文件管理器里一眼看出是密文。 */
+const ENCRYPTED_SUFFIX = '.enc'
+/** 加密包文件头长度：读这么多就能判定，不必先把整个包读进内存。 */
+const ENCRYPTED_MAGIC_LENGTH = 8
+
+/**
+ * 口令与密码学端口的来源：**只能**由调用方传入（导出对话框 / 恢复流程），
+ * 本文件不存口令、不猜口令、也不把它写进日志或 state。
+ */
+export type ArchiveCryptoOptions = {
+  /** 口令；不传就是「不加密导出 / 不是加密包」的普通路径。 */
+  passphrase?: string
+  /** 密码学端口：Web 端 `createWebCryptoPort()`，测试用 Node 适配器。加密路径必填。 */
+  crypto?: CryptoPort
+}
+
+const requireCrypto = (port: CryptoPort | undefined, what: string): CryptoPort => {
+  if (!port) {
+    throw new TypeError(`${what} requires an injected CryptoPort`)
+  }
+  return port
+}
+
+
 /** 导出进度：已打包会话数 / 会话总数（#336 §1）。 */
 export type ExportProgress = { exported: number; total: number }
 
-/** 导出范围（#390）：不传 `sessionIds` = 导出全部会话；传了就只导出勾选的这些。 */
-export type ExportHistoryOptions = {
+/**
+ * 导出范围（#390）：不传 `sessionIds` = 导出全部会话；传了就只导出勾选的这些。
+ */
+export type ExportHistoryOptions = ArchiveCryptoOptions & {
   /** 会话列表里勾选的会话 id。传空数组直接报错，不产出一个「看着像备份、其实空的」包。 */
   sessionIds?: readonly string[]
   /** 每条会话打包完成后回调；界面用它显示「已导出 N / 共 M」（#336 §1）。不传就是纯打包。 */
   onProgress?: (progress: ExportProgress) => void
+}
+
+/** 导出结果：加密与否由 `encrypted` 明示，界面不必再看后缀去猜。 */
+export type ExportHistoryResult = {
+  name: string
+  blob: Blob
+  sessions: number
+  encrypted: boolean
 }
 
 /**
@@ -56,7 +141,7 @@ const isExportTooLarge = (error: unknown): error is { expectedBytes: number; lim
  */
 export const exportHistory = (
   options: ExportHistoryOptions = {}
-): Promise<{ name: string; blob: Blob; sessions: number }> =>
+): Promise<ExportHistoryResult> =>
   enqueueBackup(async () => {
     // 列表和已加载内容保留导出开始时的快照；未打开的会话逐条读取，不填满详情缓存。
     const { sessions, sessionCache } = useChatStore.getState()
@@ -100,13 +185,31 @@ export const exportHistory = (
       }
       throw error
     }
-    return { name: backupFileName(now), blob, sessions: exportable.length }
+    const plainName = backupFileName(now)
+    if (options.passphrase === undefined) {
+      return { name: plainName, blob, sessions: exportable.length, encrypted: false }
+    }
+    // P3-g 加密导出（真实入口）：给了口令就把刚打好的 ZIP 字节封装成
+    // 「口令 → KEK 包裹随机 CEK → AES-256-GCM 内容」的信封。加密发生在打包之后，
+    // 信封里就是普通导出包逐字节相同的内容，所以解密回来能直接走同一条导入路径。
+    const { encryptArchive } = await import('./history/encryptedArchive.js')
+    const sealed = await encryptArchive(
+      new Uint8Array(await blob.arrayBuffer()),
+      options.passphrase,
+      requireCrypto(options.crypto, 'encrypted export')
+    )
+    return {
+      name: plainName + ENCRYPTED_SUFFIX,
+      blob: new Blob([sealed as Uint8Array<ArrayBuffer>], { type: 'application/octet-stream' }),
+      sessions: exportable.length,
+      encrypted: true,
+    }
   })
 
 /** 导入进度：已处理会话数 / 会话总数（拿不到总数时不传）。 */
 export type ImportProgress = { sessions: number; totalSessions?: number; images?: number }
 
-export type ImportHistoryOptions = {
+export type ImportHistoryOptions = ArchiveCryptoOptions & {
   /** 取消：条目边界中断，暂存被清空，正式数据不变。 */
   signal?: AbortSignal
   /** 有回调时才会多解析一次中央目录拿会话总数（n/总数 进度），本地文件导入不需要。 */
@@ -118,6 +221,35 @@ export type ImportHistoryOptions = {
    * overwrite（整包覆盖，现有行为）。解析与暂存路径三种模式完全相同，只在提交那一步分叉。
    */
   mode?: ImportMode
+}
+
+/**
+ * 把「用户选的文件」变成「真正要解析的 ZIP」：加密包先用口令解封装（P3-g），普通包原样返回。
+ *
+ * 判定只看文件头（`JLENCARC`），不看后缀 —— 用户可能自己改过名。
+ * 加密包没给口令 / 口令错 / 包被改：一律在写暂存**之前**失败关闭，正式数据一个字节都不动。
+ */
+const openArchiveInput = async (
+  file: File,
+  options: ImportHistoryOptions
+): Promise<{ archive: File; encrypted: boolean }> => {
+  // 只读文件头判定，不先读整个包。拿不到 Blob 切片能力（个别调用方传的是轻量文件替身）时
+  // 不当作加密包 —— 没有 slice 就不是 Blob，也就不可能是带 JLENCARC 头的信封。
+  const probe = typeof (file as Blob).slice === 'function' ? file.slice(0, ENCRYPTED_MAGIC_LENGTH) : null
+  const head = probe ? new Uint8Array(await probe.arrayBuffer()) : new Uint8Array(0)
+  // 说明符必须是字面量且**写在同一行**：check:architecture 的 ARCH-DYNAMIC 是静态扫描，换行会判成动态导入。
+  const { EncryptedArchiveError, decryptArchive, isEncryptedArchive } = await import('./history/encryptedArchive.js')
+  if (!isEncryptedArchive(head)) {
+    return { archive: file, encrypted: false }
+  }
+  const passphrase = options.passphrase
+  if (typeof passphrase !== 'string' || passphrase === '') {
+    // 加密包没给口令：不给「当成坏 ZIP」的模糊报错，明确说缺口令（decryptArchive 同口径 fail-closed）。
+    throw new EncryptedArchiveError('invalid-input')
+  }
+  const port = requireCrypto(options.crypto, 'encrypted import')
+  const plain = await decryptArchive(new Uint8Array(await file.arrayBuffer()), passphrase, port)
+  return { archive: new File([plain as Uint8Array<ArrayBuffer>], file.name, { type: 'application/zip' }), encrypted: true }
 }
 
 /** 与「从链接导入」复用同一条提示文案：都是「这个包太大，先别导」，都要说清上限与实测体积（#195）。 */
@@ -163,6 +295,9 @@ export const importHistory = (
         tooLarge(maxBytes, file.size)
       }
       const { checkArchiveFormat, importArchive } = await import('./history/importArchive.js')
+      // 加密包在这里解封装：之后的格式检查 / 会话计数 / 暂存写入全部针对明文 ZIP，
+      // 与未加密包走**完全同一条**路径（不复制第二套导入逻辑）。
+      const { archive } = await openArchiveInput(file, options)
       recordEvent('import_stage', 'import: check archive format', {
         bytes: file.size,
         ...buildMeta({
@@ -174,9 +309,9 @@ export const importHistory = (
           bytes: file.size,
         }),
       })
-      await checkArchiveFormat(file)
+      await checkArchiveFormat(archive)
       stage = 'import.stage'
-      const totalSessions = options.onProgress ? await countSessions(file) : undefined
+      const totalSessions = options.onProgress ? await countSessions(archive) : undefined
       recordEvent('import_stage', 'import: write staging stores', {
         ...buildMeta({
           flow: 'import',
@@ -189,15 +324,17 @@ export const importHistory = (
       })
       const summary = await importHistoryInto(
         () =>
-          importArchive(file, {
+          importArchive(archive, {
             signal: options.signal,
             totalSessions,
             onProgress: options.onProgress,
           }),
         mode,
-        // 覆盖导入会清空本地会话与附件：提交前必须先过快照守卫（DP-2）；
+        // 覆盖导入会清空本地会话与附件：提交前必须先过快照守卫（P3-i 起走 B07 受保护点 + 配额那套）；
         // merge/skip 只在会覆盖本地会话 / 附件时才快照（D4，预判见 protection/mergeGuard.ts）。
-        mode === 'overwrite' ? createHistoryCommitGuard('import-overwrite') : createMergeCommitGuard(mode)
+        mode === 'overwrite'
+          ? createImportOverwriteSnapshotGuard()
+          : createMergeCommitGuard(mode)
       )
       recordAction('import_done', 'import-history', {
         count: summary.count,
@@ -241,5 +378,5 @@ export const importHistory = (
 export const clearHistory = (): Promise<void> =>
   enqueueBackup(async () => {
     // 清空历史：与覆盖导入同一条提交路径（空暂存替换），提交前先过快照守卫（DP-2）。
-    await importHistoryInto(async () => {}, 'overwrite', createHistoryCommitGuard('clear-history'))
+    await importHistoryInto(async () => {}, 'overwrite', createClearHistorySnapshotGuard())
   })

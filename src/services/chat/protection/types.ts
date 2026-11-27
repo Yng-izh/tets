@@ -15,8 +15,42 @@ export type HashFn = (data: Uint8Array) => Promise<string>
 
 export const SNAPSHOT_FORMAT_VERSION = 1
 
-/** 本切片守护的破坏性操作（覆盖导入、清空历史、覆盖型增量导入 D4）。 */
-export type DestructiveOperation = 'import-overwrite' | 'clear-history' | 'import-merge'
+/**
+ * 本切片守护的破坏性操作（覆盖导入、清空历史、覆盖型增量导入 D4、恢复前回滚点）。
+ *
+ * P3-i 补上 `'pre-restore'`：P3-f 的恢复链路第 2 阶段（`restoreSnapshot` 的 guard）与 T4 链路 3
+ * 一直用这个操作名留回滚点，但它此前不在联合类型里 —— 生产代码真要接恢复入口时会被类型拦住，
+ * 只能写成 `as unknown as DestructiveOperation` 之类的谎话。现在它是合法成员。
+ */
+export type DestructiveOperation =
+  | 'import-overwrite'
+  | 'clear-history'
+  | 'import-merge'
+  | 'pre-restore'
+
+/**
+ * 旧代记录的 `operation` 回落值（P3-i）。
+ *
+ * DP-2 时期的 guard 只写 `state` / `generation` / `manifest`，**没有** `operation` 字段；
+ * 那时列表页把这些点显示成 `unknown` —— 用户看到的是「未知的东西」，而不是「这是一代守卫点」。
+ * 换成这个可读值：不伪造具体操作名（那时确实没记，编一个就是撒谎），但说明它是什么。
+ */
+export const SNAPSHOT_OPERATION_UNLABELED = 'guard-snapshot'
+
+/**
+ * 代记录的 `operation` → 展示值（回落口径，不是 UI 文案）。
+ * 缺字段 / 空串 / 非字符串 / 旧版写下的字面量 `'unknown'` 一律回落成 `SNAPSHOT_OPERATION_UNLABELED`，
+ * 保证「旧记录不再显示 unknown」。纯函数、无 IO。
+ */
+export const snapshotOperationLabel = (operation: unknown): string => {
+  if (typeof operation === 'string') {
+    const trimmed = operation.trim()
+    if (trimmed !== '' && trimmed !== 'unknown') {
+      return trimmed
+    }
+  }
+  return SNAPSHOT_OPERATION_UNLABELED
+}
 
 export type SnapshotObjectKind = 'session' | 'file' | 'asset'
 
