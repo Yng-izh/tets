@@ -1,0 +1,220 @@
+/**
+ * NetworkPort 适配器共用的「一次调用」逻辑：预算计时器、abort 合成、错误归一、正文包装。
+ * Web 适配器与 fake 适配器都走这里，所以两者对 timeout / aborted / http-status 的口径天然一致。
+ */
+import { BODY_PREVIEW_LIMIT, NetworkError } from './port.js'
+import type {
+  NetworkJsonResponse,
+  NetworkRequest,
+  NetworkStreamResponse,
+} from './port.js'
+
+export type CallGuard = {
+  /** 交给底层（fetch / 脚本）的信号：调用方取消或预算到点时中止 */
+  readonly signal: AbortSignal
+  /** 撤掉预算计时器（响应头已到）；调用方取消的监听保留，继续管正文读取 */
+  clearBudget(): void
+  /** 撤掉计时器与监听 */
+  release(): void
+  /** 主动断开底层（正文被 cancel） */
+  abort(): void
+  /** 把底层抛出的任何东西归一成 NetworkError：先看超时，再看调用方取消，其余算 network */
+  classify(error: unknown): NetworkError
+}
+
+export const beginCall = (request: NetworkRequest, caller?: AbortSignal): CallGuard => {
+  if (caller?.aborted) {
+    throw new NetworkError('aborted', 'request aborted before start', { cause: caller.reason })
+  }
+  const controller = new AbortController()
+  let timedOut = false
+  const onCallerAbort = () => controller.abort(caller?.reason)
+  caller?.addEventListener('abort', onCallerAbort, { once: true })
+  const budget = request.timeoutMs !== undefined && request.timeoutMs > 0 ? request.timeoutMs : 0
+  let timer: ReturnType<typeof setTimeout> | undefined = budget
+    ? setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, budget)
+    : undefined
+  const clearBudget = () => {
+    clearTimeout(timer)
+    timer = undefined
+  }
+  return {
+    signal: controller.signal,
+    clearBudget,
+    release: () => {
+      clearBudget()
+      caller?.removeEventListener('abort', onCallerAbort)
+    },
+    abort: () => controller.abort(),
+    classify: (error) => {
+      if (timedOut) {
+        return new NetworkError('timeout', `no response within ${budget}ms`, { cause: error })
+      }
+      if (caller?.aborted) {
+        return new NetworkError('aborted', 'request aborted', { cause: error })
+      }
+      if (error instanceof NetworkError) {
+        return error
+      }
+      const message = error instanceof Error ? error.message : String(error)
+      return new NetworkError('network', message, { cause: error })
+    },
+  }
+}
+
+/**
+ * 包装底层正文流：
+ *  - 读取失败统一成 NetworkError（调用方取消 → aborted，预算到点 → timeout，其余 network）
+ *  - 调用方取消 / 预算到点时主动让挂起的 read 失败（不依赖底层流自己响应 signal）
+ *  - cancel 断开底层连接，之后读取视为结束
+ */
+export const wrapBody = (source: ReadableStream<Uint8Array>, guard: CallGuard): ReadableStream<Uint8Array> => {
+  const reader = source.getReader()
+  let settled = false
+  let onAbort: (() => void) | undefined
+  const finish = () => {
+    settled = true
+    if (onAbort) {
+      guard.signal.removeEventListener('abort', onAbort)
+    }
+    guard.release()
+  }
+  return new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        onAbort = () => {
+          if (!settled) {
+            finish()
+            controller.error(guard.classify(guard.signal.reason))
+            reader.cancel(guard.signal.reason).catch(() => {})
+          }
+        }
+        guard.signal.addEventListener('abort', onAbort, { once: true })
+      },
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read()
+          if (settled) {
+            return
+          }
+          if (done) {
+            finish()
+            controller.close()
+          } else {
+            controller.enqueue(value)
+          }
+        } catch (error) {
+          if (!settled) {
+            finish()
+            controller.error(guard.classify(error))
+          }
+        }
+      },
+      async cancel(reason) {
+        if (!settled) {
+          finish()
+          guard.abort()
+        }
+        await reader.cancel(reason).catch(() => {})
+      },
+    },
+    { highWaterMark: 0 }
+  )
+}
+
+/** 读正文前 limit 字节后取消剩余；读取出错就用已读到的部分（错误页预览是尽力而为） */
+const readPreview = async (body: ReadableStream<Uint8Array>, limit: number): Promise<string> => {
+  const reader = body.getReader()
+  const parts: Uint8Array[] = []
+  let total = 0
+  try {
+    while (total < limit) {
+      const { done, value } = await reader.read()
+      if (done) {
+        break
+      }
+      parts.push(value)
+      total += value.length
+    }
+  } catch {
+    // 预览读不到不影响主错误
+  }
+  await reader.cancel().catch(() => {})
+  const bytes = new Uint8Array(total)
+  let at = 0
+  for (const part of parts) {
+    bytes.set(part, at)
+    at += part.length
+  }
+  return new TextDecoder().decode(bytes.subarray(0, limit))
+}
+
+export type RawResponse = {
+  status: number
+  headers: Record<string, string>
+  body: ReadableStream<Uint8Array> | null
+}
+
+const emptyBody = (): ReadableStream<Uint8Array> =>
+  new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.close()
+    },
+  })
+
+/** 小写化响应头键 */
+export const headersToRecord = (headers: { forEach(cb: (value: string, key: string) => void): void }) => {
+  const out: Record<string, string> = {}
+  headers.forEach((value, key) => {
+    out[key.toLowerCase()] = value
+  })
+  return out
+}
+
+/** 拿到响应头之后的统一收口：非 2xx 抛 http-status（带正文预览），2xx 撤预算并返回包装后的流 */
+export const settleStream = async (
+  guard: CallGuard,
+  raw: RawResponse,
+  keepBudget = false
+): Promise<NetworkStreamResponse> => {
+  const body = wrapBody(raw.body ?? emptyBody(), guard)
+  if (raw.status < 200 || raw.status > 299) {
+    const bodyText = await readPreview(body, BODY_PREVIEW_LIMIT)
+    throw new NetworkError('http-status', `HTTP ${raw.status}`, {
+      status: raw.status,
+      headers: raw.headers,
+      bodyText,
+    })
+  }
+  if (!keepBudget) {
+    guard.clearBudget()
+  }
+  return { status: raw.status, headers: raw.headers, body }
+}
+
+/** 同 settleStream，但把 2xx 正文读完（预算覆盖到读完）并解析 JSON */
+export const settleJson = async <T>(guard: CallGuard, raw: RawResponse): Promise<NetworkJsonResponse<T>> => {
+  const { status, headers, body } = await settleStream(guard, raw, true)
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let text = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) {
+      break
+    }
+    text += decoder.decode(value, { stream: true })
+  }
+  text += decoder.decode()
+  if (text.trim() === '') {
+    return { status, headers, data: null }
+  }
+  try {
+    return { status, headers, data: JSON.parse(text) as T }
+  } catch (error) {
+    throw new NetworkError('protocol', 'response body is not valid JSON', { status, cause: error })
+  }
+}
