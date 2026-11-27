@@ -63,6 +63,9 @@ const importLimit = await import('../../src/services/chat/history/importLimit.ts
 const ORIGINAL_VALUES = {
   requestTimeoutMs: 15000,
   streamIdleTimeoutMs: 45000,
+  // 不是迁移项，是 W4-D 的 C3 新增阈值（SSE 单行上限，超限按协议错误失败关闭）。
+  // 登记在这里是为了守住同一纪律：LIMITS 新增任何一项都必须在此显式列字面量，不能只写进 LIMITS。
+  streamMaxLineLength: 1024 * 1024,
   streamRetryLimit: 2,
   retryBaseDelayMs: 1000,
   contextBudget: { maxTokens: 120_000, maxRounds: 200 },

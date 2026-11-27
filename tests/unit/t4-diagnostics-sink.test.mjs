@@ -53,9 +53,10 @@ test('链路6-a 注入 P3-e2 的 redact：导出包里没有任何敏感串，�
   assert.ok(bundle.text.includes('[PATH]/secret.txt'), '路径只保留文件名')
 })
 
-test('链路6-a2 现状缺陷（KD 级）：敏感值在行尾时，导出包不再是逐行合法 JSON', () => {
-  // 成因：export 把「已 JSON 序列化的每行」整段再过一次 redact，而 `键=值` 规则的 `[^&\s]*`
+test('链路6-a2 已修（原 KD 级）：敏感值在行尾时导出包仍是逐行合法 JSON', () => {
+  // 原缺陷：export 把「已 JSON 序列化的每行」整段再过一次 redact，`键=值` 规则的 `[^&\s]*`
   // 会把 `api_key=***"}` 里的闭合引号与花括号一起吃掉 —— 下游按行 JSON.parse 会崩。
+  // W4-D 把二次脱敏移到**序列化之前的结构化事件**上，闭合符不再被文本规则碰到。
   const sink = build(createRedactorPort(redact))
   fill(sink)
   const lines = sink.export().text.split('\n')
@@ -63,9 +64,9 @@ test('链路6-a2 现状缺陷（KD 级）：敏感值在行尾时，导出包不
   const broken = lines.filter((line) => {
     try { JSON.parse(line); return false } catch { return true }
   })
-  assert.ok(broken.length >= 1, '现状：至少一行被切断（密钥在行尾就会被吞掉闭合符）')
-  for (const line of broken) {
-    assert.ok(line.endsWith('***'), `被切断的行以 *** 结尾：${line}`)
+  assert.deepEqual(broken, [], '修复后：0 行解析失败（行尾密钥不再吞闭合引号与花括号）')
+  for (const line of lines) {
+    assert.ok(!line.endsWith('***'), `行尾是完整的，未被 *** 切断：${line}`)
   }
 })
 
@@ -115,5 +116,7 @@ test('链路6-e 结论锚点：sink 自身不做任何脱敏，只把事件交�
   const sink = build(recording)
   sink.record({ level: 'info', msg: 'm', meta: { a: 'b' } })
   sink.export()
-  assert.deepEqual(calls, ['object', 'string'], 'record 传事件对象、export 传整段文本，各过一次 redactor')
+  // W4-D 后 export 也在**序列化之前**把结构化事件交给 redactor（不再对已序列化文本二次脱敏），
+  // 所以两次都是对象；sink 依然零脱敏，强度仍完全由注入的 RedactorPort 决定。
+  assert.deepEqual(calls, ['object', 'object'], 'record 与 export 都把事件对象交给 redactor，sink 不自己脱敏')
 })
