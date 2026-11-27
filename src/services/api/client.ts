@@ -9,6 +9,14 @@ import {
   normalizeBaseUrl,
 } from './apiConfig.js'
 import { markKeyRejected } from './keyRejection.js'
+import { isNetworkError } from '../net/port.js'
+import type {
+  NetworkError,
+  NetworkErrorKind,
+  NetworkRequest,
+  NetworkStreamResponse,
+} from '../net/port.js'
+import { createWebNetworkPort } from '../net/web.js'
 import { OpenAIStreamError, toOpenAIRequest, translateOpenAIStream } from './openaiAdapter.js'
 import type { ProviderSpec } from './providers.js'
 import { parseModelPayload } from './modelPayload.js'
@@ -99,6 +107,35 @@ export class ApiError extends Error {
 }
 
 /**
+ * **映射表（G5）**：NetworkPort 的五档错误 → ApiError.kind。
+ *
+ * 为什么要有这张表（T4 链路 5 实测的三个缺口）：
+ * - `stream`（上游 SSE 错误帧）、`interrupted`（流没走到 message_stop）、`idle`（正文阶段空闲超时）
+ *   在端口里**没有也不该有**落点：它们是 SSE 语义，端口只管字节。这三项由本层/SSE 层定 kind，
+ *   见下面的 `UPPER_LAYER_API_KINDS`；
+ * - 反向上端口有 `aborted` 而 ApiError 没有这个 kind —— 这里取 `null`：**取消不进 ApiError**。
+ *   用户点停止不是「接口失败」，上层（store.ts）按 `signal.aborted` 判定 `stopped`，
+ *   `request()` 则把调用方自己的取消原因（AbortError）原样抛出去，与走端口之前一致；
+ * - `http` 那格是压平的：端口只给 status / headers / bodyText，401/402/413/429 的分档仍在
+ *   `api/errors.ts` 的 `classifyStatus`，401 → `markKeyRejected` 的副作用在本层（见 `httpStatusError`）。
+ */
+export const NETWORK_ERROR_KINDS: Record<NetworkErrorKind, ApiErrorKind | null> = {
+  network: 'network',
+  timeout: 'timeout',
+  'http-status': 'http',
+  protocol: 'protocol',
+  aborted: null,
+}
+
+/**
+ * 反方向：这 3 个 ApiError.kind 在端口里没有落点，由上层定（端口只管字节，不懂 SSE 语义）。
+ * - `stream`：上游在流里回的错误帧，`streamMessage` / `streamOpenAIMessage` 判定后直接抛；
+ * - `interrupted`：流没走到 message_stop（含 `stream_empty` 的 0 帧），`frames` 计数与收尾逻辑判定；
+ * - `idle`：正文阶段连续没有新数据，接 `sse.ts` 的 `StreamIdleTimeoutError`（#150）。
+ */
+export const UPPER_LAYER_API_KINDS: readonly ApiErrorKind[] = ['stream', 'interrupted', 'idle']
+
+/**
  * 断流：流在 message_start 之后、message_stop 之前结束，或被读到一半掐断。
  * 与「请求没发出去」的网络错误分开：界面要明说连接中断，而不是「网络异常」。
  * 原因不猜测，原始报错只放 detail 给日志。
@@ -160,12 +197,12 @@ const readUpstreamCode = (body: unknown): string | undefined => {
   return typeof top === 'string' && top.trim() !== '' ? top.trim() : undefined
 }
 
-const readErrorResponse = async (
-  response: Response,
-  kind: 'http' | 'protocol' = 'http',
-  fallback = response.statusText
-): Promise<ApiError> => {
-  const text = await response.text().catch(() => '')
+/**
+ * 错误响应正文 → 展示文案 + 上游机器可读 code。
+ * HTTP（端口给的 bodyText 预览）与 protocol（接线层读到的正文）两条路共用同一口径，
+ * 免得「端口报的 http 错误」与「协议错误」对同一份上游报错给出两种文案。
+ */
+const readErrorText = (text: string, fallback = ''): { message: string; upstreamCode?: string } => {
   let message = text || fallback
   let upstreamCode: string | undefined
   try {
@@ -177,6 +214,16 @@ const readErrorResponse = async (
   } catch {
     // 非 JSON 响应体直接展示原文
   }
+  return { message, upstreamCode }
+}
+
+const readErrorResponse = async (
+  response: Response,
+  kind: 'http' | 'protocol' = 'http',
+  fallback = response.statusText
+): Promise<ApiError> => {
+  const text = await response.text().catch(() => '')
+  const { message, upstreamCode } = readErrorText(text, fallback)
   return new ApiError(kind, message, response.status, undefined, undefined, upstreamCode)
 }
 
@@ -196,13 +243,15 @@ const isHtmlResponse = (response: Response): boolean =>
  * 既能让用户主动展开核对，又不会把一屏 HTML 糊到界面上。
  */
 const HTML_SNIPPET_CHARS = 200
-const htmlResponseDetail = async (response: Response): Promise<string> => {
-  const contentType = (response.headers.get('Content-Type') ?? '').trim() || '（上游未给出）'
-  const body = await response.text().catch(() => '')
+/** 摘要本体：content-type + 正文前 200 字（换行 / 连续空白折叠成单空格） */
+const htmlSnippetDetail = (rawContentType: string, body: string): string => {
+  const contentType = rawContentType.trim() || '（上游未给出）'
   // 换行 / 连续空白折叠成单空格：HTML 源码里的缩进会把 200 字预算全吃掉
   const head = body.replace(/\s+/g, ' ').trim().slice(0, HTML_SNIPPET_CHARS)
   return head ? `content-type: ${contentType}\n${head}` : `content-type: ${contentType}`
 }
+const htmlResponseDetail = async (response: Response): Promise<string> =>
+  htmlSnippetDetail(response.headers.get('Content-Type') ?? '', await response.text().catch(() => ''))
 
 /**
  * 请求默认超时：与 probeProvider 的连通性探测同一口径（15 秒）。
@@ -274,8 +323,88 @@ export type RequestOptions = {
 }
 
 /**
- * 所有接口请求的唯一出口：统一带超时。
- * 超时用内部 controller 中断 fetch，与调用方自己的取消分开——
+ * 生产环境用的网络端口：Web 适配器包装全局 fetch。
+ *
+ * `createWebNetworkPort()` 内部的 fetch 是**调用时**才解析的（`web.ts` 里 `(input, init) => fetch(...)`），
+ * 所以单测直接换 `globalThis.fetch` 依然生效，不需要给这里加注入开关。
+ */
+const networkPort = createWebNetworkPort()
+
+/** 调用方取消时的原样错误（与 fetch 的 AbortError 同形）：取消不是接口失败，不包装成 ApiError */
+const abortError = (): DOMException => new DOMException('The operation was aborted.', 'AbortError')
+
+/**
+ * 端口响应 → `Response` 形状。
+ *
+ * 为什么还原成 Response、而不是让调用点改用端口自己的类型：上传 / 删除附件 / 语音 / 嵌入 /
+ * 自动标题 / 两条流式路径一共 6 个调用点全部按 `Response` 用（`.ok` / `.text()` / `.json()` / `.body`）。
+ * 接线只该换「谁去发请求」，不该顺带改掉每个调用点的协议。
+ *
+ * `hadBody` 决定 body 是否为 null：端口把「底层没有正文」归一成空流（G4），这里用 hadBody
+ * 把它还原成 null —— 下游那两处 `!response.body` 守卫（网页 / 非 SSE 落 protocol）才不是死代码。
+ */
+const toResponse = (response: NetworkStreamResponse): Response =>
+  new Response(response.hadBody ? response.body : null, {
+    status: response.status,
+    headers: response.headers,
+  })
+
+/**
+ * 非 2xx 的归一：先认「上游返回的是网页」（#434），再认 401 的 Key 记账（#303 问题 3），
+ * 最后按状态码成档（401/402/413/429 的分档留给 `api/errors.ts` 的 classifyStatus）。
+ *
+ * 顺序与走端口之前一致：html 判定在 401 之前，所以网关那张 401 HTML 报错页不会被当成「Key 失效」。
+ */
+const httpStatusError = (error: NetworkError): ApiError => {
+  const rawContentType = error.headers?.['content-type'] ?? ''
+  const bodyText = error.bodyText ?? ''
+  if (rawContentType.toLowerCase().includes('text/html')) {
+    return new ApiError(
+      'protocol',
+      { key: 'upstreamReturnedHtml' },
+      error.status,
+      'upstream_returned_html',
+      // 折叠区的响应摘要（#434）：content-type + 正文前 200 字（端口给的是有上限的预览）
+      htmlSnippetDetail(rawContentType, bodyText)
+    )
+  }
+  if (error.status === 401) {
+    // 401 = 上游明确说这把 Key 不行：所有请求都走这里，所以在这里统一记一次，模型列表的
+    // 自动探测随即停止。端口刻意无副作用（见 net/port.ts 的分层约定），记账只能落在这一层。
+    markKeyRejected('request')
+  }
+  const { message, upstreamCode } = readErrorText(bodyText)
+  return new ApiError('http', message, error.status, undefined, undefined, upstreamCode)
+}
+
+/**
+ * 按 `NETWORK_ERROR_KINDS` 把端口错误翻成 ApiError（只收端口契约里的 NetworkError）。
+ * `aborted` 那一格是 null：取消不进 ApiError，原样上抛（`request()` 已先把它换成调用方的原因）。
+ */
+const apiErrorFromNetwork = (error: NetworkError, timeoutMs: number): ApiError => {
+  const apiKind = NETWORK_ERROR_KINDS[error.kind]
+  if (apiKind === null) {
+    // 取消：不是接口失败，不包装
+    throw error
+  }
+  if (error.kind === 'timeout') {
+    // 文案要带预算秒数（「{seconds} 秒内没有响应」），端口的 message 只进 detail
+    return requestTimedOut(timeoutMs, error.message)
+  }
+  if (error.kind === 'http-status') {
+    return httpStatusError(error)
+  }
+  if (error.kind === 'protocol') {
+    return new ApiError('protocol', error.message, error.status)
+  }
+  return new ApiError(apiKind, error.message)
+}
+
+/**
+ * 所有接口请求的唯一出口：统一带超时，统一走 NetworkPort（P3-i 接线）。
+ *
+ * 分层：端口只管传输（预算 / abort / 字节流 / http-status，**无副作用**）；本层负责
+ * ① 错误映射（`NETWORK_ERROR_KINDS`）② 401 的 Key 记账 ③ 把端口响应还原成 `Response` 形状。
  * 调用方取消仍抛原始 abort（不是接口错误），超时抛 kind='timeout' 的 ApiError。
  */
 export const request = async (
@@ -285,38 +414,35 @@ export const request = async (
 ): Promise<Response> => {
   const timeoutMs =
     options.timeoutMs !== undefined && options.timeoutMs > 0 ? options.timeoutMs : requestTimeoutMs
-  const callerSignal = init.signal ?? null
-  const controller = new AbortController()
-  let timedOut = false
-  const abortFromCaller = () => controller.abort()
-  if (callerSignal) {
-    if (callerSignal.aborted) {
-      controller.abort()
-    } else {
-      callerSignal.addEventListener('abort', abortFromCaller, { once: true })
-    }
-  }
-  const timer = setTimeout(() => {
-    timedOut = true
-    controller.abort()
-  }, timeoutMs)
-  let response: Response
+  const callerSignal = init.signal ?? undefined
+  let portResponse: NetworkStreamResponse
   try {
-    response = await fetch(url, { ...init, signal: controller.signal })
-  } catch (error) {
-    if (timedOut) {
-      throw requestTimedOut(timeoutMs, error instanceof Error ? error.message : String(error))
-    }
+    portResponse = await networkPort.fetchStream(
+      {
+        url,
+        method: (init.method as NetworkRequest['method'] | undefined) ?? 'GET',
+        headers: init.headers as Record<string, string> | undefined,
+        body: init.body as NetworkRequest['body'],
+        timeoutMs,
+      },
+      { signal: callerSignal }
+    )
+  } catch (caught) {
+    // 取消不进 ApiError（G5）：端口把「调用方取消」归一成 NetworkError('aborted')，
+    // 这一支换回调用方自己的取消原因（AbortError），上层按 signal.aborted 认「用户主动停止」。
+    const error = callerSignal?.aborted ? (callerSignal.reason ?? abortError()) : caught
     if (callerSignal?.aborted) {
       throw error
     }
-    throw new ApiError('network', error instanceof Error ? error.message : String(error))
-  } finally {
-    // 响应头已到：立刻撤掉预算，长回答的正文读取不受影响。
-    // 调用方自己的 abort 监听要留着——它得继续管正文读取（用户点停止要能真的断开），
-    // 所以这里只清计时器。
-    clearTimeout(timer)
+    if (!isNetworkError(error)) {
+      // 不是端口契约里的错误（例如响应对象本身畸形、读 headers 时炸的 TypeError）：
+      // 原样上抛，不伪装成 network —— 上层按「未知故障」处理，与接线前一致。
+      throw error
+    }
+    throw apiErrorFromNetwork(error, timeoutMs)
   }
+  const response = toResponse(portResponse)
+  // 上游把网页当接口数据返回（路径不匹配、网关报错页）：判定留在接线层，端口不做 content-type 语义
   if (isHtmlResponse(response)) {
     throw new ApiError(
       'protocol',
@@ -326,14 +452,6 @@ export const request = async (
       // 折叠区的响应摘要（#434）：content-type + 正文前 200 字
       await htmlResponseDetail(response)
     )
-  }
-  if (!response.ok) {
-    // 401 = 上游明确说这把 Key 不行（#303 问题 3）：所有请求都走这里，所以在这里统一记一次，
-    // 模型列表的自动探测随即停止，界面换成可读文案。其它状态码不改变「Key 是否有效」的判断。
-    if (response.status === 401) {
-      markKeyRejected('request')
-    }
-    throw await readErrorResponse(response)
   }
   return response
 }
@@ -665,6 +783,11 @@ export type ProviderProbeResult = {
 /**
  * 连通性测试：GET {baseUrl}{paths.models}，鉴权头按当前 spec。
  * 超时、断网/跨域、非 2xx、返回网页、非 JSON 分别给出可读原因，不抛异常。
+ *
+ * **为什么这条不走 NetworkPort（P3-i 的边界，别顺手改）**：探测在原生端必须走 CapacitorHttp
+ * （WebView 里 fetch 跨域会被拦，见下面的 native 分支），端口只有 Web 适配器；改成端口会直接
+ * 把原生端的探测打回 CORS。它的 401 副作用（`markKeyRejected('probe')`）本来就在这一层，
+ * 与 `request()` 的 401 记账同属「端口外层」，所以 G2 关心的记账在两条链路上都成立。
  */
 export const probeProvider = async (
   config: { baseUrl: string; apiKey: string },
