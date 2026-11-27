@@ -46,6 +46,31 @@ import {
 
 export { BridgeFailedError, BridgeRefusedError } from './errors.js'
 export { createIdbLegacySource } from './idbLegacySource.js'
+// W11-02：真设备上「从旧 WebView 的 IDB 取数据」那一段（受控 WebView + 逐字段校验）。
+export {
+  buildLegacyIdbExtractionHtml,
+  createWebViewIdbExtractor,
+  LEGACY_IDB_BASELINE_STORES,
+  LEGACY_IDB_MESSAGE_KIND,
+  LEGACY_IDB_NAME,
+  LEGACY_IDB_SCHEMA_VERSION,
+  LegacyIdbExtractError,
+  legacyBridgePortsFromExport,
+  legacySettingsFromExport,
+  legacySourceFromExport,
+  parseLegacyIdbMessage,
+} from './webviewIdbExtractor.js'
+export type {
+  LegacyExport,
+  LegacyExportBlob,
+  LegacyExportStore,
+  LegacyIdbExtractFailure,
+  LegacyIdbExtractor,
+  LegacyIdbExtractorOptions,
+  TimeoutHandle,
+  TimeoutPort,
+  WebViewIdbHost,
+} from './webviewIdbExtractor.js'
 export { exportLegacySnapshot } from './exporter.js'
 export { reconcileStaged } from './reconcile.js'
 export { estimateStagingBytes, stageSnapshot, commitStaging } from './staging.js'
