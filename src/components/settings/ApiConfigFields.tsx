@@ -19,7 +19,8 @@ import {
   type ProviderKind,
   type ProviderSpec,
 } from '../../services/api/providers.js'
-import { probeProvider, type ProviderProbeResult } from '../../services/api/client.js'
+// F04 用例：探测走 probeUseCase，组件不再直接依赖 network 客户端（D03）
+import { probeKey, type ProviderProbeResult } from '../../services/api/probeUseCase.js'
 import { isKeyRejected, shouldAutoProbe, useKeyRejection } from '../../services/api/keyRejection.js'
 import { useIsMobile } from '../../app/viewport.js'
 import { IconButton } from '../base/IconButton.js'
@@ -383,7 +384,7 @@ const ModelField = ({ spec }: { spec: ProviderSpec }) => {
     }
     const id = ++requestId.current
     setStatus('loading')
-    const result = await probeProvider({ baseUrl: baseUrl || defaultBaseUrl, apiKey })
+    const result = await probeKey({ baseUrl: baseUrl || defaultBaseUrl, apiKey })
     if (id !== requestId.current) {
       return
     }
@@ -512,7 +513,7 @@ const ConnectionTestField = ({ editor }: { editor: ApiKeyEditor }) => {
     setTesting(true)
     setProbe(null)
     try {
-      const result = await probeProvider({ baseUrl, apiKey })
+      const result = await probeKey({ baseUrl, apiKey })
       // #451：只有真的拿到成功应答才记「最近一次确认可用」；失败一次都不写
       if (result.ok) {
         recordKeySuccess(apiKey)
