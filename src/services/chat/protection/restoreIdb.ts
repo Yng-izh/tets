@@ -17,12 +17,18 @@ import { openDB, type IDBPDatabase } from 'idb'
 import { webCryptoSha256 } from './canonical.js'
 import { createIdbSnapshotPort, readLiveCountsFrom, referencedFileIds } from './idbAdapter.js'
 import { openIdbLiveSource, openIdbSnapshotStore, KEEP_COMMITTED_GENERATIONS, LIVE_DB_NAME, PROTECTION_DB_NAME } from './idbBackends.js'
+import { snapshotEncryptionDeclaration } from './snapshotKeyManager.js'
 import { planRetention } from './restoreRetention.js'
 import type { GenerationInfo, RestoreTarget, SnapshotCatalog } from './restoreTypes.js'
 import {
   createSnapshotCryptoWiring,
+  createSnapshotKekCache,
+  openSnapshotBlob,
   openSnapshotManifest,
+  SNAPSHOT_SEALED_FROM_STORE_KEY,
+  snapshotCryptoDeps,
   SnapshotCryptoError,
+  type SnapshotCryptoDeps,
   type SnapshotCryptoOptions,
 } from './snapshotCrypto.js'
 import type { SnapshotManifest, SnapshotRequest } from './types.js'
@@ -49,7 +55,35 @@ const openProtectionRaw = (): Promise<IDBPDatabase> => {
 
 export const openIdbSnapshotCatalog = async (cryptoPorts?: SnapshotCryptoOptions): Promise<CatalogHandle> => {
   const db = await openProtectionRaw()
-  const wiring = createSnapshotCryptoWiring(cryptoPorts)
+  const cryptoOptions =
+    cryptoPorts === undefined
+      ? undefined
+      : { ...cryptoPorts, kekCache: cryptoPorts.kekCache ?? createSnapshotKekCache({ maxEntries: cryptoPorts.kekCacheEntries }) }
+  const wiring = createSnapshotCryptoWiring(cryptoOptions)
+  const cryptoDeps: SnapshotCryptoDeps | undefined = cryptoOptions === undefined ? undefined : snapshotCryptoDeps(cryptoOptions)
+  /** W7-1：密钥首次可用时间（一个连接读一次）；缺省 = 不做迁移期兼容（W6-A 口径）。 */
+  let sealEpoch: number | null | undefined
+  const sealedFrom = async (): Promise<number | null> => {
+    if (sealEpoch !== undefined) {
+      return sealEpoch
+    }
+    if (cryptoOptions === undefined) {
+      sealEpoch = null
+      return null
+    }
+    const raw = await cryptoOptions.store.get(SNAPSHOT_SEALED_FROM_STORE_KEY)
+    const value = raw === null || raw === '' ? Number.NaN : Number(raw)
+    sealEpoch = Number.isFinite(value) && value > 0 ? value : null
+    return sealEpoch
+  }
+  /** 开机之前写下的明文代次：没有密封副本且早于密钥首次可用时间（口径见 `idbBackends.isLegacyPlaintext`）。 */
+  const isLegacyPlaintext = async (rec: SealedGenerationInfo): Promise<boolean> => {
+    if (rec.manifestSealed !== undefined) {
+      return false
+    }
+    const epoch = await sealedFrom()
+    return epoch !== null && rec.createdAt < epoch
+  }
   const patch = async (backupId: string, fn: (rec: GenerationInfo) => GenerationInfo): Promise<void> => {
     const tx = db.transaction('generations', 'readwrite')
     const rec = (await tx.store.get(backupId)) as GenerationInfo | undefined
@@ -62,7 +96,8 @@ export const openIdbSnapshotCatalog = async (cryptoPorts?: SnapshotCryptoOptions
   }
   /**
    * 认证 manifest：有密封副本就**只认它**（并把明文副本当"期望值"逐字节比对）；
-   * 该密封而没密封 = 认证字段被剥掉，整代不可读。
+   * 该密封而没密封 = 认证字段被剥掉，整代不可读。W7-1 的例外只有一种：**开机之前**写下的明文代次
+   * （早于 `snapshot.sealedFrom`）本来就该是明文，照旧返回，老用户升级后才不会丢掉历史快照。
    *
    * 认证失败只让**这一代**变成 `manifest-unreadable`（返回 undefined，不抛）——
    * 抛的话一代坏了整个恢复列表都打不开。但**端口故障照旧上抛**（不吞成"没有密钥"）。
@@ -71,12 +106,15 @@ export const openIdbSnapshotCatalog = async (cryptoPorts?: SnapshotCryptoOptions
     if (!wiring.enabled) {
       return rec.manifest
     }
-    const session = await wiring.session(rec.backupId, rec.generation)
     if (rec.manifestSealed === undefined) {
+      if (await isLegacyPlaintext(rec)) {
+        return rec.manifest
+      }
+      const session = await wiring.session(rec.backupId, rec.generation)
       return session.requireSealed ? undefined : rec.manifest
     }
     try {
-      return await openSnapshotManifest(rec.manifestSealed, session, rec.manifest)
+      return await openSnapshotManifest(rec.manifestSealed, await wiring.session(rec.backupId, rec.generation), rec.manifest)
     } catch (err) {
       if (err instanceof SnapshotCryptoError) {
         return undefined
@@ -116,9 +154,16 @@ export const openIdbSnapshotCatalog = async (cryptoPorts?: SnapshotCryptoOptions
       if (v === undefined || !wiring.enabled) {
         return v === undefined ? undefined : (v as Uint8Array)
       }
-      const rec = (await db.get('generations', id)) as GenerationInfo | undefined
+      const rec = (await db.get('generations', id)) as SealedGenerationInfo | undefined
       if (rec === undefined) {
         throw new Error(`generation ${id} not found`)
+      }
+      // 迁移期明文代次：不是信封就原样返回（`requireSealed:false` 的既有语义），也不派生 KEK。
+      if (await isLegacyPlaintext(rec)) {
+        if (cryptoDeps === undefined) {
+          return v as Uint8Array
+        }
+        return openSnapshotBlob(v as Uint8Array, objectId, { expectedGeneration: rec.generation, requireSealed: false }, cryptoDeps)
       }
       return (await wiring.session(id, rec.generation)).open(v as Uint8Array, objectId)
     },
@@ -309,7 +354,14 @@ export const openRetentionGuardBackends = async (opts: RetentionBackendOptions =
     throw err
   }
   const retention = { ...store, commit: (id: string) => commitWithRetention(catalog.raw, id, opts.quotaBytes) }
-  const base = createIdbSnapshotPort({ live, store: retention, hash: webCryptoSha256 })
+  const base = createIdbSnapshotPort({
+    live,
+    store: retention,
+    hash: webCryptoSha256,
+    // W7-1：manifest 的 `encryption` **据实**写 —— 有密钥就是 AES-256-GCM + 当前版本号，没密钥才是 none。
+    // 惰性取值：capture 里 await，端口故障（读不出密钥环）就整代失败，绝不写一份说谎的 manifest。
+    ...(opts.crypto === undefined ? {} : { encryption: snapshotEncryptionDeclaration(opts.crypto) }),
+  })
   return {
     port: {
       ...base,
