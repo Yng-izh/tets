@@ -98,7 +98,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   backdropHit: {
-    ...StyleSheet.absoluteFillObject,
+    // W11-05：换成真 RN 类型后 `absoluteFillObject` 在 RN 0.88 的官方声明里已经不存在
+    // （运行时只保留 deprecated 别名）。假类型桩过去把这条错误遮住了 —— 现在用官方名 `absoluteFill`。
+    ...StyleSheet.absoluteFill,
   },
   panel: {
     width: '86%',

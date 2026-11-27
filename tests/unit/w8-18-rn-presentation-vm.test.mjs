@@ -177,7 +177,12 @@ test('ViewModel 纯性：不许出现 Date / 定时器 / 随机（时间由事�
 })
 
 test('react-native 只在未安装时用 stub：装了真 RN 就必须删掉本地声明', () => {
-  const rnInstalled = existsSync(path.join(ROOT, 'node_modules/react-native/package.json'))
+  // W11-05 订正探针：真 RN 是 pnpm 按 importer 装在 `apps/mobile/node_modules`（apps/mobile 的
+  // 依赖矩阵才是版本真源），根 node_modules 里没有 —— 只探根目录会永远回答"没装"，
+  // 于是 W11-05 删掉桩之后这条会红在错误的方向上（"未安装就必须有桩"）。两个位置都探。
+  const rnInstalled = ['node_modules', 'apps/mobile/node_modules'].some((dir) =>
+    existsSync(path.join(ROOT, dir, 'react-native/package.json')),
+  )
   const stubPath = path.join(ROOT, `${UI_NATIVE_SRC}/types/react-native.d.ts`)
   if (rnInstalled) {
     assert.equal(existsSync(stubPath), false, 'node_modules 里已有 react-native：必须删除 src/types/react-native.d.ts 并改用官方类型')

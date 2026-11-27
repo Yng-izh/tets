@@ -2,38 +2,46 @@
 
 RN 共享 UI 与聊天组件库（03-architecture §2.1 的 `packages/ui-native`）。
 
-**边界先说清：本包在本仓库里只做类型与运行时声明，不 install、不构建、不跑真机。**
-`node_modules` 里没有 `react-native`（也没有 Expo/FlashList），因此：
+**边界先说清：本包在本仓库里不 install、不构建、不跑真机。**
 
-- 组件类型靠 `src/types/react-native.d.ts` 的**最小环境声明**（真 RN 装上后必须删掉，`w8-18` 用例里有一条断言守着这件事）；
-- 真机 NOT_RUN —— 这份代码是「可以被独立评审的代码」，不是「已经跑起来的 App」；
+W11-05 起类型来自**真依赖**（`apps/mobile/node_modules` 里的 react-native 0.88.1 /
+@shopify/flash-list 2.3.3 / react-native-reanimated 4.7.1），本包原先那份
+`src/types/react-native.d.ts` 假类型桩**已删除**：
+
+- `packages/ui-native/tsconfig.json` 用 `paths` 显式指向 `apps/mobile/node_modules`
+  （模块解析只往**上**找 node_modules，走不到兄弟目录 `apps/mobile`），并去掉 DOM lib
+  （RN 里没有 DOM，`document`/`HTMLElement` 直接 TS2304）；
+- 真机 NOT_RUN —— 这份代码是「可以被独立评审、能类型检查的代码」，不是「已经跑起来的 App」；
 - 所有**可测逻辑**都不在这里，而在 `apps/mobile/src/presentation/**` 的 ViewModel（`node:test` 覆盖）。
-  组件只做渲染：无 `useState`、无定时器、无分支判断。
+  组件只做渲染：无 `useState`、无定时器。（`StreamCursor` 的呼吸动画跑在 Reanimated 的
+  UI 线程 worklet 上，JS 侧没有定时器；`useEffect` 只用来起停动画。）
 
 ## 目录
 
 ```
 src/
-  types/react-native.d.ts   最小 RN 声明（StyleSheet / FlatList / Modal / KeyboardAvoidingView / Platform…）
   theme/tokens.ts           设计 token 单一真源（浅色/深色/间距/圆角/字号/触控/动效时长），冻结
   theme/useTokens.ts        useColorScheme() → 具体 token（null 回落 light）
   testIDs.ts                testID 单一真源 + collectTestIds() 全表唯一性检查
-  guards.ts                 静态守卫：内联 testID / 交互组件缺 testID / 零 DOM
-  components/               Button Text Input Modal Toast List EmptyState ErrorState
-  chat/                     MessageList MessageBubble StreamCursor Composer
+  guards.ts                 静态守卫：内联 testID / 交互组件缺 testID / 零 DOM（含引用面）/ 列表必须是 FlashList
+  components/               Button Text Input Modal Toast List(FlashList) EmptyState ErrorState
+  chat/                     MessageList MessageBubble StreamCursor Composer scrollLock(阈值纯函数)
 ```
 
 ## 六条交互契约（代码里都有对应注释，这里是索引）
 
 ### 1. 长列表虚拟化 + 稳定 ID
-`components/List.tsx` 把所有列表收敛到一处，显式给出 `LIST_WINDOW`（`initialNumToRender: 12`、
-`maxToRenderPerBatch: 8`、`windowSize: 9`、`endReachedThreshold: 0.5`）与 `scrollEventThrottle={16}`。
+`components/List.tsx` 把所有列表收敛到一处，显式给出 `LIST_WINDOW`（`drawDistance: 480`、
+`endReachedThreshold: 0.5`、`startRenderingFromBottom: true`）与 `scrollEventThrottle={16}`。
 
+- **实现是 `@shopify/flash-list` 的 FlashList**（W11-05 已从 FlatList 切换。FlashList v2 按实测
+  行高回收，没有 `windowSize`/`maxToRenderPerBatch` 这些参数，改按像素的 `drawDistance`）。
+  `guards.ts` 的 `scanListImplementation` 守着「不许退回 FlatList」。
 - **稳定 ID**：`keyExtractor` 必填且必须是业务主键（消息用 `messageId`，不是下标）。
   用下标当 key，插入/删除时整屏重排、图片闪、输入焦点乱跳。
-- **FlashList 是唯一替换点**：`List.tsx` 之上的组件都不认识 FlatList。切 FlashList 时只改
-  `List.tsx` 里的一个 import（外加 `estimatedItemSize`），**上层零改动**。
-- `pinNewContent` → `maintainVisibleContentPosition`，`false` 时用户上滑后可保住锚点。
+- **唯一替换点**：全包只有 `List.tsx` import FlashList，上层组件都不认识列表实现。
+- `pinNewContent` → `maintainVisibleContentPosition.disabled`：跟随底部时必须**关掉**锚点保持，
+  否则新消息会被"保住锚点"按住；`false`（用户已上滑）时保持默认开启，新内容不顶走视野。
 
 ### 2. 流式渲染：30–60ms 合并刷新
 `apps/mobile/src/presentation/chat/chatViewModel.ts` 的 `STREAM_FLUSH_MIN_MS = 30` /
@@ -43,9 +51,15 @@ src/
 
 ### 3. 上滑后锚点不动 + 「回到底部」
 `viewport.pinnedToBottom` **只由 scroll 事件改变**。新消息到达、文本增长都不许把它改回 `true`，
-也不许程序化滚动 —— 否则用户读历史时视野被反复拽走。距底 ≤ `JUMP_TO_BOTTOM_THRESHOLD_PX`(24)
-算在底部（留余量，防手指微抖弹按钮）；`selectScrollView().showJumpToBottom` 只在用户离开底部时出现，
-`jumpToBottom` 事件把 offset 顶到 `contentHeight - viewportHeight`。
+也不许程序化滚动 —— 否则用户读历史时视野被反复拽走。
+
+- 阈值判断在本包内是**纯函数**：`chat/scrollLock.ts` 的 `isAnchoredToBottom()` /
+  `distanceFromBottom()`，阈值 `JUMP_TO_BOTTOM_THRESHOLD_PX = 24`（与 ViewModel 同口径）。
+  判据是「剩余可滚距离」，不是 `offsetY`，也不是「最后一条是否可见」—— 内容高度随流式文本增长，
+  只有相对底部的距离是稳定的。
+- `MessageList` 把 `onScroll`（三个数字 + `anchoredToBottom` 结论）交给屏幕，自己**不滚**：
+  `selectScrollView().showJumpToBottom` 只在用户离开底部时出现，
+  `jumpToBottom` 事件把 offset 顶到 `contentHeight - viewportHeight`。
 
 ### 4. 键盘避让 + 安全区
 `ChatScreen` 最外层是 `KeyboardAvoidingView`：iOS `behavior="padding"`、Android `"height"`
@@ -78,15 +92,28 @@ src/
 ## 门禁（本包）
 
 ```bash
-./node_modules/.bin/tsc -p packages/ui-native --noEmit   # 根 tsconfig 的 include 不含 packages/，必须单跑
-./node_modules/.bin/oxlint packages/ui-native apps
-node --import ./tests/helpers/injected.mjs tests/unit/w8-18-rn-presentation-vm.test.mjs
+node node_modules/typescript/bin/tsc -p packages/ui-native/tsconfig.json --noEmit   # 根 tsconfig 的 include 不含 packages/，必须单跑
+./node_modules/.bin/oxlint packages/ui-native
+node --import ./tests/helpers/injected.mjs --test tests/unit/w8-18-rn-presentation-vm.test.mjs
+node --import ./tests/helpers/injected.mjs --test tests/unit/w11-05-ui-native-real.test.mjs
+```
+
+`tsc -p packages/ui-native` 依赖 `apps/mobile/node_modules` 存在（真 RN 类型在那里）。
+在 git worktree 里如果那个目录没建，先建 junction（不装包）：
+
+```bash
+node -e "require('fs').existsSync('apps/mobile/node_modules')||require('fs').symlinkSync(require('path').resolve('../lead/apps/mobile/node_modules'),'apps/mobile/node_modules','junction')"
 ```
 
 ## 已知缺口（下一包接手时看这里）
 
-1. **真机 NOT_RUN**：没有设备/模拟器验证，键盘避让、FlashList 切换、IME 行为都只是契约与类型，不是实测。
-2. **`react-native` 是 stub**：装上真 RN 后删除 `src/types/react-native.d.ts`（用例会红，红了就删对了），
-   并把 `Style` 的「所有字段可选」换成官方 `ViewStyle/TextStyle` 严格联合。
-3. **FlashList 未切**：`List.tsx` 只有一处 import 要改，另需 `estimatedItemSize`（按气泡高度估）。
-4. **`packages/design-tokens` 未落地**：token 暂放本包 `theme/tokens.ts`，该包建立后整体搬过去并改 import。
+1. **真机 NOT_RUN**：没有设备/模拟器验证 —— FlashList 的回收与锚点、Reanimated 光标的实际帧率、
+   键盘避让、IME 行为都只是契约与类型，不是实测。
+2. **RN 类型靠 `paths` 指向 `apps/mobile/node_modules`**：这是「本仓库不 install」的代价。
+   真接 Expo/workspace 之后应改成 workspace 依赖并删掉这 6 条 paths
+   （同 apps/mobile/tsconfig.json 的 `@jingluo/ui-native` paths 说明）。
+3. **`@shopify/flash-list` / `react-native-reanimated` 还没写进 package.json 的
+   peerDependencies**：源码已经 import 了它们，声明留给 Lead 统一加（加 peer 会触发 pnpm 的
+   peer 解析，本轮禁止 install）。
+4. **`packages/design-tokens` 未落地**：token 暂放本包 `theme/tokens.ts`，该包建立后整体搬过去并改 import
+   （不许在两处各留一份 —— 那是第二真源）。

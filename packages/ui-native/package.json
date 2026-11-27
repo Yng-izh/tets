@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "W8-18 共享 RN 组件库与 theme（react-native 只作声明，不在本仓库安装）",
+  "description": "W11-05：共享 RN 组件库与 theme。类型来自 apps/mobile 的真 RN/FlashList/Reanimated（本包不 install、不钉版本）",
   "exports": {
     ".": "./src/index.ts",
     "./theme": "./src/theme/tokens.ts",
@@ -12,7 +12,7 @@
     "./chat": "./src/chat/index.ts",
     "./testIDs": "./src/testIDs.ts"
   },
-  "matrixNote": "react / react-native 在这里**只声明下限、不钉版本**（W10-08）：真源是 apps/mobile 的 Expo SDK 依赖矩阵（当前 SDK 58 → react 19.3.0 / react-native 0.88.1）。把版本再钉一遍等于制造第二个真源，升级 SDK 时两边必然对不上。",
+  "matrixNote": "react / react-native 在这里**只声明下限、不钉版本**（W10-08）：真源是 apps/mobile 的 Expo SDK 依赖矩阵（当前 SDK 58 → react 19.3.0 / react-native 0.88.1）。把版本再钉一遍等于制造第二个真源，升级 SDK 时两边必然对不上。 W11-05 补充：react-native / @shopify/flash-list / react-native-reanimated 这三个包已被 src 真的 import，但它们还没写进 peerDependencies —— 加 peer 会触发 pnpm 的 peer 解析（本轮禁止 install），由 Lead 统一决定。",
   "peerDependencies": {
     "react": ">=18",
     "react-native": ">=0.74"
@@ -23,7 +23,7 @@
     },
     "react-native": {
       "optional": true,
-      "comment": "本仓库未安装 RN（05-工作仓库 不允许 install）。类型检查走 src/types/react-native.d.ts 的最小声明；接入真 RN 后必须删掉那份声明并改用官方类型。"
+      "comment": "真 RN 装在 apps/mobile/node_modules；本仓库不 install，也不建 workspace 链接，所以类型解析靠 packages/ui-native/tsconfig.json 里的 paths 指过去。假类型桩（src/types/react-native.d.ts）已随 W11-05 删除。"
     }
   }
 }
