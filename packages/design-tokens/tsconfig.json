@@ -1,0 +1,15 @@
+{
+  // 本包单独一份 tsconfig：根 `tsconfig.json` 的 include 只有 `src` 与 `rspack.config.ts`，
+  // 不改根配置（那是全仓共用的门禁口径），所以这里 extends 根配置、只换 include。
+  //
+  // `lib: ["ESNext"]` + `types: []` 是**故意的**：本包必须平台无关，
+  // 把 DOM 类型从编译单元里摘掉之后，谁误用 `document` / `window` / `localStorage`
+  // 会在 `tsc` 这一步就报 “Cannot find name”，而不是等运行时才发现 RN 上炸。
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ESNext"],
+    "types": [],
+    "noEmit": true
+  },
+  "include": ["./**/*.ts"]
+}
