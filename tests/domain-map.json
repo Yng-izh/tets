@@ -145,6 +145,7 @@
           "tests/integration/request-body.test.mjs",
           "tests/integration/upstream-html.test.mjs"
         ],
+        "src/services/net/**": ["tests/unit/p3c-*.test.mjs"],
         "src/components/settings/ApiConfigFields.tsx": [
           "tests/unit/domain03-provider-config-matrix.test.mjs",
           "tests/integration/domain03-settings-probe-model.test.mjs",
