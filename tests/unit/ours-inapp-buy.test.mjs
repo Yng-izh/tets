@@ -7,6 +7,7 @@
 //
 // 目标：
 //   [A] 源码体检：购买入口 = /api/pay-link + Browser.open；弹层里没有整页跳转、不建单、不轮询
+//       （W8-02 / D03 起「取地址 + App 内打开」在用例层 useCases.ts，[A] 同时钉住这条边界）
 //   [B] httpTransport：JSON 接口走 CapacitorHttp（不跟随重定向）
 //   [D] openPayLinkInApp：关掉页面只回调一次；没插件 / 打开失败一律返回 false 不崩
 //   [E] 停用建单链路：src 里没有任何路径还会打 /api/buy 或调用 pollOrder
@@ -67,6 +68,8 @@ const transport = await import('../../src/services/ours/transport.ts')
 const { CUSTOMER_ID_STORAGE_KEY } = await import('../../src/services/ours/customerId.ts')
 
 const dialogSource = readFileSync(new URL('../../src/components/settings/OursServicesDialog.tsx', import.meta.url), 'utf8')
+/** 用例层（D03）：组件与 transport 之间的那条边界，[A] 里断言「谁在前面、谁在后面」 */
+const useCasesSource = readFileSync(new URL('../../src/services/ours/useCases.ts', import.meta.url), 'utf8')
 const transportSource = readFileSync(new URL('../../src/services/ours/transport.ts', import.meta.url), 'utf8')
 const apiSource = readFileSync(new URL('../../src/services/ours/api.ts', import.meta.url), 'utf8')
 const zhSource = readFileSync(new URL('../../src/i18n/zh.ts', import.meta.url), 'utf8')
@@ -141,8 +144,25 @@ console.log('\n[A] 源码体检：购买入口 = /api/pay-link + Browser.open（
   truthy(typeof api.fetchPayLink === 'function', 'api.ts 导出 fetchPayLink（503 / ok:false / 非法 JSON 都转成可读文案）')
   truthy(!/wzyp\.cn\/shop/u.test(apiSource) && !/wzyp\.cn\/shop/u.test(dialogSource), '源码里没有写死的收款页地址')
 
-  truthy(dialogSource.includes('fetchPayLink('), '「前往购买」现取地址（fetchPayLink）')
-  truthy(dialogSource.includes('openPayLinkInApp('), '「前往购买」用 Browser.open 在 App 内打开')
+  // D03 之后这两件事都搬进了用例层 `services/ours/useCases.ts`（`openPayLink`）：
+  // 组件只认用例，不再直接摸 `api.ts` / `transport.ts`（`ARCH-UI-NO-INFRA` 已在架构门禁里钉住）。
+  // 所以断言从「组件里出现这两次调用」翻面成「组件里**不许**出现、而用例里确实有」——
+  // 判的是**用例边界**本身，不是某一行字符串还留在哪。翻面后依然能被回退打红：
+  // 谁把 fetchPayLink / openPayLinkInApp 抄回组件，上面这两条 does-not 立即红。
+  // 负向对照：同样的判据对「故意违规的样例源码」必须成立（证明测试看的不是空串/恒假）。
+  const looksMovedOut = (source) => !source.includes('fetchPayLink(') && !source.includes('openPayLinkInApp(')
+  truthy(!looksMovedOut(`${dialogSource}\nfetchPayLink(`), '负向对照失败：判据抓不到组件里的 fetchPayLink(')
+  truthy(!looksMovedOut(`${dialogSource}\nopenPayLinkInApp(`), '负向对照失败：判据抓不到组件里的 openPayLinkInApp(')
+
+  truthy(looksMovedOut(dialogSource), '「前往购买」不再直接调 fetchPayLink / openPayLinkInApp（已收进用例层）')
+  truthy(dialogSource.includes('openPayLink('), '「前往购买」改调用例 openPayLink（现取地址 + App 内打开）')
+  truthy(
+    /from '\.\.\/\.\.\/services\/ours\/useCases\.js'/u.test(dialogSource),
+    '用例从 services/ours/useCases.js 引入（组件不经 api.ts / transport.ts）'
+  )
+  truthy(/fetchPayLink\s*\(\s*transport\s*\)/u.test(useCasesSource), 'useCases.ts 里 fetchPayLink 真的拿 transport 去取地址')
+  truthy(/openInApp:\s*openPayLinkInApp\b/u.test(useCasesSource), 'useCases.ts 把 transport.openPayLinkInApp 接成「App 内打开」端口')
+  truthy(/export const openPayLink\b/u.test(useCasesSource), 'useCases.ts 导出 openPayLink 这个用例（组件用的就是它）')
   truthy(!/window\.location\.(href|assign|replace)/u.test(dialogSource), '弹层里没有 window.location 整页跳转')
   truthy(!/window\.open\(/u.test(dialogSource), '弹层里没有 window.open')
   truthy(!/<a\s[^>]*href=/u.test(dialogSource), '弹层里没有 <a href> 式的购买入口')

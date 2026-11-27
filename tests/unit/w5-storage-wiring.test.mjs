@@ -11,7 +11,7 @@
 //
 //   node --import ./tests/helpers/injected.mjs tests/unit/w5-storage-wiring.test.mjs
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { test } from 'node:test'
 import { fixtureUrl, inlineModule, installTsResolve, resolveTypescript } from '../helpers/dom-env.mjs'
 import { installBuildDefines } from '../fixtures/domain05/hooks.mjs'
@@ -195,15 +195,81 @@ test('[1] 落盘与改名 / 置顶同样走端口：db.ts 只保留暂存事务�
   }
 })
 
-test('[1] 静态：store.ts 不再把 db.ts 当存储 API（只剩暂存事务与诊断上报）', () => {
-  const src = readFileSync(new URL('../../src/services/chat/store.ts', import.meta.url), 'utf8')
-  for (const banned of ['loadSessionSummaries', 'loadSession', 'saveSession', 'pinSession', 'renameSession', 'deleteSession', 'loadFile']) {
-    assert.doesNotMatch(src, new RegExp(`db\\.${banned}\\(`), `store.ts 仍在直接调用 db.${banned}`)
+// W8-05 把 `store.ts`（1588 → 197 行）拆成「组合根 + `slices/*` + `orchestrators/*`」，
+// 暂存事务（`clearStaging` / `commitStaging` / `mergeStaging`）随历史导入编排搬进了
+// `orchestrators/historyImportCoordinator.ts`。所以「store.ts 里必须有 X」这类静态断言要扫
+// **组合树**（三块加起来才等于拆分前的 store.ts），而不是死盯那一个文件 ——
+// 否则拆分一落地断言就假红，而修假红最容易走偏成「把行为改回去迁就断言」。
+const CHAT_DIR = new URL('../../src/services/chat/', import.meta.url)
+
+/** 组合树 = 组合根 `store.ts` + `slices/**` + `orchestrators/**`（返回相对 CHAT_DIR 的路径） */
+const compositionTreeFiles = () => {
+  const files = ['store.ts']
+  const walk = (dir) => {
+    for (const entry of readdirSync(new URL(`${dir}/`, CHAT_DIR), { withFileTypes: true })) {
+      const relative = `${dir}/${entry.name}`
+      if (entry.isDirectory()) walk(relative)
+      else if (/\.tsx?$/u.test(entry.name)) files.push(relative)
+    }
   }
-  // 允许留下的两类：历史替换的暂存事务 + 诊断上报（都不在 repository 合同里）
-  assert.match(src, /db\.clearStaging\(/)
-  assert.match(src, /db\.reportStorageError\(/)
-  assert.match(src, /let repository: SessionRepositoryWithFiles = db/)
+  walk('slices')
+  walk('orchestrators')
+  return files
+}
+
+/** 组合树的合并源码（附文件清单，失败信息里能点出「扫的是哪几份」） */
+const compositionTree = () => {
+  const files = compositionTreeFiles()
+  return { files, text: files.map((relative) => readFileSync(new URL(relative, CHAT_DIR), 'utf8')).join('\n') }
+}
+
+test('[1] 静态：组合树（store.ts + slices + orchestrators）不再把 db.ts 当存储 API', () => {
+  const { files, text } = compositionTree()
+
+  // 负向对照 ①：组合树必须真的扫到东西。扫空 / 只扫到组合根时，下面每一条 doesNotMatch 都是假绿。
+  assert.ok(files.includes('store.ts'), `组合树没扫到组合根：${files.join(', ')}`)
+  assert.ok(
+    files.includes('orchestrators/historyImportCoordinator.ts'),
+    `组合树没扫到编排器（漏扫 = 假绿）：${files.join(', ')}`
+  )
+  assert.ok(files.includes('slices/sessionsSlice.ts'), `组合树没扫到切片（漏扫 = 假绿）：${files.join(', ')}`)
+  assert.ok(files.length >= 10, `组合树只有 ${files.length} 份文件，疑似 walk 没进子目录：${files.join(', ')}`)
+
+  // 负向对照 ②：判据本身不是恒假 —— 故意违规的样例必须被抓到。
+  const directDbRead = (name) => new RegExp(`db\\.${name}\\(`)
+  assert.match(
+    'const [session] = await db.saveSession(payload)',
+    directDbRead('saveSession'),
+    '负向对照失败：banned 判据抓不到违规样例（判据恒假 → 下面的 doesNotMatch 全是假绿）'
+  )
+
+  for (const banned of ['loadSessionSummaries', 'loadSession', 'saveSession', 'pinSession', 'renameSession', 'deleteSession', 'loadFile']) {
+    assert.doesNotMatch(text, directDbRead(banned), `组合树里仍有对 db.${banned} 的直接调用（会话读写必须走 SessionRepository 端口）`)
+  }
+
+  // 允许留下的两类：历史替换的暂存事务 + 诊断上报（都不在 repository 合同里）。
+  // 这两条同样扫组合树：`clearStaging` 已随 W8-05 的拆分迁进编排器。
+  const STAGING_TXN = /\.clearStaging\(/u
+  assert.match(text, STAGING_TXN, '组合树里找不到 clearStaging 调用：历史替换的暂存清理没接上')
+  assert.match(
+    readFileSync(new URL('orchestrators/historyImportCoordinator.ts', CHAT_DIR), 'utf8'),
+    STAGING_TXN,
+    '暂存清理应落在编排器里（W8-05 拆分后的归属），不在组合根'
+  )
+
+  // 负向对照 ③：把组合树里的 clearStaging 调用**整体删掉**，同一条判据必须变红。
+  assert.doesNotMatch(
+    text.replace(/\.clearStaging\(/gu, '.clearStagingGone('),
+    STAGING_TXN,
+    '负向对照失败：删掉 clearStaging 调用后判据仍然成立（判据恒真）'
+  )
+
+  assert.match(text, /db\.reportStorageError\b/u, '诊断上报仍由组合根引用 db.reportStorageError（不在端口合同里）')
+  assert.match(
+    text,
+    /let repository: SessionRepositoryWithFiles = db\b/u,
+    '会话存储端口的缺省实现仍是 db.ts（拆分后留在组合根）'
+  )
 })
 
 // ───────────────────────────────────────── [2] B07：受保护点在配额淘汰下必须活着

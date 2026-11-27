@@ -176,7 +176,17 @@ export const IDENTITY_LITERAL_ALLOWED = Object.freeze([
   /^deploy\//,
 ])
 
-/** 扫描时跳过的目录名 / 前缀（依赖、产物、构建缓存） */
+/**
+ * 扫描时跳过的目录名 / 前缀（依赖、产物、构建缓存、**台账区**）。
+ *
+ * `02-交付台账/` 是**过程记录**，不是产品仓库内容（`.gitignore` 第 64 行整目录挡住，
+ * 单文件被 `git add -f` 强塞进索引的情况由 `tests/unit/w8-19-hygiene.test.mjs` 兜）。
+ * 它以前没被跳过，后果是：台账里随手抄一段含包名/应用名的交付记录，就会让
+ * `scripts/check-identity.mjs`（本模块的 scanIdentityLiterals）和 `app-identity` 用例变红 ——
+ * 而台账文件按设计**不入库也不受门禁约束**，红的那条既没法修也不该修（改台账 = 篡改交付证据）。
+ * 跳过是唯一自洽的口径：门禁只管产品仓库里该管的东西。
+ * 负向对照见 `tests/unit/w9-01-appidentity-ledger-skip.test.mjs`（同内容不同目录名，一个被跳过一个被抓到）。
+ */
 const SKIP_DIR_NAMES = new Set([
   'node_modules',
   'dist',
@@ -189,6 +199,8 @@ const SKIP_DIR_NAMES = new Set([
   'coverage',
   'build',
   'assets',
+  // 交付台账（过程记录，按设计不入库 / 不进身份门禁）
+  '02-交付台账',
 ])
 
 const TEXT_EXTENSIONS = new Set([
