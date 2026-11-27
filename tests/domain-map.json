@@ -225,6 +225,7 @@
         "src/services/chat/backup.ts": [
           "tests/unit/domain05-*.test.mjs",
           "tests/unit/import-*.test.mjs",
+          "tests/unit/w6b-restore-entry.test.mjs",
           "tests/integration/domain05-ui-export-import.test.mjs",
           "tests/golden/g05-*.test.mjs"
         ],
@@ -240,7 +241,8 @@
           "tests/integration/domain05-ui-export-import.test.mjs",
           "tests/integration/domain09-settings-reload.test.mjs"
         ],
-        "src/components/settings/importSkipped.ts": ["tests/unit/import-skipped-ui.test.mjs", "tests/unit/i18n-missing-key.test.mjs", "tests/integration/domain05-ui-export-import.test.mjs"]
+        "src/components/settings/importSkipped.ts": ["tests/unit/import-skipped-ui.test.mjs", "tests/unit/i18n-missing-key.test.mjs", "tests/integration/domain05-ui-export-import.test.mjs"],
+        "src/components/settings/restoreEntry.ts": ["tests/unit/w6b-restore-entry.test.mjs"]
       },
       "tests": {
         "unit": ["tests/unit/legacy-webview-compat.test.mjs"],
