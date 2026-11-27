@@ -1,5 +1,5 @@
 import { getSnapshot } from './collector.js'
-import { markSensitiveValues } from './redact.js'
+import { markSensitiveValues, redactPaths } from './redact.js'
 import type { FeedbackCategory, FeedbackErrorCode, LogSnapshot } from './types.js'
 
 export type SaveFeedbackText = (file: {
@@ -54,7 +54,8 @@ const SAFE_META =
  */
 export const redactExportText = (text: string): string =>
   markSensitiveValues(
-    text
+    // P3-e2：本机路径（6 类）只留文件名；放在最前，URL 之外的 `file://` / `content://` 也在这里处理
+    redactPaths(text)
       .replace(/https?:\/\/[^\s<>"']+/gi, (value) => {
         try {
           const url = new URL(value)
