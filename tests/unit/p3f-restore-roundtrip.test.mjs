@@ -6,9 +6,32 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { corruptLive, dumpLive, dumpProtection, openDB, reset, seedLive } from '../helpers/p3f-env.mjs'
-import { restoreWith, takeLegacySnapshot, takeSnapshot, withDeps } from '../helpers/p3f-restore-env.mjs'
+import { backends, createIdbSnapshotPort, createHistoryCommitGuard, readLiveCountsFrom, webCryptoSha256 } from '../helpers/p3f-env.mjs'
+import { restoreWith, takeSnapshot, withDeps } from '../helpers/p3f-restore-env.mjs'
 
 const list = () => withDeps((d, m) => m.listSnapshots({ catalog: d.catalog, hash: d.hash }))
+
+/**
+ * 造一代「DP-2 时代」的记录：不带 operation 字段（本文件只验标签回落与事后标注）。
+ *
+ * 为什么不用 `takeLegacySnapshot`（无参 guard）：W7-1 之后生产默认守卫会先「开机」，密钥落宿主
+ * `localStorage`；Node 里没有宿主存储 ⇒ 失败关闭（那是应有的行为，见 w8-00 的回归用例）。
+ * 所以这里显式装配 DP-2 那套后端：`openIdbSnapshotStore()` 不传密钥端口 = 明文代次，
+ * 与本文件其余用例（同样走无密钥后端）口径一致。
+ */
+const takeLegacyDp2Snapshot = async (operation) => {
+  const live = await backends.openIdbLiveSource()
+  const store = await backends.openIdbSnapshotStore()
+  const port = createIdbSnapshotPort({ live, store, hash: webCryptoSha256 })
+  try {
+    await createHistoryCommitGuard(operation, {
+      open: async () => ({ port, readLiveCounts: () => readLiveCountsFrom(live), close: () => {} }),
+    })(async () => {})
+  } finally {
+    live.close()
+    store.close()
+  }
+}
 
 test('往返：快照→破坏→恢复，逐字节一致含附件；缺图保持缺图', async () => {
   await reset()
@@ -87,7 +110,7 @@ test('listSnapshots：元信息（时间/操作名/会话数/对象数/missing �
 test('旧 guard 产生的快照没有操作名：显示回落值 guard-snapshot，可事后标注，不伪造', async () => {
   await reset()
   await seedLive()
-  await takeLegacySnapshot('import-overwrite')
+  await takeLegacyDp2Snapshot('import-overwrite')
   const [snap] = await list()
   assert.equal(snap.operation, 'guard-snapshot')
   await withDeps((d) => d.catalog.setOperation(snap.snapshotId, 'import-overwrite'))

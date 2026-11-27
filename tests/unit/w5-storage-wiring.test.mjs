@@ -16,6 +16,7 @@ import { test } from 'node:test'
 import { fixtureUrl, inlineModule, installTsResolve, resolveTypescript } from '../helpers/dom-env.mjs'
 import { installBuildDefines } from '../fixtures/domain05/hooks.mjs'
 import { createNodePort } from '../helpers/p3g-node-port.mjs'
+import { createSnapshotCryptoFixture } from '../helpers/snapshot-crypto-fixture.mjs'
 import { reset as resetIdb, seedLive, webCryptoSha256 } from '../helpers/p3f-env.mjs'
 
 // ── 边界替身：IndexedDB 落点（db.ts）、诊断写入口、原生桥；store / backup / reply 全是真的 ──
@@ -209,13 +210,20 @@ test('[1] 静态：store.ts 不再把 db.ts 当存储 API（只剩暂存事务�
 
 const generationBytes = (gen) => gen.manifest.objects.reduce((sum, object) => sum + object.byteLength, 0)
 
+/**
+ * 测试密钥端口（[2] / [3] 用）：W7-1 之后快照加密在生产上默认开机，密钥落宿主 `localStorage`。
+ * 这里显式注入一对测试端口，让「写」的 guard 与「读」的 catalog 看到**同一把密钥** ——
+ * 否则读侧会按明文去核封过的字节，valid 恒为 false（那是在断已不存在的明文语义）。
+ */
+const SNAPSHOT_KEYS = await createSnapshotCryptoFixture()
+
 test('[2] 真实 guard 装配走 commitWithRetention：配额淘汰只删可淘汰点，受保护点与最后有效非空点留下', async () => {
   await resetIdb()
   await seedLive()
-  const catalog = await restoreIdb.openIdbSnapshotCatalog()
+  const catalog = await restoreIdb.openIdbSnapshotCatalog(SNAPSHOT_KEYS.options)
   try {
     // 无配额（默认 SNAPSHOT_QUOTA_BYTES）先造两代：G1 之后会被用户标成保护点。
-    const guard = backup.createImportOverwriteSnapshotGuard()
+    const guard = backup.createImportOverwriteSnapshotGuard({ crypto: SNAPSHOT_KEYS.options })
     await guard(async () => {})
     await guard(async () => {})
     const before = await catalog.listGenerations()
@@ -225,7 +233,7 @@ test('[2] 真实 guard 装配走 commitWithRetention：配额淘汰只删可淘�
 
     // 配额只够放两代 + 半代：再提两代就必须淘汰最旧的可淘汰点（G2），G3 也会被压出去。
     const quotaBytes = generationBytes(g1) * 2 + Math.floor(generationBytes(g1) / 2)
-    const tight = backup.createImportOverwriteSnapshotGuard({ quotaBytes })
+    const tight = backup.createImportOverwriteSnapshotGuard({ quotaBytes, crypto: SNAPSHOT_KEYS.options })
     await tight(async () => {})
     await tight(async () => {})
     const after = await catalog.listGenerations()
@@ -250,9 +258,9 @@ test('[2] 真实 guard 装配走 commitWithRetention：配额淘汰只删可淘�
 test("[3] 恢复前回滚点用 'pre-restore'：代记录与列表都读到这个操作名，不是 unknown", async () => {
   await resetIdb()
   await seedLive()
-  const catalog = await restoreIdb.openIdbSnapshotCatalog()
+  const catalog = await restoreIdb.openIdbSnapshotCatalog(SNAPSHOT_KEYS.options)
   try {
-    await backup.createPreRestoreSnapshotGuard()(async () => {})
+    await backup.createPreRestoreSnapshotGuard({ crypto: SNAPSHOT_KEYS.options })(async () => {})
     const [gen] = await catalog.listGenerations()
     assert.equal(gen.operation, 'pre-restore')
     const [snap] = await restoreList.listSnapshots({ catalog, hash: webCryptoSha256 })
