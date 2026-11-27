@@ -2,15 +2,17 @@
  * W8-12：全量对账（08 §5.2 第 4 步）。
  *
  * 口径只有一句话：**任何一项不一致即失败，不许「大致一致」**。
- * 所以这里没有「容忍阈值」「抽样比例」「warning 级别」——六类检查逐条给出 ok/detail，
+ * 所以这里没有「容忍阈值」「抽样比例」「warning 级别」——每一类检查逐条给出 ok/detail，
  * 失败信息必须是第一处不一致的具体内容（哪个 store、哪个 id、期望值与实际值）。
  *
- * 六类检查（对应 08 §5.2 第 4 步点名的每一件事）：
+ * 检查项（对应 08 §5.2 第 4 步点名的每一件事，W13-01 加了 branch-projection）：
  *   record-counts      每个 store 的记录数
  *   record-ids         主键集合双向相等（条数相同但换了 id 同样是失败）
  *   session-tree       `parentId` / `selectedChildId` / `rootMessageId` 的树形
  *   session-branch     会话级 `branchOf`（父会话分支来源）
  *   attachment-sha256  附件原件字节的 SHA-256（重新算 staging 里那份字节，不信任何存下来的 digest）
+ *   branch-projection  旧库有、但 SQLite 侧没有专用列的字段（`branchOf`）：逐条数出来记账，
+ *                      并核对它在 staging 的行里原样还在（**显式未投影，不是静默丢**）
  *   settings-semantics 设置语义（显式值 + 「缺省 vs 脏值回落」折算）
  *   source-fingerprint staging 记录的源指纹与版本必须等于本次快照
  *
@@ -24,6 +26,9 @@ import {
   RECONCILE_CHECKS,
   STAGING_META_KEYS,
   STAGING_TABLES,
+  LEGACY_UNPROJECTED_FIELDS,
+  legacyPrimaryKeyOf,
+  legacyStagingTableOf,
   type LegacyRow,
   type ReconcileCheck,
   type ReconcileCheckId,
@@ -225,7 +230,7 @@ export const reconcileStaged = async (
     await runCheck('record-counts', async () => {
       const parts: string[] = []
       for (const store of snapshot.stores) {
-        const actual = await deps.staging.count(store.name)
+        const actual = await deps.staging.count(legacyStagingTableOf(store.name))
         if (actual !== store.count) {
           throw new ReconcileMismatch(`${store.name}: staging ${actual} 条 ≠ 旧库 ${store.count} 条`)
         }
@@ -238,8 +243,8 @@ export const reconcileStaged = async (
   checks.push(
     await runCheck('record-ids', async () => {
       for (const store of snapshot.stores) {
-        const rows = await deps.staging.readAll(store.name)
-        const key = store.name === 'appAssets' ? 'key' : 'id'
+        const rows = await deps.staging.readAll(legacyStagingTableOf(store.name))
+        const key = legacyPrimaryKeyOf(store.name)
         const actualIds = idSetOf(rows.map((row) => textOf(row[key]) ?? ''))
         if (actualIds.some((id) => id.length === 0)) {
           throw new ReconcileMismatch(`${store.name}: staging 有记录缺主键 ${key}`)
@@ -307,7 +312,9 @@ export const reconcileStaged = async (
       if (extra.length > 0) {
         throw new ReconcileMismatch(`staging 多出 ${extra.length} 个附件条目（首个 ${extra[0] ?? ''}）`)
       }
-      const stagedFileIds = new Set((await deps.staging.readAll('files')).map((file) => textOf(file.id) ?? ''))
+      const stagedFileIds = new Set(
+        (await deps.staging.readAll(legacyStagingTableOf('files'))).map((file) => textOf(file.id) ?? ''),
+      )
       let originals = 0
       for (const attachment of snapshot.attachments) {
         const row = actual.get(attachment.fileId)
@@ -337,7 +344,69 @@ export const reconcileStaged = async (
           throw new ReconcileMismatch(`附件 ${attachment.fileId} 有原件，但 staging 的 files 表里没有对应行`)
         }
       }
-      return `附件 ${snapshot.attachments.length} 项：原件 ${originals} 个字节哈希逐一相等，其余为旧数据本来就缺原件`
+      // v13+ 才会有的二进制列（`appAssets.blob` 这类，W13-01 B）：字节同样要重算，不信快照里存的 digest。
+      // 这一步是「背景图真的搬过去了、没变成一句摘要」的唯一证据。
+      let binaries = 0
+      for (const binary of snapshot.binaries ?? []) {
+        const bytes = await deps.staging.readOriginal(binary.ref)
+        if (bytes === undefined) {
+          throw new ReconcileMismatch(`${binary.store} 主键 ${binary.key} 的 ${binary.field}：staging 里没有字节`)
+        }
+        const digest = await deps.checksum.sha256(bytes)
+        if (digest !== binary.sha256) {
+          throw new ReconcileMismatch(
+            `${binary.store} 主键 ${binary.key} 的 ${binary.field} 字节哈希不一致：快照 ${binary.sha256} / staging ${digest}`,
+          )
+        }
+        binaries += 1
+      }
+      return `附件 ${snapshot.attachments.length} 项：原件 ${originals} 个字节哈希逐一相等，其余为旧数据本来就缺原件；二进制列 ${binaries} 项字节哈希逐一相等`
+    }),
+  )
+
+  checks.push(
+    await runCheck('branch-projection', async () => {
+      // 旧库的分支来源（v15 `sessionSummaries.branchOf`）在 SQLite 侧**没有专用列**：
+      // `sessions` 的 DDL 只有 root_message_id，分支来源列按设计留到真正接线时按 schemaVersion+1 加。
+      // 没有列就不许硬塞，也不许静默丢 —— 这里逐条数出来，并核对它在 staging 的行里**原样还在**
+      // （落 SQLite 时它进 `sessions.payload` 的整份对象往返，不进列）。
+      const carried: string[] = []
+      for (const store of snapshot.stores) {
+        const fields = LEGACY_UNPROJECTED_FIELDS[store.name] ?? []
+        if (fields.length === 0) {
+          continue
+        }
+        const primaryKey = legacyPrimaryKeyOf(store.name)
+        const staged = new Map(
+          (await deps.staging.readAll(legacyStagingTableOf(store.name))).map((row) => [
+            textOf(row[primaryKey]) ?? '',
+            row,
+          ]),
+        )
+        for (const record of store.records) {
+          const key = textOf(record[primaryKey]) ?? ''
+          for (const field of fields) {
+            if (record[field] === undefined) {
+              continue
+            }
+            const stagedRow = staged.get(key)
+            if (stagedRow === undefined) {
+              throw new ReconcileMismatch(`${store.name} 主键 ${key} 在 staging 里没有行，${field} 无从保留`)
+            }
+            if (canonicalJson(stagedRow[field]) !== canonicalJson(record[field])) {
+              throw new ReconcileMismatch(
+                `${store.name} 主键 ${key} 的 ${field} 在 staging 里变了：应当原样往返（未投影 ≠ 可以改）`,
+              )
+            }
+            carried.push(`${store.name}.${field}#${key}`)
+          }
+        }
+      }
+      if (carried.length === 0) {
+        return '旧库没有分支来源字段（v12/v13/v14 本来就没有）：无需投影'
+      }
+      const sample = carried.slice(0, 3).join('、')
+      return `分支来源 ${carried.length} 条（${sample}${carried.length > 3 ? ' …' : ''}）：SQLite 侧无专用列，按「显式未投影」记账 —— 原文随 sessions.payload 保真往返；要变成可查询列需单独开工作包加列 + 迁移`
     }),
   )
 

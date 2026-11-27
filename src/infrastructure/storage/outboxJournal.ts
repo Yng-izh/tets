@@ -15,6 +15,20 @@
  *     重放时逐行重算，对不上判损坏并抛错（不返回「尽力而为的部分条目」）。
  *  4. **同事务提交**：`commitWith` 把「写主记录」与「清理已提交检查点」放进调用方注入的
  *     单事务 runner 里 —— 顺序反过来（先清 journal）在崩溃时会丢掉唯一副本。
+ *  5. **追加是增量写，但不是「少验一遍」**（W13-01 C）：每行正文的 checksum 口径一字未改，
+ *     文件格式（v1 JSONL）也一字未改；额外维护一份**旁路索引**（`…index.json`）记
+ *     「整份文件的摘要与长度 + 每行的位置与 checksum」。
+ *     追加时不再解析全文件、不再逐行重算历史摘要、不再重新序列化历史行（这三件事叠起来
+ *     才是 O(C²·L̄) 的真正来源），改为：整份文件摘要 + 长度与索引一致 ⇒ 帧表直接复用。
+ *     完整性口径**一点没松**：整份文件摘要仍然要对上（任何一处被改都能发现），对不上就回落
+ *     「解析全文件 + 逐行重算」并重建索引（失败关闭）。「读回来的 journal 与写入时一致」
+ *     依旧由两条互补口径同时给出：追加时的整份摘要、读路径（replay / truncate）的逐行重算。
+ *
+ * 已知成本上界（写在这里，免得下次又当成 bug 查）：`write` 是**整文件原子替换**语义，
+ * 所以每次追加仍要写下整份 journal，整体仍是 O(C²) 的字节搬运（每次只多一行内容，
+ * 但落盘的是整份）。要再降一个量级，得给 `OutboxStore` 加「尾部追加」能力
+ * （append(key, tail)，同时把「整份摘要校验」换成「末行绑定」），那是接口变更 + 真机存储适配，
+ * 本 WP 不动（见 W13-01 报告的未覆盖项 / follow-up）。
  *
  * 时间不在这里取：`at` 由调用方传入（本文件不读时钟，也没有定时器/随机）。
  */
@@ -24,6 +38,15 @@ export const OUTBOX_SCHEMA_VERSION = 1
 
 /** 文件头里的类型标记，防止把别的 JSONL（例如迁移 journal）误当成本文件读。 */
 export const OUTBOX_KIND = 'stream-outbox'
+
+/** 旁路索引的类型标记（与 journal 文件分开一个键，格式各自独立演进）。 */
+export const OUTBOX_INDEX_KIND = 'stream-outbox-index'
+
+/** 旁路索引的格式版本。改帧表结构必须升它（升了只是让旧索引不被信任，会回落全量核验）。 */
+export const OUTBOX_INDEX_SCHEMA_VERSION = 1
+
+/** 旁路索引的键：与 `outboxKey` 一一对应，只是扩展名不同。 */
+export const outboxIndexKey = (messageId: string): string => `stream-outbox/${messageId}.index.json`
 
 /** 一个检查点条目。`text` 是**截至本检查点的累计正文全文**，不是增量。 */
 export type OutboxEntry = {
@@ -126,27 +149,59 @@ const parseLine = (line: string, lineNumber: number): unknown => {
   }
 }
 
+/** 索引里的一条「帧」：某一行在文件文本里的位置 + 它自己的 checksum（重放时可以只切这一行）。 */
+export type OutboxFrame = {
+  readonly seq: number
+  readonly checksum: string
+  /** 该行在文件文本里的起止**字符**偏移（含起、不含止）。 */
+  readonly start: number
+  readonly end: number
+}
+
+/**
+ * 旁路索引（`stream-outbox/<messageId>.index.json`）。**不是第二份真相**：
+ * 它是「上次写完时文件长这样」的见证 —— `fileSha256` / `fileBytes` 必须与读回来的整份文件
+ * 逐字一致，才允许走快路径；对不上就整体回落全量核验（失败关闭）。
+ */
+type OutboxIndex = {
+  readonly kind: typeof OUTBOX_INDEX_KIND
+  readonly schemaVersion: number
+  readonly messageId: string
+  readonly fileSha256: string
+  readonly fileBytes: number
+  readonly count: number
+  readonly lastSeq: number
+  readonly frames: readonly OutboxFrame[]
+}
+
 /**
  * 严格解析。**读不懂就是损坏**：不猜字段、不跳过坏行、不返回部分结果。
  * 少读一条检查点会让恢复出来的正文静默变短，而用户看到的是「保存了 1200 字」——
  * 那比报错更糟。
+ *
+ * 同时产出每行的位置与 checksum（帧表）：追加时靠它判断重复 / 缺口，重放时靠它切片。
  */
-const parseFile = (text: string, messageId: string): OutboxEntry[] => {
-  const lines = text.split('\n').filter((line) => line.trim().length > 0)
-  if (lines.length === 0) {
-    return fail('empty-file')
-  }
-  const decoded = parseLine(lines[0] as string, 1)
-  if (!isRecord(decoded) || decoded.kind !== OUTBOX_KIND) {
-    return fail('header-kind')
-  }
-  if (decoded.schemaVersion !== OUTBOX_SCHEMA_VERSION || decoded.messageId !== messageId) {
-    return fail('header-mismatch')
-  }
+const parseFile = (text: string, messageId: string): { entries: OutboxEntry[]; frames: OutboxFrame[] } => {
   const entries: OutboxEntry[] = []
+  const frames: OutboxFrame[] = []
+  let header: unknown
+  let headerSeen = false
   let lastSeq = 0
-  for (const line of lines.slice(1)) {
-    const raw = parseLine(line, entries.length + 2)
+  let cursor = 0
+  let lineNumber = 0
+  for (const line of text.split('\n')) {
+    const start = cursor
+    cursor = start + line.length + 1
+    lineNumber += 1
+    if (line.trim().length === 0) {
+      continue
+    }
+    if (!headerSeen) {
+      header = parseLine(line, lineNumber)
+      headerSeen = true
+      continue
+    }
+    const raw = parseLine(line, lineNumber)
     if (
       !isRecord(raw) ||
       !isSeq(raw.seq) ||
@@ -157,15 +212,94 @@ const parseFile = (text: string, messageId: string): OutboxEntry[] => {
       !Number.isFinite(raw.at) ||
       typeof raw.checksum !== 'string'
     ) {
-      return fail(`entry-invalid:${entries.length + 2}`)
+      return fail(`entry-invalid:${lineNumber}`)
     }
     if (raw.seq <= lastSeq) {
-      return fail(`entry-seq-not-increasing:${entries.length + 2}`)
+      return fail(`entry-seq-not-increasing:${lineNumber}`)
     }
     lastSeq = raw.seq
     entries.push({ seq: raw.seq, messageId: raw.messageId, text: raw.text, at: raw.at, checksum: raw.checksum })
+    frames.push({ seq: raw.seq, checksum: raw.checksum, start, end: start + line.length })
   }
-  return entries
+  if (!headerSeen) {
+    return fail('empty-file')
+  }
+  if (!isRecord(header) || header.kind !== OUTBOX_KIND) {
+    return fail('header-kind')
+  }
+  if (header.schemaVersion !== OUTBOX_SCHEMA_VERSION || header.messageId !== messageId) {
+    return fail('header-mismatch')
+  }
+  return { entries, frames }
+}
+
+/** 按帧切出一行并还原成条目（只解析这一行，不碰其余行）。 */
+const entryAtFrame = (text: string, frame: OutboxFrame, messageId: string): OutboxEntry => {
+  const raw = parseLine(text.slice(frame.start, frame.end), frame.seq)
+  if (
+    !isRecord(raw) ||
+    raw.seq !== frame.seq ||
+    raw.messageId !== messageId ||
+    typeof raw.text !== 'string' ||
+    typeof raw.at !== 'number' ||
+    !Number.isFinite(raw.at) ||
+    raw.checksum !== frame.checksum
+  ) {
+    return fail(`frame-mismatch:${frame.seq}`)
+  }
+  return { seq: frame.seq, messageId, text: raw.text, at: raw.at, checksum: frame.checksum }
+}
+
+/**
+ * 严格解析旁路索引。**读不懂就当没有**（返回 `undefined`）：索引只是加速器，
+ * 不可信时回落全量核验是安全方向；而「跳过校验」不是，所以这里绝不返回半份帧表。
+ */
+const parseIndex = (text: string, messageId: string): OutboxIndex | undefined => {
+  let raw: unknown
+  try {
+    raw = JSON.parse(text) as unknown
+  } catch {
+    return undefined
+  }
+  if (!isRecord(raw) || raw.kind !== OUTBOX_INDEX_KIND || raw.schemaVersion !== OUTBOX_INDEX_SCHEMA_VERSION) {
+    return undefined
+  }
+  if (raw.messageId !== messageId || typeof raw.fileSha256 !== 'string' || typeof raw.fileBytes !== 'number') {
+    return undefined
+  }
+  if (typeof raw.count !== 'number' || typeof raw.lastSeq !== 'number' || !Array.isArray(raw.frames)) {
+    return undefined
+  }
+  const frames: OutboxFrame[] = []
+  for (const item of raw.frames) {
+    if (
+      !isRecord(item) ||
+      !isSeq(item.seq) ||
+      typeof item.checksum !== 'string' ||
+      typeof item.start !== 'number' ||
+      typeof item.end !== 'number'
+    ) {
+      return undefined
+    }
+    frames.push({ seq: item.seq, checksum: item.checksum, start: item.start, end: item.end })
+  }
+  if (frames.length !== raw.count) {
+    return undefined
+  }
+  const expectedLast = frames.length === 0 ? 0 : (frames[frames.length - 1] as OutboxFrame).seq
+  if (raw.lastSeq !== expectedLast) {
+    return undefined
+  }
+  return {
+    kind: OUTBOX_INDEX_KIND,
+    schemaVersion: OUTBOX_INDEX_SCHEMA_VERSION,
+    messageId,
+    fileSha256: raw.fileSha256,
+    fileBytes: raw.fileBytes,
+    count: raw.count,
+    lastSeq: raw.lastSeq,
+    frames,
+  }
 }
 
 /**
@@ -182,21 +316,66 @@ export const createOutboxJournal = (messageId: string, deps: OutboxJournalDeps):
     return fail('createOutboxJournal: 缺少 checksum / transaction 端口')
   }
   const key = outboxKey(messageId)
+  const indexKey = outboxIndexKey(messageId)
 
-  /** 读 + 逐行核验校验和。任何一处对不上都抛错（失败关闭）。 */
-  const readEntries = async (): Promise<OutboxEntry[]> => {
-    const text = await deps.store.read(key)
-    if (text === undefined) {
-      return []
-    }
-    const entries = parseFile(text, messageId)
-    for (const entry of entries) {
+  /** 全量核验（慢路径）：解析整份文件 + 逐行重算 checksum。任何一处对不上就抛（失败关闭）。 */
+  const verifyFile = async (text: string): Promise<{ entries: OutboxEntry[]; frames: OutboxFrame[] }> => {
+    const parsed = parseFile(text, messageId)
+    for (const entry of parsed.entries) {
       const expected = await deps.checksum(bodyText(entry))
       if (expected !== entry.checksum) {
         throw new Error(`outbox-journal: checksum-mismatch:${entry.seq}`)
       }
     }
-    return entries
+    return parsed
+  }
+
+  const readIndex = async (): Promise<OutboxIndex | undefined> => {
+    const text = await deps.store.read(indexKey)
+    return text === undefined ? undefined : parseIndex(text, messageId)
+  }
+
+  /** 索引是否**正好**描述这份文件：长度 + 整份摘要都对上才可信（`digest` 可省掉一次重复计算）。 */
+  const indexMatches = async (index: OutboxIndex | undefined, text: string, digest?: string): Promise<boolean> =>
+    index !== undefined &&
+    index.fileBytes === text.length &&
+    index.fileSha256 === (digest ?? (await deps.checksum(text)))
+
+  const writeIndex = async (text: string, frames: readonly OutboxFrame[], digest?: string): Promise<OutboxIndex> => {
+    const index: OutboxIndex = {
+      kind: OUTBOX_INDEX_KIND,
+      schemaVersion: OUTBOX_INDEX_SCHEMA_VERSION,
+      messageId,
+      fileSha256: digest ?? (await deps.checksum(text)),
+      fileBytes: text.length,
+      count: frames.length,
+      lastSeq: frames.length === 0 ? 0 : (frames[frames.length - 1] as OutboxFrame).seq,
+      frames,
+    }
+    await deps.store.write(indexKey, JSON.stringify(index))
+    return index
+  }
+
+  /**
+   * 取「当前文件文本 + 每行帧」。两条路殊途同归，都回答同一个问题：
+   * **读回来的内容与写入时是否一致**。
+   *  · 快路径（追加用）：索引里的整份摘要 + 长度与现在读到的完全一致 ⇒ 文件正是上次写完的那份，
+   *    帧表直接复用（不解析、不逐行重算、不重新序列化）；
+   *  · 慢路径（索引缺失 / 崩在两次写之间 / 文件被改过）：解析全文件 + 逐行重算并重建索引。
+   */
+  const loadState = async (): Promise<{ text: string; frames: readonly OutboxFrame[] }> => {
+    const text = await deps.store.read(key)
+    if (text === undefined) {
+      // 还没有 journal 文件：文件头的空 journal 就是基准（写入时整份落地，不依赖磁盘上有什么）。
+      return { text: `${headerText(messageId)}\n`, frames: [] }
+    }
+    const index = await readIndex()
+    if (await indexMatches(index, text)) {
+      return { text, frames: (index as OutboxIndex).frames }
+    }
+    const parsed = await verifyFile(text)
+    await writeIndex(text, parsed.frames)
+    return { text, frames: parsed.frames }
   }
 
   const append: OutboxJournal['append'] = async (seq, payload) => {
@@ -212,19 +391,20 @@ export const createOutboxJournal = (messageId: string, deps: OutboxJournalDeps):
     if (typeof payload.at !== 'number' || !Number.isFinite(payload.at)) {
       return fail('append: payload.at 不是有限数')
     }
-    const entries = await readEntries()
+    const state = await loadState()
     const checksum = await deps.checksum(
       bodyText({ seq, messageId, text: payload.text, at: payload.at })
     )
-    const existing = entries.find((entry) => entry.seq === seq)
-    if (existing) {
+    const existing = state.frames.find((frame) => frame.seq === seq)
+    if (existing !== undefined) {
       if (existing.checksum !== checksum) {
         // 同号不同内容：不是重试，是两段不同的正文抢一个序号。写下去就是静默覆盖，必须拒绝。
         return fail(`append: seq-conflict:${seq}`)
       }
-      return { kind: 'duplicate', entry: existing }
+      // 幂等命中：只切出那一行还回去（不重算全表摘要，也不重写文件）。
+      return { kind: 'duplicate', entry: entryAtFrame(state.text, existing, messageId) }
     }
-    const lastSeq = entries.length === 0 ? 0 : (entries[entries.length - 1] as OutboxEntry).seq
+    const lastSeq = state.frames.length === 0 ? 0 : (state.frames[state.frames.length - 1] as OutboxFrame).seq
     if (seq < lastSeq + 1) {
       return fail(`append: seq-regress:${seq}（已有更大的 ${lastSeq}）`)
     }
@@ -232,7 +412,18 @@ export const createOutboxJournal = (messageId: string, deps: OutboxJournalDeps):
       return fail(`append: seq-gap:${seq}（上一条是 ${lastSeq}，缺号说明上次没落盘）`)
     }
     const entry: OutboxEntry = { seq, messageId, text: payload.text, at: payload.at, checksum }
-    await deps.store.write(key, serialize(messageId, [...entries, entry]))
+    const line = lineText(entry)
+    // 增量追加：老行一个字都不重写、不重新序列化，只在末尾接一行。
+    const text = `${state.text}${line}\n`
+    const digest = await deps.checksum(text)
+    // 顺序：先正文行、后索引。反过来的话，崩在中间会留下「索引指着一份还不存在的文件」；
+    // 这个方向崩，下次只是因为摘要对不上而回落全量核验 —— 偏安全的一侧。
+    await deps.store.write(key, text)
+    await writeIndex(
+      text,
+      [...state.frames, { seq, checksum, start: state.text.length, end: state.text.length + line.length }],
+      digest,
+    )
     return { kind: 'appended', entry }
   }
 
@@ -240,15 +431,44 @@ export const createOutboxJournal = (messageId: string, deps: OutboxJournalDeps):
     if (!isSeq(fromSeq) && fromSeq !== 0) {
       return fail(`replay: fromSeq 必须是 >= 0 的整数（收到 ${String(fromSeq)}）`)
     }
-    const entries = await readEntries()
-    return entries.filter((entry) => entry.seq >= fromSeq)
+    const text = await deps.store.read(key)
+    if (text === undefined) {
+      return []
+    }
+    const parsed = parseFile(text, messageId)
+    // 读路径**一律逐行重算**（与 W8-13 的口径逐字一致）：重放是「拿回正文」的那一步，
+    // 它自己必须证明每一行的内容和写入时一致，不能拿索引的信用来替代。
+    // 顺带把索引补齐/重建，让后续追加能走快路径。
+    for (const entry of parsed.entries) {
+      const expected = await deps.checksum(bodyText(entry))
+      if (expected !== entry.checksum) {
+        throw new Error(`outbox-journal: checksum-mismatch:${entry.seq}`)
+      }
+    }
+    if (!(await indexMatches(await readIndex(), text, await deps.checksum(text)))) {
+      await writeIndex(text, parsed.frames)
+    }
+    return parsed.entries.filter((entry) => entry.seq >= fromSeq)
   }
 
   const truncateCommitted: OutboxJournal['truncateCommitted'] = async () => {
-    const entries = await readEntries()
+    const text = await deps.store.read(key)
+    let removed = 0
+    if (text !== undefined) {
+      const index = await readIndex()
+      // 这里要「删掉几条」，先全量核验一遍再动手：清空是不可逆的，
+      // 唯一该被清掉的是「已经提交进主记录的那几条」。
+      if (await indexMatches(index, text)) {
+        removed = (index as OutboxIndex).count
+      } else {
+        removed = (await verifyFile(text)).entries.length
+      }
+    }
     // 保留文件头：文件仍存在、仍是本 schema 的空 journal，下次 append 直接续写。
-    await deps.store.write(key, serialize(messageId, []))
-    return { removed: entries.length }
+    const empty = serialize(messageId, [])
+    await deps.store.write(key, empty)
+    await writeIndex(empty, [])
+    return { removed }
   }
 
   const commitWith: OutboxJournal['commitWith'] = async (runFinalWrite) => {

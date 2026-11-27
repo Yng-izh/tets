@@ -13,7 +13,7 @@
  * 三条口径（每一条都对应一次真实的「数据凭空消失」）：
  *  1. **库名 / 版本 / store 清单不许猜**：全部抄自 `src/services/chat/db.ts`
  *     ——库名 `db.ts:100`（`openDB<ChatDB>('chat-demo', DB_VERSION, …)`，同一字面量在 `db.ts:452`
- *     的 `APP_DB_NAME` 再出现一次）、版本 `db.ts:28`（`const DB_VERSION = 12`）、
+ *     的 `APP_DB_NAME` 再出现一次）、版本 `db.ts:34`（`const DB_VERSION = 15`；W13-01 之前是 12）、
  *     store 清单 `db.ts:103`（`['sessions', 'files', 'sessionsStaging', 'filesStaging']` 的建库循环）
  *     + `db.ts:110`（`sessionSummaries`）+ `db.ts:116`（`appAssets`）。
  *  2. **不创建库**：`indexedDB.open(name)` 在库不存在时会**新建一个空库**，那正好把「旧数据不见了」
@@ -52,31 +52,61 @@ import type { BridgeFailureCode, LegacyRow } from './types.js'
 export const LEGACY_IDB_NAME = 'chat-demo'
 
 /**
- * 旧库基线 schema 版本。出处 `src/services/chat/db.ts:28`（`const DB_VERSION = 12`）。
+ * 旧库基线 schema 版本。出处 `src/services/chat/db.ts:28`（`const DB_VERSION = 15`）。
  *
  * **它不用来拒绝真机读数**：真机上的旧库可能是 v12–v15（白名单见 `types.ts` 的
  * `BRIDGE_SUPPORTED_SOURCE_VERSIONS`，版本判定只有导出器一处口径）。本常量只回答
  * 「本仓库当前建库是第几版」，页面读到的**真实版本原样上报**。
  */
-export const LEGACY_IDB_SCHEMA_VERSION = 12
+export const LEGACY_IDB_SCHEMA_VERSION = 15
 
 /**
- * v12 基线 schema 的 6 个 object store，逐字抄自 `db.ts` 的建库语句：
+ * **v12 就有的 6 个 object store —— 强制层**（逐字抄自 `db.ts` 的 v12 建库语句）：
  *   · `db.ts:103` 的建库循环：`['sessions', 'files', 'sessionsStaging', 'filesStaging']`
  *   · `db.ts:110`：`sessionSummaries`
  *   · `db.ts:116`：`appAssets`
  *
  * 为什么提取器要这份清单：页面报的 store 必须覆盖它。缺一个就说明「没读完」，
  * 这时返回 0 条等于把用户的会话/原件记成「本来就没有」—— 那是本 WP 最不能出的错。
- * （v15 才有的 `meta` 不在基线里，也不需要读：`types.ts` 里它属于「只登记不搬」。）
  */
-export const LEGACY_IDB_BASELINE_STORES: readonly string[] = [
+export const LEGACY_IDB_REQUIRED_STORES: readonly string[] = [
   'sessions',
   'sessionSummaries',
   'files',
   'sessionsStaging',
   'filesStaging',
   'appAssets',
+]
+
+/**
+ * **v13–v15 才有的 3 个 object store —— 可选层**（W13-01 A）。
+ *
+ * 为什么分两层：v12 设备上的旧库**根本没有**这三张表，把它们塞进「缺失即失败」的强制层，
+ * 等于把每一台 v12 设备都判成「没读完」，迁移直接被打回 —— 那才是真事故。
+ * 反过来，v13+ 设备上它们**在就必须读**（页面脚本按 `objectStoreNames` 全量导出），
+ * 少读一张就是静默丢失，所以它们只影响「读到了什么」，不影响「v12 是否合格」。
+ *
+ * 判定口径：缺失 = 允许（不是错误，只是「这个旧库没有」）；存在 = 必须出现在提取结果里
+ * （页面是全量导出的，报了名字却不给数据属于形状错误，`parseLegacyIdbMessage` 会拒）。
+ */
+export const LEGACY_IDB_OPTIONAL_STORES: readonly string[] = ['attachments', 'attachmentTexts', 'sessionMemory']
+
+/**
+ * 旧库**可能**出现的全部 object store（强制层 + 可选层），与 `db.ts` 当前建库语句一一对应。
+ *
+ * 它回答的是「本仓库现在会建哪些 store」，不是「必须读到哪些」。版本演进后新增 store 时，
+ * 这里与 `db.ts` 必须一起动（`tests/unit/w11-02-webview-idb-extractor.test.mjs` 现场读 `db.ts` 源码比对）。
+ */
+export const LEGACY_IDB_BASELINE_STORES: readonly string[] = [
+  'appAssets',
+  'attachmentTexts',
+  'attachments',
+  'files',
+  'filesStaging',
+  'sessionMemory',
+  'sessionSummaries',
+  'sessions',
+  'sessionsStaging',
 ]
 
 /** 页面 → RN 侧的唯一消息种类。对不上就是「加载的脚本不是这一版」，不许猜着解析。 */
@@ -637,12 +667,17 @@ export const parseLegacyIdbMessage = (
     }
     storeNames.push(entry)
   }
-  const missingBaseline = LEGACY_IDB_BASELINE_STORES.filter((name) => !storeNames.includes(name))
+  // 只看**强制层**：v12 设备没有 v13–v15 的三张表是正常的（可选层见 LEGACY_IDB_OPTIONAL_STORES），
+  // 把它们算进「缺失」会把每一台 v12 设备都误判成「没读完」。
+  const missingBaseline = LEGACY_IDB_REQUIRED_STORES.filter((name) => !storeNames.includes(name))
   if (missingBaseline.length > 0) {
+    const missingOptional = LEGACY_IDB_OPTIONAL_STORES.filter((name) => !storeNames.includes(name))
     throw new LegacyIdbExtractError(
       'missing-required-store',
       `提取结果缺少 v12 基线的 object store：${missingBaseline.join(', ')}` +
-        `（没读完的 store 不许当成 0 条；真机上应出现的清单见 db.ts:103/110/116）`,
+        `（没读完的 store 不许当成 0 条；真机上应出现的清单见 db.ts:103/110/116）` +
+        `。可选层缺 ${missingOptional.length} 个（${missingOptional.length === 0 ? '无' : missingOptional.join(', ')}）` +
+        '—— 可选层缺失本身不是错误，v12 设备本来就没有',
     )
   }
 

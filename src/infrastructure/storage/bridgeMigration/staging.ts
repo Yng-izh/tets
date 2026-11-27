@@ -12,20 +12,32 @@
  * 提交（`committed_at`）不在这里做，见 `commitStaging`：它必须是整个流程的最后一步，
  * 且在全部对账通过之后才允许调用。
  */
-import { canonicalJson } from '../../../services/chat/protection/canonical.js'
+import { canonicalJson, binaryBytesOf, isBinaryValue } from '../../../services/chat/protection/canonical.js'
 import { utf8Bytes } from './bytes.js'
 import { BridgeRefusedError } from './errors.js'
-import type { StageDeps } from './ports.js'
+import type { LegacySourcePort, StageDeps } from './ports.js'
 import {
   STAGING_BATCH_ROWS,
   STAGING_META_KEYS,
   STAGING_RESERVE_BYTES,
   STAGING_ROW_OVERHEAD_BYTES,
   STAGING_TABLES,
+  legacyPrimaryKeyOf,
+  legacyStagingTableOf,
   type AttachmentRecord,
   type LegacyRow,
+  type SnapshotBinary,
   type SourceSnapshot,
 } from './types.js'
+
+/**
+ * `staged` 里「二进制字节搬运条数」的键。
+ *
+ * 为什么单独一个键而不是塞进 `STAGING_TABLES`：它统计的是**字节对象**（背景图这类），
+ * 不是某张表的行数；混进表名集合会让「这张表写了几行」这句话失真。
+ * 只在真的有二进制时才写这个键 —— 没有背景图的旧库，`staged` 的键集合与 v12 时代逐字相同。
+ */
+export const STAGED_BINARIES_KEY = 'binaries'
 
 export type StagingSpaceEstimate = {
   /** 规范化行 + 原件字节的净负载。 */
@@ -63,6 +75,10 @@ export const estimateStagingBytes = (snapshot: SourceSnapshot): StagingSpaceEsti
   for (const attachment of snapshot.attachments) {
     add(attachmentRow(attachment))
     payloadBytes += attachment.bytes ?? 0
+  }
+  // 二进制字节（背景图这类）也要算进余量：它们要落到 staging 的原件目录里，不是白写的。
+  for (const binary of snapshot.binaries ?? []) {
+    payloadBytes += binary.bytes
   }
   for (const row of settingsRows(snapshot)) {
     add(row)
@@ -106,8 +122,31 @@ export const settingsRows = (snapshot: SourceSnapshot): LegacyRow[] => {
   })
 }
 
-/** 磁盘余量检查（在写第一个字节之前调用）。 */
-export const ensureStagingSpace = async (
+/**
+ * 从旧库重读一处二进制字节（按 store + 主键 + 字段路径）。读不到返回 `undefined`
+ * （由调用方判 `source-changed`：行没了 / 那一格不是二进制了，都算源在变）。
+ */
+const readBinaryFromSource = async (
+  source: LegacySourcePort,
+  binary: SnapshotBinary,
+): Promise<Uint8Array | undefined> => {
+  const keyField = legacyPrimaryKeyOf(binary.store)
+  const rows = await source.readAll(binary.store)
+  const row = rows.find((candidate) => candidate[keyField] === binary.key)
+  if (row === undefined) {
+    return undefined
+  }
+  let node: unknown = row
+  for (const segment of binary.field.split('.')) {
+    if (node === null || typeof node !== 'object') {
+      return undefined
+    }
+    node = Array.isArray(node) ? node[Number(segment)] : (node as LegacyRow)[segment]
+  }
+  return isBinaryValue(node) ? binaryBytesOf(node) : undefined
+}
+
+/** 磁盘余量检查（在写第一个字节之前调用）。 */export const ensureStagingSpace = async (
   deps: Pick<StageDeps, 'disk'>,
   requiredBytes: number,
 ): Promise<{ readonly freeBytes: number; readonly requiredBytes: number }> => {
@@ -163,13 +202,16 @@ export const stageSnapshot = async (
   const staged: Record<string, number> = {}
 
   for (const store of snapshot.stores) {
+    // 落 staging 的表名走映射（见 `legacyStagingTableOf`）：旧 store 的 `attachments` 不能和
+    // 桥自己的附件账撞同一张表。未登记的 store（v12 那四张）映射是恒等，历史口径不变。
+    const table = legacyStagingTableOf(store.name)
     for (const slice of chunked(store.records, batchRows)) {
       await deps.staging.transaction(async (tx) => {
-        await tx.putRows(store.name, slice)
+        await tx.putRows(table, slice)
       })
       batches += 1
     }
-    staged[store.name] = store.records.length
+    staged[table] = store.records.length
   }
 
   for (const slice of chunked(snapshot.attachments, batchRows)) {
@@ -199,6 +241,42 @@ export const stageSnapshot = async (
     batches += 1
   }
   staged[STAGING_TABLES.attachments] = snapshot.attachments.length
+
+  /**
+   * `files.blob` 之外的二进制（`appAssets.blob` 的聊天背景图是典型）：**重读源、核 sha256 再落盘**。
+   *
+   * 与附件的口径逐条对齐（这是「摘要是校验用的、不是替换用的」的落点）：
+   *   · 规范化行里只剩 `{__blob, size, type, sha256}` 描述，真实字节必须由这里搬；
+   *   · 搬之前重新从旧库读一次并核对导出时的摘要，对不上就是 `source-changed`（旧壳还在写）；
+   *   · 字节落在 staging 的原件区，键是 `asset:<store>:<key>:<field>`（与附件 `fileId` 不互相覆盖）。
+   * 少搬一份等于「用户的背景图在迁移后不见了」，比迁移失败严重得多，所以读不到就中止。
+   */
+  const binaries = snapshot.binaries ?? []
+  for (const slice of chunked(binaries, batchRows)) {
+    await deps.staging.transaction(async (tx) => {
+      for (const binary of slice) {
+        const bytes = await readBinaryFromSource(deps.source, binary)
+        if (bytes === undefined) {
+          throw new BridgeRefusedError(
+            'source-changed',
+            `${binary.store}.${binary.field}（主键 ${binary.key}）的字节在迁移过程中读不到了：中止（旧数据可能正被旧壳写入）`,
+          )
+        }
+        const digest = await deps.checksum.sha256(bytes)
+        if (digest !== binary.sha256) {
+          throw new BridgeRefusedError(
+            'source-changed',
+            `${binary.store}.${binary.field}（主键 ${binary.key}）的字节摘要变了（${binary.sha256} → ${digest}）：中止`,
+          )
+        }
+        await tx.putOriginal(binary.ref, bytes)
+      }
+    })
+    batches += 1
+  }
+  if (binaries.length > 0) {
+    staged[STAGED_BINARIES_KEY] = binaries.length
+  }
 
   const settingRows = settingsRows(snapshot)
   for (const slice of chunked(settingRows, batchRows)) {

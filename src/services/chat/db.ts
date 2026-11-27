@@ -1,4 +1,4 @@
-import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
+import { openDB, type DBSchema, type IDBPDatabase, type IDBPTransaction, type StoreNames } from 'idb'
 import { createId } from '../../utils/id.js'
 import {
   planMerge,
@@ -24,8 +24,14 @@ import { assertSessionTimestamps, requireIntegerTimestamp, withoutUndefined } fr
 import type { StoredFile } from './storage/sessionRepository.js'
 import { toSessionSummary, type Session, type SessionSummary } from './types.js'
 
-/** IndexedDB 存储结构版本；新增或调整存储、索引时递增。 */
-const DB_VERSION = 12
+/**
+ * IndexedDB 存储结构版本；新增或调整存储、索引时递增。
+ *
+ * W13-01：12 → 15，与线上 2.0.2 的 `DB_VERSION = 15` 对齐。差的三步是
+ * v13（`attachments` + `attachmentTexts`）、v14（`sessionMemory`）、v15（`sessionSummaries.branchOf` 索引）。
+ * 升级回调见 `upgradeChatDB`：只建结构，不搬数据，任何一步都可重复执行。
+ */
+const DB_VERSION = 15
 
 /** 文件原件按附件的本地 id 存储，所有引用同一 id 的消息共用一份；用于缩略图、打开查看，以及没有 serverId 时补传。类型定义迁至 storage/，此处再导出。 */
 export type { StoredFile }
@@ -36,13 +42,30 @@ type StoredSessionSummary = SessionSummary & { fileIds: string[] }
 /** 应用级素材（如聊天背景图）：按固定 key 存取，与会话/附件数据互不影响。 */
 export type StoredAsset = { key: string; blob: Blob; updatedAt: number }
 
+/**
+ * v13 起：文档附件元数据（主键 `id`；`sha256` / `parsedTextPath` 两个索引供「同内容还有没有人引用」计数用）。
+ *
+ * 字段集合与线上 2.0.2 的 `DocumentAttachment` 一致（`filename` / `mimeType` / `size` / `sha256` /
+ * `localPath` / `parsedTextPath` / `status` / `parserVersion` / `createdAt` …）。
+ * 本包只用它做**结构声明**（建库 + 迁移桥读写），不在这里断言 UI 语义，所以用开放索引签名：
+ * 2.0.2 后续加的字段不会被一份过期的类型定义挡住。
+ */
+export type StoredAttachmentRecord = { id: string; [field: string]: unknown }
+
+/** v13 起：附件解析全文（主键 `key` = `${sha256}:${parserVersion}`，`sha256` 索引用于反查引用）。 */
+export type StoredAttachmentText = { key: string; [field: string]: unknown }
+
+/** v14 起：窗口记忆（主键 `id` = `${sessionId}:${key}`，`sessionId` 索引用于按会话取全量 / 整批删除）。 */
+export type StoredSessionMemory = { id: string; [field: string]: unknown }
+
 interface ChatDB extends DBSchema {
   /** 当前使用的会话，界面读写都在这里 */
   sessions: { key: string; value: Session }
   sessionSummaries: {
     key: string
     value: StoredSessionSummary
-    indexes: { fileIds: string }
+    /** `branchOf` 是 v15 加的索引（#831 会话级分支）：老记录没有该字段，自然不进索引。 */
+    indexes: { fileIds: string; branchOf: string }
   }
   /** 当前使用的文件原件 */
   files: { key: string; value: StoredFile }
@@ -54,6 +77,85 @@ interface ChatDB extends DBSchema {
   filesStaging: { key: string; value: StoredFile }
   /** 应用素材：聊天背景等全局资源，主键是固定 key，不随会话删除 */
   appAssets: { key: string; value: StoredAsset }
+  /** v13（#480）：文档附件元数据，与消息分表存，消息只存 id 引用 */
+  attachments: { key: string; value: StoredAttachmentRecord; indexes: { sha256: string; parsedTextPath: string } }
+  /** v13（#480）：附件解析全文，按 `sha256:parserVersion` 去重缓存 */
+  attachmentTexts: { key: string; value: StoredAttachmentText; indexes: { sha256: string } }
+  /** v14（#399）：会话级窗口记忆，主键里带会话 ID，天然按会话隔离 */
+  sessionMemory: { key: string; value: StoredSessionMemory; indexes: { sessionId: string } }
+}
+
+/**
+ * 库结构升级回调：**只新增、不迁移、不清空**（v12→v13、v13→v14、v14→v15 一律如此）。
+ *
+ * 为什么从 `openDB(...)` 里提出来单独导出：升级路径必须能在**一个历史版本的真库**上被用例跑同一份
+ * 回调（`tests/unit/w13-01-bridge-v15.test.mjs` 造 v12 真库 → 升到 15 → 逐项断言 store / 索引 /
+ * 旧数据都在）。用例里另写一份 schema 就等于把被验的东西换成替身，替身漂移时不会报错。
+ * 版本号的唯一来源仍是 `openDB(..., DB_VERSION, ...)` 上的那个常量。
+ *
+ * 三条口径：
+ *  1. **只加不删**：老壳升过级才有 v13–v15 的三张表，新装直接建齐；任何时候都不重建、不清空。
+ *  2. **每一步都有 `contains` 守卫**：v12 库升到 15 会依次穿过 v13/v14/v15 三段，新装（oldVersion = 0）
+ *     会一口气全建 —— 守卫保证两条路径都不会因「已存在」抛错（`createIndex` 重复建会抛 ConstraintError）。
+ *  3. **数据一行不动**：这里只建结构。真机上的数据搬运归 W8-12/W11-02 的迁移桥，与本回调无关。
+ */
+export const upgradeChatDB = (
+  db: IDBPDatabase<ChatDB>,
+  _oldVersion: number,
+  _newVersion: number | null,
+  tx: IDBPTransaction<ChatDB, StoreNames<ChatDB>[], 'versionchange'>,
+): void => {
+  // 初始化当前格式需要的存储与索引，不迁移旧消息。
+  for (const name of ['sessions', 'files', 'sessionsStaging', 'filesStaging'] as const) {
+    if (!db.objectStoreNames.contains(name)) {
+      db.createObjectStore(name, { keyPath: 'id' })
+    }
+  }
+  const summaries = db.objectStoreNames.contains('sessionSummaries')
+    ? tx.objectStore('sessionSummaries')
+    : db.createObjectStore('sessionSummaries', { keyPath: 'id' })
+  if (!summaries.indexNames.contains('fileIds')) {
+    summaries.createIndex('fileIds', 'fileIds', { multiEntry: true })
+  }
+  /**
+   * v14 → v15（#831 会话级分支）：`branchOf.sessionId` 索引。
+   *
+   * 用 `indexNames.contains()` 守卫是**可重复执行**的前提；老记录没有 `branchOf` 字段 →
+   * 不进索引，读起来与升级前完全一样，不需要回填。
+   */
+  if (!summaries.indexNames.contains('branchOf')) {
+    summaries.createIndex('branchOf', 'branchOf.sessionId')
+  }
+  // 应用素材（聊天背景等）单独一个 store：只新增，不重建、不清空已有会话/原件
+  if (!db.objectStoreNames.contains('appAssets')) {
+    db.createObjectStore('appAssets', { keyPath: 'key' })
+  }
+  /**
+   * v12 → v13（#480 文档附件）：同样只新增。
+   *
+   * `sha256` 索引用于「同内容的原件/全文还有没有人引用」的计数，`parsedTextPath` 索引用于
+   * 「这段全文还有没有附件指向它」的计数 —— 都走索引计数，不扫全表。
+   * 未解析的附件没有 `parsedTextPath`，IndexedDB 会自然跳过这类记录，正是想要的行为。
+   */
+  if (!db.objectStoreNames.contains('attachments')) {
+    const attachments = db.createObjectStore('attachments', { keyPath: 'id' })
+    attachments.createIndex('sha256', 'sha256')
+    attachments.createIndex('parsedTextPath', 'parsedTextPath')
+  }
+  if (!db.objectStoreNames.contains('attachmentTexts')) {
+    const texts = db.createObjectStore('attachmentTexts', { keyPath: 'key' })
+    texts.createIndex('sha256', 'sha256')
+  }
+  /**
+   * v13 → v14（#399 窗口记忆）：只新增，不动任何已有 store。
+   *
+   * 为什么主键里带会话 ID（`sessionId:key`）而不是裸 key：跨会话同名的记忆键是常态，
+   * 裸 key 会互相覆盖；`sessionId` 索引只用于「按会话取全量 / 整批删除」。
+   */
+  if (!db.objectStoreNames.contains('sessionMemory')) {
+    const memory = db.createObjectStore('sessionMemory', { keyPath: 'id' })
+    memory.createIndex('sessionId', 'sessionId')
+  }
 }
 
 let dbPromise: Promise<IDBPDatabase<ChatDB>> | null = null
@@ -98,24 +200,8 @@ const abortTransaction = (tx: { abort(): void }) => {
 // 每个操作拿到连接后立即创建事务；IndexedDB 按创建顺序执行范围重叠的事务，读取总能看到之前发起的写入。
 const getDB = () =>
   (dbPromise ??= openDB<ChatDB>('chat-demo', DB_VERSION, {
-    upgrade(db, _oldVersion, _newVersion, tx) {
-      // 初始化当前格式需要的存储与索引，不迁移旧消息。
-      for (const name of ['sessions', 'files', 'sessionsStaging', 'filesStaging'] as const) {
-        if (!db.objectStoreNames.contains(name)) {
-          db.createObjectStore(name, { keyPath: 'id' })
-        }
-      }
-      const summaries = db.objectStoreNames.contains('sessionSummaries')
-        ? tx.objectStore('sessionSummaries')
-        : db.createObjectStore('sessionSummaries', { keyPath: 'id' })
-      if (!summaries.indexNames.contains('fileIds')) {
-        summaries.createIndex('fileIds', 'fileIds', { multiEntry: true })
-      }
-      // 应用素材（聊天背景等）单独一个 store：只新增，不重建、不清空已有会话/原件
-      if (!db.objectStoreNames.contains('appAssets')) {
-        db.createObjectStore('appAssets', { keyPath: 'key' })
-      }
-    },
+    // 建库/升级的全部结构动作都在这一份回调里（v12 → v15，见 `upgradeChatDB` 的注释）。
+    upgrade: upgradeChatDB,
   }).catch((error: unknown) => {
     // 打开失败后允许界面重试，避免一直复用已拒绝的 Promise。
     dbPromise = null
@@ -461,8 +547,9 @@ const MIGRATION_KEY_PREFIX = 'chat-demo:migration:'
  * 结果见证（meta）的两个键，写在 `chat-demo.appAssets` 里。
  *
  * 为什么不新建一个 `meta` store：那要动 DB_VERSION，而 v12 升级路径与既有快照按任务书必须
- * 原样保留（dp2 还有「DB_VERSION = 12」的静态钉）；appAssets 是 v12 schema 里唯一现成的
- * key-value store，往它写两个固定键既不动结构，也不碰会话 / 摘要 / 原件。
+ * 原样保留（W13-01 之前 db.ts 一直是 v12；dp2 曾有一条「DB_VERSION = 12」的静态钉，
+ * W13-01 已随 DB_VERSION 一起改成 15）；appAssets 是现成的 key-value store，
+ * 往它写两个固定键既不动结构，也不碰会话 / 摘要 / 原件。
  */
 const WITNESS_KEYS = {
   committedAt: 'migration.committed_at',
@@ -659,7 +746,7 @@ export const runChatBoot = async (overrides: ChatBootOverrides = {}): Promise<Ch
   const started = beginAttempt(emptyJournal(), {
     attemptId: ports.ids.next(),
     fromVersion: 0, // 0 = 还没有库（首启没有源 schema）
-    toVersion: DB_VERSION, // 真实建立的 schema 版本；v15 迁移执行不属于本 WP
+    toVersion: DB_VERSION, // 真实建立的 schema 版本（v15）；数据搬运不属于本 WP
     at: ports.clock.now(),
   })
   try {
