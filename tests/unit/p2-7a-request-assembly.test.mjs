@@ -10,6 +10,7 @@
 //   [2] 不支持（ours / OpenAI 协议）：system = SYSTEM_PROMPT + 换行 + 折叠后的快照行，messages 里没有快照行
 //   [3] 折叠连接符按真实字节固定：是 0x0A（换行），不是字面反斜杠 + n；不得顺手改
 //   [4] foldReminders：相邻重复只留一条、非快照行顺序不变（assembleRequest 的 fold 注入点）
+//   [5] assembleRequest 直测：支持时原样返回且不调 fold；不支持时 SYSTEM_PROMPT + 换行 + 提醒行，fold 由调用方注入
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -22,7 +23,7 @@ const { setDraftText } = await import('../../src/services/chat/drafts.ts')
 const { useChatStore, initChat, sendMessage, renameSession } = await import(
   '../../src/services/chat/store.ts'
 )
-const { SYSTEM_PROMPT } = await import('../../src/services/chat/pure/requestBody.ts')
+const { SYSTEM_PROMPT, assembleRequest } = await import('../../src/services/chat/pure/requestBody.ts')
 const { foldReminders } = await import('../../src/services/chat/reply.ts')
 
 const realSetTimeout = globalThis.setTimeout
@@ -201,4 +202,50 @@ test('[4] foldReminders：相邻重复只留一条，其它消息顺序不变', 
     ['user', 'assistant', 'user']
   )
   assert.equal([SYSTEM_PROMPT, ...folded.reminders].join('\n'), `${SYSTEM_PROMPT}\nA\nB`)
+})
+
+test('[5] assembleRequest：支持时原样返回且不调 fold；不支持时折进 system', () => {
+  const messages = [
+    { role: 'latest_reminder', content: 'A' },
+    { role: 'user', content: 'u1' },
+    { role: 'latest_reminder', content: 'B' },
+    { role: 'user', content: 'u2' },
+  ]
+  let called = 0
+  const spy = (input) => {
+    called += 1
+    return foldReminders(input)
+  }
+  const kept = assembleRequest({
+    supportsLatestReminder: true,
+    systemPrompt: SYSTEM_PROMPT,
+    messages,
+    fold: spy,
+  })
+  assert.equal(kept.system, SYSTEM_PROMPT)
+  assert.equal(kept.messages, messages, 'messages 原样（同一引用）')
+  assert.equal(called, 0)
+
+  const folded = assembleRequest({
+    supportsLatestReminder: false,
+    systemPrompt: SYSTEM_PROMPT,
+    messages,
+    fold: spy,
+  })
+  assert.equal(called, 1)
+  assert.equal(folded.system, `${SYSTEM_PROMPT}\nA\nB`)
+  assert.equal(Buffer.from(folded.system)[Buffer.from(SYSTEM_PROMPT).length], 0x0a)
+  assert.deepEqual(folded.messages, [
+    { role: 'user', content: 'u1' },
+    { role: 'user', content: 'u2' },
+  ])
+  assert.equal(messages.length, 4, '入参不被改动')
+
+  const none = assembleRequest({
+    supportsLatestReminder: false,
+    systemPrompt: SYSTEM_PROMPT,
+    messages: [{ role: 'user', content: 'x' }],
+    fold: spy,
+  })
+  assert.equal(none.system, SYSTEM_PROMPT, '没有快照行时 system 不多出换行')
 })

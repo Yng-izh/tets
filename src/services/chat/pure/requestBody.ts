@@ -75,3 +75,27 @@ export const buildMessageBody = (
     ...(input.title && gates.title ? { title: { enabled: true } } : {}),
   }
 }
+
+/**
+ * 按渠道能力组装 system 与 messages：
+ * 支持 latest_reminder 的协议（DeepSeek）原样发送快照行；
+ * 不支持的协议把快照内容折进 system 前缀，并从 messages 里删掉这些行。
+ *
+ * `fold`（即 chat/reply.ts 的 foldReminders）由调用方注入：pure/ 不导入 reply.ts。
+ * 折叠连接符是换行（0x0A），变了上游缓存前缀就变，由 tests/unit/p2-7a-request-assembly.test.mjs 固定。
+ */
+export const assembleRequest = <M>(input: {
+  supportsLatestReminder: boolean
+  systemPrompt: string
+  messages: M[]
+  fold: (messages: M[]) => { messages: M[]; reminders: string[] }
+}): { system: string; messages: M[] } => {
+  if (input.supportsLatestReminder) {
+    return { system: input.systemPrompt, messages: input.messages }
+  }
+  const folded = input.fold(input.messages)
+  return {
+    system: [input.systemPrompt, ...folded.reminders].join('\n'),
+    messages: folded.messages,
+  }
+}
