@@ -222,7 +222,26 @@ test('S5 空旧库无痕迹 → 首次安装；同样的场地灌了数据 → �
   }
 })
 
-test('S6 重复运行幂等：不重复写、不重复计数，journal 留两条成功尝试', async () => {
+test('S6 journal 半截（写完迁移、写第 2 行时被杀）→ 拒启动，不把截断当「没迁移过」', async () => {
+  const { factory, drill } = await drillWithData()
+  try {
+    await m.migrator.runMigration(drill.deps)
+    const sessionsBefore = (await readStore(factory, DST, 'sessions')).length
+    const text = drill.journalStore.raw(m.journal.JOURNAL_KEY)
+    // 只砍掉最后一行的一部分，模拟「正在追加时被杀」：文件还在、内容不完整
+    drill.journalStore.poke(m.journal.JOURNAL_KEY, `${text.slice(0, text.length - 15)}`)
+
+    const decision = m.launch.classifyLaunch(await launchOf(drill))
+    assert.equal(decision.action, 'refuse', '读不懂的 journal 一律拒启动')
+    assert.deepEqual(decision.reasons, [m.state.MIGRATION_REASONS.journalCorrupt])
+    assert.equal(decision.mayInitializeEmptyDatabase, false)
+    assert.equal((await readStore(factory, DST, 'sessions')).length, sessionsBefore)
+  } finally {
+    await drill.close()
+  }
+})
+
+test('S7 重复运行幂等：不重复写、不重复计数，journal 留两条成功尝试', async () => {
   const { factory, drill } = await drillWithData()
   try {
     await m.migrator.runMigration(drill.deps)
