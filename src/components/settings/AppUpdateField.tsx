@@ -1,4 +1,3 @@
-import { registerPlugin } from '@capacitor/core'
 import { useEffect, useRef, useState } from 'react'
 import { Button } from '../base/Button.js'
 import { Modal } from '../base/Modal.js'
@@ -38,6 +37,7 @@ import { bytesPerSecond, createStageTimer } from '../../services/diagnostics/tim
 import { copyText } from '../../utils/clipboard.js'
 import { useSettings } from '../../services/settings.js'
 import { buildUpdateReport, hostOf, releaseHosts } from '../../services/updateReport.js'
+import { getRuntimeInfo } from '../../services/platform/runtimeInfoPort.js'
 import dialogStyles from './AppUpdateField.module.css'
 import styles from './Settings.module.css'
 
@@ -85,22 +85,12 @@ const snapshotText = (at: number): string => {
 const CACHE_PREVIEW_ROWS = 5
 
 /**
- * 原生侧「App 内嵌浏览器」：与 #331 的「前往购买」同一个插件（`@capacitor/browser`）。
- *
- * 这里刻意**不** `import('@capacitor/browser')`：那个包的 web 实现 `extends WebPlugin`，
- * 会把 `WebPlugin` 这个 `@capacitor/core` 导出拉进打包图 —— 而域10 / #373 的 harness 用
- * `tests/fixtures/<域>/capacitor-mock.ts` 顶替 `@capacitor/core`（只有 Capacitor / registerPlugin /
- * CapacitorHttp 三个导出），一旦进图就是构建期 `export 'WebPlugin' was not found`，整批集成用例红。
- *
- * `registerPlugin('Browser')` 与官方 wrapper 内部做的事完全一样（Android 侧
- * `android/capacitor.settings.gradle` 已 include `:capacitor-browser`，原生插件真的在），
- * 但不需要把 web 实现打进产物；网页预览下这个按钮根本不会渲染。
+ * 原生侧「App 内嵌浏览器」不再由本组件 `registerPlugin`（D03 / W8-03）：插件句柄已经收敛到
+ * `services/platform/runtimeInfoPort.ts`，组件只调 `getRuntimeInfo().openInAppBrowser(url)`。
+ * 为什么必须搬走：组件直接 import `@capacitor/core` 属于 ARCH-UI-NO-INFRA 违规，
+ * 那条豁免条目（allowlist）已经删除，留在这里扫描器会直接红。
+ * 网页预览下这个按钮根本不会渲染（下面按 `native` 分流），所以端口在网页侧报 unavailable 不会影响用户。
  */
-/** 只用到 `open` 一个方法（本文件是 .tsx，泛型写法会被当成 JSX，所以用类型别名 + 断言） */
-interface NativeBrowserPlugin {
-  open(options: { url: string; presentationStyle?: string }): Promise<void>
-}
-const nativeBrowser = registerPlugin('Browser') as unknown as NativeBrowserPlugin
 
 /** Update operations are isolated from history, API settings and feedback transport. */
 export const AppUpdateField = () => {
@@ -453,7 +443,7 @@ export const AppUpdateField = () => {
    */
   const openManualDownload = async () => {
     try {
-      await nativeBrowser.open({ url: manual.url, presentationStyle: 'popover' })
+      await getRuntimeInfo().openInAppBrowser(manual.url)
     } catch {
       // 插件缺失（旧壳子）/ 打不开：留在弹窗里说清楚，不整页跳走
       setMessage(t('updateManualOpenFailed'))
@@ -488,7 +478,8 @@ export const AppUpdateField = () => {
         <div className={styles.row}>
           <div className={styles.text}>
             <div className={styles.label}>应用更新</div>
-            <div>当前版本 {bundledApp().version}</div>
+            {/* 版本号取平台端口（构建期注入值，与 bundledApp().version 同源），组件不再自己判断宿主 */}
+            <div>当前版本 {getRuntimeInfo().appVersion()}</div>
           </div>
           <Button
             variant="outlined"

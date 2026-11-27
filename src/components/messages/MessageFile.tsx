@@ -2,25 +2,34 @@ import clsx from 'clsx'
 import { useEffect, useState } from 'react'
 import { useTranslate } from '../../i18n/index.js'
 import { useUploads } from '../../services/attachments.js'
-import { loadFile } from '../../services/chat/db.js'
+import { getAttachmentReader } from '../../services/platform/runtimeInfoPort.js'
 import type { FileAttachment } from '../../services/chat/types.js'
 import { IconPhotoErrorFill20, IconRefreshOutline16 } from '../base/icons.js'
 import { Tooltip } from '../base/Tooltip.js'
 import { FileCard } from '../files/FileCard.js'
 import styles from './MessageFile.module.css'
 
-/** 原件从 IndexedDB 读出并生成本地地址；undefined 表示加载中，null 表示原件缺失。 */
+/**
+ * 原件从 IndexedDB 读出并生成本地地址；undefined 表示加载中，null 表示原件缺失。
+ *
+ * 读取走注入的 `attachmentReaderPort`（D03 / W8-03）：组件以前直接 `loadFile`（`chat/db.ts`），
+ * 那条「UI 直连 DB」豁免已经删除。端口现在指回同一个 `loadFile`（实现层，见
+ * `services/platform/runtimeInfoPort.ts`），所以行为不变；变的是依赖方向 ——
+ * 组件不再认识存储层，换存储实现（SQLite / 内存 fake）不用改组件。
+ */
 const useFileUrl = (id: string) => {
   const [fileUrl, setFileUrl] = useState<{ id: string; url: string | null } | null>(null)
   useEffect(() => {
     let objectUrl: string | null = null
     let cancelled = false
-    loadFile(id).then((blob) => {
-      if (!cancelled) {
-        objectUrl = blob ? URL.createObjectURL(blob) : null
-        setFileUrl({ id, url: objectUrl })
-      }
-    })
+    getAttachmentReader()
+      .read(id)
+      .then((blob) => {
+        if (!cancelled) {
+          objectUrl = blob ? URL.createObjectURL(blob) : null
+          setFileUrl({ id, url: objectUrl })
+        }
+      })
     return () => {
       cancelled = true
       if (objectUrl) {
