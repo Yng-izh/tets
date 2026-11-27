@@ -224,6 +224,7 @@
           "tests/integration/url-import-*.test.mjs",
           "tests/golden/g05-*.test.mjs"
         ],
+        "src/services/chat/pure/evolutionProof.ts": ["tests/unit/w7-evolution-e01-e12.test.mjs"],
         "src/services/chat/backup.ts": [
           "tests/unit/domain05-*.test.mjs",
           "tests/unit/import-*.test.mjs",
