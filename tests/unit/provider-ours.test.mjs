@@ -1,7 +1,7 @@
 // [layer: unit | 依赖: 无（纯 Node，零浏览器，不发网络请求） | 耗时: <1s]
 // 「我们的渠道」(ours) 2026-11-18 改走 OpenAI 协议的 focused 单测：
 //   1 spec 契约：protocol=openai、auth=bearer、base=140.210.13.146:60010、model=deepseek-v4.1-flash、
-//     messages=/v1/chat/completions、caps.thinking=false、locked=true、UI 字段只有 apiKey
+//     messages=/v1/chat/completions、caps.thinking=true（#363 起 reasoning_effort）、locked=true、UI 字段只有 apiKey
 //   2 迁移：localStorage 里旧的 ours 地址/模型必须被 locked defaults 覆盖；用户 API Key 保留
 //     #181：两代旧 IP（123.207.199.196 / 62.106.70.167）都要被迁到 140.210.13.146
 //   3 回归：另外三个渠道（deepseek / anthropic / openai）的协议口径不被这次改动带偏
