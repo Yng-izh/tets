@@ -13,7 +13,7 @@
  * **绝不**包含聊天正文与 API Key：这份文本会被用户直接贴进 Issue。
  * （服务层的日志（diagnostics）另有更细的结构化字段，见 store.ts 的失败记录。）
  */
-import { scrubReportText } from '../diagnostics/errorReport.js'
+import { scrubReportText } from '../diagnostics/redact.js'
 import { truncate } from '../diagnostics/redact.js'
 
 /** 单行最长字符数：与 #104 的 errorReport 同一量级，够看清又不刷屏 */

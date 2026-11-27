@@ -5,7 +5,7 @@
 //       limits.ts 也不能处在任何文件级环里。
 //   [2] chat ↔ app：`src/services/**` 下任何文件都不得 import `src/app/**`。
 //   [3] 行为保持：原导出路径仍在，值不变（importLimit 再导出 limits 的同一个常量；
-//       app/errorReport 再导出 services/diagnostics/errorReport 的同一批函数）。
+//       app/errorReport 再导出 services/diagnostics/redact 里下沉的同一批函数）。
 //   [4] 负向自证：用构造的小图证明检测器真的会发现「环 / 反向 import / 传递到达」，
 //       并证明 import 解析器能识别 import / export…from / 多行 / 动态 import / 副作用 import，
 //       且不会被注释里的 import 字样误导。
@@ -204,7 +204,10 @@ test('[3] 行为保持：原导出路径仍在，值与函数是同一份', asyn
   assert.equal(limits.LIMITS.importMaxBytes, 200 * 1024 * 1024)
 
   const appReport = await import('../../src/app/errorReport.ts')
-  const svcReport = await import('../../src/services/diagnostics/errorReport.ts')
+  const redact = await import('../../src/services/diagnostics/redact.ts')
+  // 下沉的纯函数必须是同一份引用（re-export，不是拷贝）
+  assert.equal(appReport.scrubReportText, redact.scrubReportText)
+  // app 层原有导出一个不少
   for (const name of [
     'buildErrorReport',
     'errorBoundaryMeta',
@@ -214,8 +217,12 @@ test('[3] 行为保持：原导出路径仍在，值与函数是同一份', asyn
     'MAX_REPORT_LINE_CHARS',
   ]) {
     assert.ok(name in appReport, `app/errorReport 丢了导出 ${name}`)
-    assert.equal(appReport[name], svcReport[name], `${name} 在两条路径上不是同一份`)
   }
+  // 行为：URL 收敛成「协议//host/***」，密钥打码
+  const sample = 'see https://cdn.example.com/a?token=SECRET&x=1 and sk-abcdefghijklmnop'
+  const scrubbed = redact.scrubReportText(sample)
+  assert.equal(scrubbed.includes('token=SECRET'), false)
+  assert.equal(scrubbed.includes('https://cdn.example.com/***'), true)
 })
 
 // ───────────────────────── 负向自证：检测器必须能抓到构造的违规 ─────────────────────────
@@ -297,9 +304,9 @@ test('[4c] 检测器：构造 services → app 反向依赖（含传递、re-exp
   assert.ok(reachable(transitive, 'src/services/a.ts').has('src/app/errorReport.ts'))
 
   const clean = buildGraph({
-    'src/services/chat/replyErrorReport.ts': "import { scrub } from '../diagnostics/errorReport.js'",
-    'src/services/diagnostics/errorReport.ts': 'export const scrub = 1',
-    'src/app/errorReport.ts': "export * from '../services/diagnostics/errorReport.js'",
+    'src/services/chat/replyErrorReport.ts': "import { scrub } from '../diagnostics/redact.js'",
+    'src/services/diagnostics/redact.ts': 'export const scrub = 1',
+    'src/app/errorReport.ts': "export { scrub } from '../services/diagnostics/redact.js'",
   })
   assert.deepEqual(directViolations(clean, SERVICES, APP), [], 'app → services 方向是允许的')
 })
