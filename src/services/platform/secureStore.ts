@@ -15,7 +15,13 @@ export class SecureStoreError extends Error {
   readonly kind: SecureStoreErrorKind
 
   constructor(kind: SecureStoreErrorKind, message: string, cause?: unknown) {
-    super(message, cause === undefined ? undefined : { cause })
+    // 不用 `new Error(msg, { cause })`：那是 ES2022 / Chrome 93+ 的选项，
+    // 最低支持的 WebView 83 会静默丢掉 cause（不报错，但 cause 就没了）。手动赋值两边都成立；
+    // `curly` 规则要求 if 带花括号（与 P3-f 的 RestoreError 同一写法）。
+    super(message)
+    if (cause !== undefined) {
+      (this as { cause?: unknown }).cause = cause
+    }
     this.name = 'SecureStoreError'
     this.kind = kind
   }

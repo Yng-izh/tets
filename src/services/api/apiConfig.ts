@@ -12,6 +12,14 @@ import {
 } from '../invite/keyIdentity.js'
 import { isKeyFormatInvalid } from './keyFailure.js'
 import {
+  createSecureCredential,
+  type CredentialMigrationResult,
+  type LegacyTextStore,
+  type SecureProtection,
+} from '../platform/secureCredential.js'
+import { createWebLocalSecureBackend } from '../platform/secureStoreSelection.js'
+import type { StorageLike } from '../platform/secureStoreWeb.js'
+import {
   DEFAULT_PROVIDER_KIND,
   getSpec,
   isUserField,
@@ -24,7 +32,10 @@ import {
  * 配置：当前渠道 + 三个字段，全部存 localStorage。
  * - chat-demo:provider-kind        当前渠道（deepseek / anthropic / openai / ours）；旧用户没有这个 key，
  *                                  按当前构建的默认渠道处理（内测包 ours / 标准包 deepseek）
- * - chat-demo:api-key              API Key：**所有渠道共用一把**（切换渠道不丢，界面会提示可重填）
+ * - chat-demo:api-key              API Key：**所有渠道共用一把**（切换渠道不丢，界面会提示可重填）。
+ *                                  W4-G 起它不再是唯一存放点：真正的读写在 SecureStorePort
+ *                                  （`chat-demo:secure:api-key`），这个键降级为「迁移来源 + 兼容镜像」，
+ *                                  见下面 `apiKeyCredential` 的注释。
  * - chat-demo:base-url:<渠道>      用户自填渠道（anthropic / openai）的服务地址，按渠道分开存，
  *                                  切渠道不会把 A 的地址带给 B
  * - chat-demo:model:<渠道>         同上，按渠道分开存的模型
@@ -88,6 +99,73 @@ const write = (key: string, value: string | null) => {
     // 存储不可用时只在内存中生效
   }
 }
+
+// ------------------------------------------------------------------ API Key 的存放介质（W4-G）
+
+/**
+ * 凭据字段清单（W4-G 只动这一项，理由是审计给的级别）：
+ *
+ * | 字段 | 位置 | 级别 | 处理 |
+ * |---|---|---|---|
+ * | API Key | `chat-demo:api-key` | **A（可直接盗刷）** | 经 SecureStorePort 读写，见下 |
+ * | Key 身份记录 | `chat-demo:key-identity` | B（只有不可逆指纹，不含 Key） | **不动**：它不是凭据，且读写点全同步 |
+ *
+ * 账号 token：审计结论是「本应用没有账号 token 概念，凭据就是 API Key」（Bearer / x-api-key），
+ * 所以这一项没有第二个字段要迁。
+ *
+ * **介质诚实（验收口径）**：`createWebLocalSecureBackend()` 的介质是 `'plain-storage'` ——
+ * WebView localStorage 换了个 key，**不是加密**。所以这个账号今天的安全收益是 **0**：
+ * 能读 App 私有目录的路径照样读得到 Key 明文，`allowBackup="true"` 的 Auto Backup 照样能带走它。
+ * 真正落地提升只有一条路（原生 Keystore / Keychain 适配器 + 把 Manifest 的 allowBackup 关掉或
+ * 精确排除凭据），本机都没有条件做：见 `02-交付台账/refactor-deliverables/evidence/w4-g-report.md`。
+ *
+ * 介质不比明文强时，`secureCredential` 会继续写一份**明文本地镜像**（就是 `chat-demo:api-key`）：
+ * 它不降低安全性（同一个文件、同一档保护），也不提供安全性 —— 它的作用是「旧读点 / 回退旧版本
+ * 仍然读得到同一把 Key」。介质一旦换成 OS 托管，镜像自动停写，并由下面的启动迁移清掉历史残留。
+ */
+const legacyTextStore: LegacyTextStore = {
+  getItem: (key) => read(key),
+  setItem: (key, value) => write(key, value),
+  removeItem: (key) => write(key, null),
+}
+
+/** 宿主 localStorage；取不到（无痕 / 分区存储被拒）= null，端口会报 unavailable，迁移失败关闭 */
+const hostStorage = (): StorageLike | null => {
+  try {
+    return typeof localStorage === 'undefined' ? null : localStorage
+  } catch {
+    return null
+  }
+}
+
+const apiKeyBackend = createWebLocalSecureBackend(hostStorage())
+
+const apiKeyCredential = createSecureCredential({
+  backend: apiKeyBackend,
+  secureKey: 'api-key',
+  legacyKey: CONFIG_KEYS.apiKey,
+  legacy: legacyTextStore,
+  onResult: (result) => {
+    /**
+     * 只在「真的动过东西」时记一条：migrated / already-migrated（清了明文）与 failed。
+     * empty / hydrated / superseded 是每次启动的常态，记进去只会淹没真正的事件。
+     * 另外：没有明文可迁 + 介质不可用（无痕 / 分区存储被拒）也不算事件 —— 结果里照样是
+     * `failed`（调用方读得到），只是不必进诊断流水。
+     */
+    const nothingToMigrate = result.status === 'failed' && result.legacyRetained === false
+    if (result.status === 'empty' || result.status === 'hydrated' || result.status === 'superseded' || nothingToMigrate) {
+      return
+    }
+    // 只记结论 / 介质 / 分类，绝不记 Key 原文（连长度都不记：这条路径上没有诊断需要）
+    recordAction('config_change', 'provider-api-key-store', {
+      result: result.status,
+      backend: apiKeyBackend.name,
+      protection: apiKeyBackend.protection,
+      ...(result.kind === undefined ? {} : { kind: result.kind }),
+      ...(result.legacyRetained === undefined ? {} : { legacyRetained: result.legacyRetained }),
+    })
+  },
+})
 
 /**
  * 服务地址校验：必须是 http(s) 且能被 new URL() 解析，保存时去掉尾斜杠。
@@ -243,7 +321,7 @@ const initialKind = getProviderKind()
 /** 已保存的原始值（空串表示没配置过，使用默认值） */
 export const useApiConfig = create<ApiConfig>(() => ({
   kind: initialKind,
-  apiKey: read(CONFIG_KEYS.apiKey) ?? '',
+  apiKey: apiKeyCredential.read(),
   baseUrl: storedBaseUrl(initialKind),
   model: storedModel(initialKind),
 }))
@@ -293,8 +371,13 @@ const resolveModel = (): string => {
   return spec.defaults?.model ?? DEFAULT_MODEL
 }
 
-/** 每次请求都重新读取，切换/修改后立即生效 */
-export const getApiKey = (): string => read(CONFIG_KEYS.apiKey) ?? ''
+/**
+ * 每次请求都重新读取，切换/修改后立即生效。
+ *
+ * W4-G：读的是凭据的内存镜像（介质 = SecureStorePort）。迁移没跑完 / 跑失败时镜像为空，
+ * `read()` 会回落读旧明文 —— 也就是改动前的行为，所以老用户在第一条消息里就不会「Key 不见了」。
+ */
+export const getApiKey = (): string => apiKeyCredential.read()
 export const getBaseUrl = (): string => resolveBaseUrl()
 export const getModel = (): string => resolveModel()
 
@@ -413,7 +496,9 @@ export const setProviderKind = (kind: ProviderKind) => {
 export const setApiKey = (apiKey: string) => {
   const value = apiKey.trim()
   const previous = getApiKey()
-  write(CONFIG_KEYS.apiKey, value || null)
+  // W4-G：经 SecureStorePort 写（同步镜像 + 异步落地）。介质读不回来时 onResult 会记一条 failed，
+  // 明文镜像按介质强弱决定写不写 —— 细节见 `apiKeyCredential` 的注释，别在这里猜。
+  apiKeyCredential.write(value)
   useApiConfig.setState({ apiKey: value })
   /**
    * #451：Key 身份记录跟着这次写入走 ——
@@ -487,3 +572,55 @@ export const setModel = (model: string, reset = false): boolean => {
   void captureStateSnapshot('after-config-change')
   return true
 }
+
+// ------------------------------------------------------------------ 凭据存储接线（W4-G）
+
+/** 迁移只跑一次：启动时的自动调用与显式调用共享同一个 Promise，不许互相覆盖 */
+let apiKeyMigration: Promise<CredentialMigrationResult> | null = null
+
+/**
+ * 一次性迁移：把老用户 localStorage 里的明文 Key 搬进安全存储，成功后清掉明文残留。
+ *
+ * - **可重入**：重复调用返回同一个结果；迁移逻辑本身也幂等（第二遍是 `hydrated`，不再写、不再清）。
+ * - **失败关闭**：任何一步失败都不动旧明文（`getApiKey()` 继续读得到，用户不会丢 Key），
+ *   失败分类在结果里，并已由 `apiKeyCredential` 的 onResult 记进诊断。
+ * - **对外 API 不变**：调用方照旧同步用 `getApiKey()` / `setApiKey()`，这里只换介质。
+ */
+export const migrateApiKeyToSecureStore = (): Promise<CredentialMigrationResult> => {
+  if (apiKeyMigration === null) {
+    apiKeyMigration = apiKeyCredential.migrate().then((result) => {
+      /**
+       * 迁完把界面 state 同步成介质里的值。store 的初值是模块加载时读的（那时镜像还空、读的是明文），
+       * 「上一次启动已经迁完、明文已被清掉」这一档只有在这里能补上 —— 否则界面显示空、请求却带着 Key。
+       * 值没变就不 setState：避免每次启动都白通知一轮订阅者。
+       */
+      const stored = apiKeyCredential.read()
+      if (useApiConfig.getState().apiKey !== stored) {
+        useApiConfig.setState({ apiKey: stored })
+      }
+      return result
+    })
+  }
+  return apiKeyMigration
+}
+
+/** 等最后一次 Key 写入落地（测试 / 退出前用；失败已在诊断里记过，这里不抛） */
+export const flushApiKeyStore = (): Promise<void> => apiKeyCredential.flush()
+
+/** 当前 Key 的存放状态：界面 / 诊断 / 报告据此如实说明「到底强在哪」，不含 Key 原文 */
+export const getApiKeyStoreStatus = (): {
+  backend: string
+  protection: SecureProtection
+  mirrorsPlaintext: boolean
+  last: CredentialMigrationResult
+} => ({
+  backend: apiKeyBackend.name,
+  protection: apiKeyBackend.protection,
+  mirrorsPlaintext: apiKeyCredential.mirrorsPlaintext(),
+  last: apiKeyCredential.last(),
+})
+
+// 启动即迁移一次：老用户的明文 Key 在这一刻搬进介质、并清掉明文残留。
+// 不 await（模块初始化必须同步完成）；失败不抛出，只体现在 getApiKeyStoreStatus().last 与诊断里。
+void migrateApiKeyToSecureStore()
+
