@@ -19,31 +19,20 @@
 //   [9] regenerateReply 的版本语义：在原问题下新增兄弟回答、旧回答与后续对话保留；非法目标 / 流式中无操作
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { installChatEnv, inlineModule } from '../helpers/dom-env.mjs'
+import { chatFakeDb, installChatEnv } from '../helpers/dom-env.mjs'
 
-// 假库：和 chatFakeDb 同一套导出，只多了「每次 saveSession 记一笔快照」，用来断言落盘。
-const recordingDb = inlineModule(`
+// 假库：导出清单（含 14 个空实现）在 helpers/dom-env.mjs 的 `chatFakeDb` 里 —— 与 w10-03 共用；
+// 本文件只换「会话读写」三条，多出的那一条是「每次 saveSession 记一笔快照」，用来断言落盘。
+const recordingDb = chatFakeDb({
+  sessionBody: `
 globalThis.__saves = []
 export const loadSessionSummaries = async () => []
 export const loadSession = async () => undefined
 export const saveSession = async (session) => {
   globalThis.__saves.push(structuredClone(session))
 }
-export const saveFiles = async () => {}
-export const loadFile = async () => undefined
-export const deleteSession = async () => {}
-export const pinSession = async () => {}
-export const renameSession = async () => {}
-export const clearStaging = async () => {}
-export const addStagingSession = async () => {}
-export const saveStagingFiles = async () => {}
-export const updateStagingFileTypes = async () => {}
-export const commitStaging = async () => []
-export const reportStorageError = () => () => {}
-export const loadAppAsset = async () => undefined
-export const saveAppAsset = async () => {}
-export const deleteAppAsset = async () => {}
-`)
+`,
+})
 installChatEnv({ db: recordingDb })
 
 globalThis.__API_ORIGIN__ = 'https://api.test.invalid'
