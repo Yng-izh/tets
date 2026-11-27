@@ -17,7 +17,7 @@ export class RestoreError extends Error {
   constructor(phase: RestorePhase, code: string, detail: string, options?: { cause?: unknown }) {
     super(`restore failed at ${phase} (${code}): ${detail}`)
     // 不把 options 传给 super：Error 的 cause 选项是 Chrome 93+，项目最低 WebView 是 83，这里手动赋值。
-    if (options && options.cause !== undefined) (this as { cause?: unknown }).cause = options.cause
+    if (options && options.cause !== undefined) {(this as { cause?: unknown }).cause = options.cause}
     this.name = 'RestoreError'
     this.phase = phase
     this.code = code
