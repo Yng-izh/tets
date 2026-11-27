@@ -26,6 +26,7 @@ import { test } from 'node:test'
 import { createStore } from 'zustand/vanilla'
 
 import { ROOT, installChatEnv, loadTsModule, setupDom } from '../helpers/dom-env.mjs'
+import { createScriptedFetch } from '../helpers/scripted-sse.mjs'
 
 const encoder = new TextEncoder()
 
@@ -396,53 +397,11 @@ const noopWait = {
   clear: () => {},
 }
 
-const sseData = (payload) => encoder.encode(`data: ${JSON.stringify(payload)}\n\n`)
-
-/** 脚本化 SSE：`{data}` 推一块，`{wait}` 等一个 promise，`{error}` 让流报错 */
-const scriptedReply = (steps) =>
-  new Response(
-    new ReadableStream({
-      async pull(controller) {
-        const step = steps.shift()
-        if (!step) {
-          controller.close()
-          return
-        }
-        if (step.wait) {
-          await step.wait
-        }
-        if (step.error) {
-          controller.error(step.error)
-          return
-        }
-        if (step.data) {
-          controller.enqueue(sseData(step.data))
-        }
-      },
-    }),
-    { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
-  )
-
-/** 待发货的脚本：每次问答请求取一个 */
-let pendingScript = []
-
-globalThis.fetch = async (_url, init) => {
-  let body = {}
-  try {
-    body = JSON.parse(init?.body ?? '{}')
-  } catch {
-    body = {}
-  }
-  // 自动标题（很小的 max_tokens）不参与本文件的断言
-  if (typeof body.max_tokens === 'number' && body.max_tokens <= 64) {
-    return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
-  }
-  const script = pendingScript.shift()
-  if (!script) {
-    return new Response('{}', { status: 500, headers: { 'Content-Type': 'application/json' } })
-  }
-  return scriptedReply(script)
-}
+// `sseData` / `scriptedReply` / 假 fetch 骨架收在 helpers/scripted-sse.mjs —— 与 w10-03 共用一份
+// （原先两个文件各抄一份逐字相同的 23 行）。本文件自己的部分只有「剧本怎么排」：
+// 见 `runRound` 里的 `scripted.script(steps)`。
+const scripted = createScriptedFetch()
+globalThis.fetch = scripted.fetch
 
 const idleState = () => ({
   ready: true,
@@ -571,7 +530,7 @@ const runRound = async (env, { answer, first, second, tail, gate }) => {
     // 用户中断：后面这一块永远不会被消费（流已经被 abort）
     steps.push({ wait: new Promise(() => {}) })
   }
-  pendingScript = [steps]
+  scripted.script(steps)
   draftsModule.setDraftText(null, answer)
   assert.equal(env.orchestrator.sendMessage(null), true, '发送应当成功')
   const sessionId = env.state.getState().activeId

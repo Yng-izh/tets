@@ -14,6 +14,14 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 
 import { installTsResolve, loadTsModule, ROOT } from '../helpers/dom-env.mjs'
+// CSS 解析器（注释剥离 / 顶层规则 / 拆声明 / var() 链）与 w10-07 共用一份 —— 口径只有一处。
+import {
+  CSS_FILES,
+  customProperties,
+  stripCssComments,
+  topLevelRules,
+  variableResolver,
+} from '../helpers/css-rules.mjs'
 
 installTsResolve()
 
@@ -22,79 +30,9 @@ const designTokens = await loadTsModule('packages/design-tokens/index.ts')
 
 /* ── CSS 解析：从真文件里算变量值，而不是信生成器自己 ───────────────────── */
 
-const CSS_FILES = ['src/app/theme.css', 'src/styles/reading.css', 'src/app/motion.css']
-
-/** 去掉注释：注释里的 `{` `}` 会破坏按大括号切规则的逻辑。 */
-const stripCssComments = (css) => css.replace(/\/\*[\s\S]*?\*\//g, '')
-
-/**
- * 只取顶层规则。
- *
- * `@media`（含 prefers-reduced-motion 归零块）与 `@keyframes` 内部**必须整块跳过**：
- * 归零块里也写了 `--motion-duration-*: 0.01ms`，混进来会覆盖正常值，比对就变成假红/假绿。
- */
-const topLevelRules = (css) => {
-  const rules = []
-  let buffer = ''
-  let index = 0
-  while (index < css.length) {
-    const char = css[index]
-    if (char === '{') {
-      let depth = 1
-      let cursor = index + 1
-      while (cursor < css.length && depth > 0) {
-        if (css[cursor] === '{') {
-          depth += 1
-        } else if (css[cursor] === '}') {
-          depth -= 1
-        }
-        cursor += 1
-      }
-      const selector = buffer.trim()
-      const body = css.slice(index + 1, cursor - 1)
-      buffer = ''
-      if (!selector.startsWith('@')) {
-        rules.push({ selector, body })
-      }
-      index = cursor
-      continue
-    }
-    if (char === '}') {
-      buffer = ''
-      index += 1
-      continue
-    }
-    buffer += char
-    index += 1
-  }
-  return rules
-}
-
-/** 规则体里拆声明：只留 `--*` 自定义属性；括号内的 `;`（`cubic-bezier(...)` 不会出现，但字体族里有逗号）不算分隔符。 */
-const customProperties = (body) => {
-  const chunks = []
-  let depth = 0
-  let start = 0
-  for (let index = 0; index < body.length; index += 1) {
-    const char = body[index]
-    if (char === '(') {
-      depth += 1
-    } else if (char === ')') {
-      depth -= 1
-    } else if (char === ';' && depth === 0) {
-      chunks.push(body.slice(start, index))
-      start = index + 1
-    }
-  }
-  chunks.push(body.slice(start))
-  return chunks
-    .map((chunk) => chunk.trim())
-    .filter((chunk) => chunk.startsWith('--'))
-    .map((chunk) => {
-      const colon = chunk.indexOf(':')
-      return [chunk.slice(0, colon).trim(), chunk.slice(colon + 1).trim()]
-    })
-}
+// `CSS_FILES` / `stripCssComments` / `topLevelRules` / `customProperties` 来自 helpers/css-rules.mjs：
+// 与 tests/unit/w10-07-tokens-css-parity.test.mjs 共用一份（原先各抄一份，逐字 37 行 + 23 行）。
+// 本文件保留自己的口径：哪些选择器在某主题下生效（`themeVariables`）、值只折叠空白（`normaliseCss`）。
 
 /** 某个主题下「浏览器最终会看到」的变量表：`:root` + `body`，深色再加 `body[data-ds-dark-theme]`。 */
 const themeVariables = (mode) => {
@@ -116,29 +54,11 @@ const themeVariables = (mode) => {
   return table
 }
 
-/** 解析 var() 链（含 fallback）。解析不到返回 undefined —— 那是「CSS 里没有这个变量」，与「值不相等」区分开。 */
-const resolveVariable = (name, table, seen = new Set()) => {
-  if (seen.has(name) || !table.has(name)) {
-    return undefined
-  }
-  seen.add(name)
-  let missing = false
-  const value = table.get(name).replace(/var\(\s*(--[A-Za-z0-9_-]+)\s*(?:,\s*([^()]*))?\)/g, (_match, ref, fallback) => {
-    const resolved = resolveVariable(ref, table, seen)
-    if (resolved !== undefined) {
-      return resolved
-    }
-    if (fallback !== undefined) {
-      return fallback.trim()
-    }
-    missing = true
-    return ''
-  })
-  return missing ? undefined : normaliseCss(value)
-}
-
 /** 换行/连续空格折叠：CSS 里的字体族是多行写的，字面比对前要先归一。 */
 const normaliseCss = (value) => value.replace(/\s+/g, ' ').trim()
+
+/** 解析 `var()` 链（含 fallback）。求值递归在 helper 里，收尾归一用本文件的 `normaliseCss`。 */
+const resolveVariable = variableResolver(normaliseCss)
 
 /**
  * 比对生成器输出与真 CSS。

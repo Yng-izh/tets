@@ -17,7 +17,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { installChatEnv } from '../helpers/dom-env.mjs'
+import { installChatHarness } from '../helpers/chat-harness.mjs'
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8')
 
@@ -25,66 +25,23 @@ const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8')
 // 真实 store + 假时钟：阶段流转与三档升级
 // ---------------------------------------------------------------------------
 
-// 装配走公共入口（#366 第二批 / #408）：原生桥 + 诊断写入口 + 「只有 chat/store.ts 的 ./db.js 才是假库」这条按父模块的规则，
-// 都收在 installChatEnv 里。以前这段是本文件手抄的 41 行样板，chat 一族 5 个文件各一份。
-const { stub } = installChatEnv()
-
-globalThis.__API_ORIGIN__ = 'https://api.test.invalid'
-globalThis.INTERNAL_BUILD = false
-globalThis.__INTERNAL_BUILD__ ??= true
-globalThis.__log = { records: [], events: [], actions: [] }
-
-const memory = new Map()
-globalThis.localStorage = {
-  getItem: (key) => (memory.has(key) ? memory.get(key) : null),
-  setItem: (key, value) => {
-    memory.set(key, String(value))
-  },
-  removeItem: (key) => {
-    memory.delete(key)
-  },
-}
-
-const realSetImmediate = globalThis.setImmediate
-const realClearImmediate = globalThis.clearImmediate
-/** 假时钟下也要能推进「画帧」：用真 setImmediate，避免和 mock 的 setTimeout 纠缠 */
-globalThis.requestAnimationFrame = (cb) => realSetImmediate(cb)
-globalThis.cancelAnimationFrame = (id) => realClearImmediate(id)
-globalThis.document = {
-  visibilityState: 'visible',
-  addEventListener() {},
-  removeEventListener() {},
-}
-globalThis.window = { addEventListener() {}, removeEventListener() {} }
-
-const { setRequestTimeout, setStreamIdleTimeout } =
-  await import('../../src/services/api/client.ts')
-const { setApiKey } = await import('../../src/services/api/apiConfig.ts')
-const { setDraftText } = await import('../../src/services/chat/drafts.ts')
-const { useChatStore, initChat, sendMessage } = await import('../../src/services/chat/store.ts')
-
-const encoder = new TextEncoder()
-const chunk = (payload) => `data: ${JSON.stringify(payload)}\n\n`
-
-/** 只有本轮的流式回答算数：自动标题也是流请求，按输出预算区分（同 chat-retry-retryable） */
-const isStreamRequest = (init) => {
-  try {
-    const body = JSON.parse(init?.body ?? '{}')
-    if (typeof body.max_tokens === 'number' && body.max_tokens <= 64) {
-      return false
-    }
-    return body.stream === true
-  } catch {
-    return false
-  }
-}
-
-/** 让出微任务 + 真 macrotask，让 tick 触发的 Promise 链继续跑 */
-const flush = async (times = 12) => {
-  for (let i = 0; i < times; i += 1) {
-    await new Promise((resolve) => realSetImmediate(resolve))
-  }
-}
+// 装配走公共入口（#366 第二批 / #408）：原生桥 + 诊断写入口 + 「只有 chat/store.ts 的 ./db.js 才是假库」
+// 这条按父模块的规则收在 installChatEnv 里；打包期全局 / localStorage 替身 / 真 setImmediate 画帧 /
+// 四个模块的导入 / 流请求判定 / flush 收在 helpers/chat-harness.mjs —— 与 w10-01-log-coverage 共用一份
+// （那两个文件原先逐字相同 23 行）。本文件自己的自由度只有下面这段假 fetch：响应头什么时候到由用例决定。
+const {
+  setRequestTimeout,
+  setStreamIdleTimeout,
+  setApiKey,
+  setDraftText,
+  useChatStore,
+  initChat,
+  sendMessage,
+  encoder,
+  chunk,
+  isStreamRequest,
+  flush,
+} = await installChatHarness()
 
 let fetchCalls = 0
 let releaseHeaders = null

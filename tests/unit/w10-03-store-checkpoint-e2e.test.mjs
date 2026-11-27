@@ -21,12 +21,15 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 
-import { installChatEnv, inlineModule } from '../helpers/dom-env.mjs'
+import { chatFakeDb, installChatEnv } from '../helpers/dom-env.mjs'
+import { createScriptedFetch } from '../helpers/scripted-sse.mjs'
 
 // 假库：IndexedDB 在裸 Node 里不存在。store.ts 的 `./db.js` 只被换成这一份（其余说明符照旧）。
-// 与 `chatFakeDb` 同一套导出，多了「会话按 id 存进 Map + 每次 saveSession 记一笔快照」——
-// 恢复要写回主记录，断言要看主记录里到底是什么。
-const recordingDb = inlineModule(`
+// 导出清单（含 14 个空实现）在 helpers/dom-env.mjs 的 `chatFakeDb` 里 —— 与 chat-store-edit-branch 共用；
+// 本文件只换「会话读写」三条：会话按 id 存进 Map + 每次 saveSession 记一笔快照（恢复要写回主记录，
+// 断言要看主记录里到底是什么）。
+const recordingDb = chatFakeDb({
+  sessionBody: `
 globalThis.__db = { sessions: new Map(), saves: [] }
 const summaryOf = (session) => ({
   id: session.id,
@@ -41,21 +44,8 @@ export const saveSession = async (session) => {
   globalThis.__db.saves.push(structuredClone(session))
   globalThis.__db.sessions.set(session.id, structuredClone(session))
 }
-export const saveFiles = async () => {}
-export const loadFile = async () => undefined
-export const deleteSession = async () => {}
-export const pinSession = async () => {}
-export const renameSession = async () => {}
-export const clearStaging = async () => {}
-export const addStagingSession = async () => {}
-export const saveStagingFiles = async () => {}
-export const updateStagingFileTypes = async () => {}
-export const commitStaging = async () => []
-export const reportStorageError = () => () => {}
-export const loadAppAsset = async () => undefined
-export const saveAppAsset = async () => {}
-export const deleteAppAsset = async () => {}
-`)
+`,
+})
 installChatEnv({ db: recordingDb })
 
 globalThis.__API_ORIGIN__ = 'https://api.test.invalid'
@@ -188,52 +178,11 @@ const useCheckpoint = (memory, clock) => {
 
 // ───────────────────────────── 假 fetch：脚本化 SSE ─────────────────────────────
 
-const sseData = (payload) => encoder.encode(`data: ${JSON.stringify(payload)}\n\n`)
-
-/** `{data}` 推一块，`{wait}` 等一个 promise（用例用它把「时钟走 1 秒」插在两次 chunk 之间） */
-const scriptedReply = (steps) =>
-  new Response(
-    new ReadableStream({
-      async pull(controller) {
-        const step = steps.shift()
-        if (!step) {
-          controller.close()
-          return
-        }
-        if (step.wait) {
-          await step.wait
-        }
-        if (step.error) {
-          controller.error(step.error)
-          return
-        }
-        if (step.data) {
-          controller.enqueue(sseData(step.data))
-        }
-      },
-    }),
-    { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
-  )
-
-let pendingScript = []
-
-globalThis.fetch = async (_url, init) => {
-  let body = {}
-  try {
-    body = JSON.parse(init?.body ?? '{}')
-  } catch {
-    body = {}
-  }
-  // 自动标题（很小的 max_tokens）不参与本文件的断言
-  if (typeof body.max_tokens === 'number' && body.max_tokens <= 64) {
-    return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
-  }
-  const script = pendingScript.shift()
-  if (!script) {
-    return new Response('{}', { status: 500, headers: { 'Content-Type': 'application/json' } })
-  }
-  return scriptedReply(script)
-}
+// `sseData` / `scriptedReply` / 假 fetch 骨架收在 helpers/scripted-sse.mjs —— 与 w9-02 共用一份
+// （原先两个文件各抄一份逐字相同的 23 行）。本文件自己的部分只有「剧本怎么排」：
+// 见 `startRound` 里的 `scripted.script(steps)`。
+const scripted = createScriptedFetch()
+globalThis.fetch = scripted.fetch
 
 // ───────────────────────────── store 侧小工具 ─────────────────────────────
 
@@ -282,7 +231,7 @@ const awaitReplyText = async (sessionId, expected) => {
 
 /** 开一轮（`sessionId = null` = 新会话）；返回本轮会话 id */
 const startRound = async (answer, steps) => {
-  pendingScript = [steps]
+  scripted.script(steps)
   setDraftText(null, answer)
   assert.equal(chat.sendMessage(null), true, '发送应当成功')
   return state().activeId

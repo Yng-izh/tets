@@ -237,13 +237,25 @@ export const installSessionMatrixEnv = () => {
 export const chatStub = (name) => fixtureUrl(`chat-stubs/${name}`)
 
 /**
- * `chat/db.ts` 的存储层替身：只要「被 import 时不炸」，断言都打在 `chat/store.ts` 的状态上。
- * `reportStorageError` 给两种形状：默认返回一个空的上报函数；`async` 形状用于「落盘失败要等」的用例。
+ * 会话读写这三个导出的默认替身；要断言「落盘了什么 / 恢复读到什么」的用例用 `chatFakeDb({ sessionBody })`
+ * 只换这一段，其余 14 个导出仍用默认空实现 —— 原先那 14 行被两个用例逐字各抄了一份
+ * （check:test-duplication R1 的 21 行块），换一个导出就要改两处。
  */
-export const chatFakeDb = ({ reportStorageError = '() => () => {}' } = {}) => inlineModule(`
+const CHAT_FAKE_DB_SESSION_BODY = `
 export const loadSessionSummaries = async () => []
 export const loadSession = async () => undefined
-export const saveSession = async () => {}
+export const saveSession = async () => {}`
+
+/**
+ * `chat/db.ts` 的存储层替身：只要「被 import 时不炸」，断言都打在 `chat/store.ts` 的状态上。
+ * `reportStorageError` 给两种形状：默认返回一个空的上报函数；`async` 形状用于「落盘失败要等」的用例。
+ * `sessionBody` 换掉「会话读写」那三条导出（默认是「读写都空转」），用来造「记录每次落盘 / 按 id 存进 Map」的假库。
+ */
+export const chatFakeDb = ({
+  reportStorageError = '() => () => {}',
+  sessionBody = CHAT_FAKE_DB_SESSION_BODY,
+} = {}) => inlineModule(`
+${sessionBody.trim()}
 export const saveFiles = async () => {}
 export const loadFile = async () => undefined
 export const deleteSession = async () => {}
