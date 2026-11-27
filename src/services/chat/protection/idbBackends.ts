@@ -3,11 +3,26 @@
  *   - 现场读取：只读打开 `chat-demo`（不带版本号、不带 upgrade，绝不触发升级；缺 sessions/files 存储即失败关闭）。
  *   - 快照存储：独立数据库 `chat-demo-protection`（v1），不动 chat-demo 的 DB_VERSION。
  * 本文件与 db.ts 无代码依赖（避免 store ↔ db ↔ protection 环）；库名由测试静态钉住。
+ *
+ * W6-A 接线（B13）：`bytes` 落盘/读盘的位置（`putObject` / `getObject` / `putManifest` / `getManifest`）
+ * 全部过 `sealSnapshotBlob` / `openSnapshotBlob`。
+ *   - 密钥端口由调用方注入（`SnapshotCryptoOptions`：SecureStorePort + CryptoPort），本文件不读 localStorage；
+ *   - **不传就完全不启用**：`openIdbSnapshotStore()` 的行为与接线前逐字节相同（`dp*` / `p3f-*` 用例不受影响）；
+ *   - 同一代共用一个盐 + 一个 KEK 缓存（`createSnapshotCryptoWiring`），N 个对象只派生 1 次 KEK；
+ *   - manifest 除明文副本外再落一份密封副本 `manifestSealed`，读回一律以密封副本为准（见 `authenticatedManifest`）。
  */
 
 import { openDB, type IDBPDatabase } from 'idb'
 
 import { referencedFileIds, type LiveSource, type SnapshotStore } from './idbAdapter.js'
+import {
+  createSnapshotCryptoWiring,
+  openSnapshotManifest,
+  sealSnapshotManifest,
+  SnapshotCryptoError,
+  type SnapshotCryptoOptions,
+  type SnapshotSealSession,
+} from './snapshotCrypto.js'
 import type { SnapshotManifest } from './types.js'
 
 export const LIVE_DB_NAME = 'chat-demo'
@@ -73,6 +88,8 @@ type GenerationRecord = {
   state: 'staging' | 'committed'
   createdAt: number
   manifest?: SnapshotManifest
+  /** W6-A：manifest 的认证密封副本（启用密钥后才有）。读回一律以它为准，明文副本只当账本。 */
+  manifestSealed?: Uint8Array
 }
 
 type DropTx = { objectStore(name: 'generations' | 'objects'): { delete(key: string | IDBKeyRange): Promise<void> } }
@@ -92,8 +109,42 @@ const openProtectionDb = (): Promise<IDBPDatabase> => {
   })
 }
 
-export const openIdbSnapshotStore = async (): Promise<SnapshotStoreHandle> => {
+export const openIdbSnapshotStore = async (cryptoPorts?: SnapshotCryptoOptions): Promise<SnapshotStoreHandle> => {
   const db = await openProtectionDb()
+  /** 不注入密钥端口 = 不启用加密（与接线前完全一致）。 */
+  const wiring = createSnapshotCryptoWiring(cryptoPorts)
+  /** backupId → 代数。只缓存元数据，不缓存对象内容；putObject 只有 backupId，必须靠它算 AAD 里的代数。 */
+  const generations = new Map<string, number>()
+  const generationOf = async (backupId: string): Promise<number> => {
+    const known = generations.get(backupId)
+    if (known !== undefined) {
+      return known
+    }
+    const rec = (await db.get('generations', backupId)) as GenerationRecord | undefined
+    if (rec === undefined) {
+      throw new Error(`unknown generation ${backupId}`)
+    }
+    generations.set(backupId, rec.generation)
+    return rec.generation
+  }
+  const sessionFor = async (backupId: string): Promise<SnapshotSealSession> =>
+    wiring.session(backupId, await generationOf(backupId))
+  /**
+   * manifest 的认证读取（W6-A）：
+   *   - 有密封副本 ⇒ 以它为准，并要求与明文副本逐字节一致（明文被改过 = 整代不可信）；
+   *   - 没有密封副本但这一代本该密封（密钥环有当前版本）⇒ 有人把认证字段剥掉了，失败关闭，
+   *     否则"删掉 manifestSealed"就能把读取打回 sha256-only 路径（与"删魔数降级"同一类攻击）。
+   */
+  const authenticatedManifest = async (rec: GenerationRecord): Promise<SnapshotManifest | undefined> => {
+    const session = await sessionFor(rec.backupId)
+    if (rec.manifestSealed === undefined) {
+      if (session.requireSealed) {
+        throw new SnapshotCryptoError('wrong-key-or-corrupt')
+      }
+      return rec.manifest
+    }
+    return openSnapshotManifest(rec.manifestSealed, session, rec.manifest)
+  }
   const dropGeneration = async (tx: DropTx, backupId: string) => {
     await tx.objectStore('generations').delete(backupId)
     await tx.objectStore('objects').delete(rangeOf(backupId))
@@ -110,30 +161,49 @@ export const openIdbSnapshotStore = async (): Promise<SnapshotStoreHandle> => {
       const record: GenerationRecord = { backupId, generation, state: 'staging', createdAt: Date.now() }
       await tx.objectStore('generations').put(record)
       await tx.done
+      generations.set(backupId, generation)
+      wiring.forget(backupId) // 同一 backupId 换了代数：旧会话（旧盐）作废
       return { generation, parentBackupId: last?.backupId ?? null }
     },
     putObject: async (backupId, objectId, bytes) => {
-      await db.put('objects', bytes, objectKey(backupId, objectId))
+      if (!wiring.enabled) {
+        await db.put('objects', bytes, objectKey(backupId, objectId))
+        return
+      }
+      // 密封在事务之外完成（事务里 await 非 IDB 的 Promise 会让事务自动提交）
+      const sealed = await (await sessionFor(backupId)).seal(bytes, objectId)
+      await db.put('objects', sealed, objectKey(backupId, objectId))
     },
     getManifest: async (backupId) => {
       const rec = (await db.get('generations', backupId)) as GenerationRecord | undefined
-      return rec?.manifest
+      if (rec === undefined || !wiring.enabled) {
+        return rec?.manifest
+      }
+      return authenticatedManifest(rec)
     },
     putManifest: async (backupId, manifest) => {
+      // 先密封再开事务：事务里 await 密码学会让 readwrite 事务自动提交（TransactionInactiveError）。
+      const session = wiring.enabled ? await sessionFor(backupId) : undefined
+      const sealed = session !== undefined && session.requireSealed ? await sealSnapshotManifest(manifest, session) : undefined
       const tx = db.transaction('generations', 'readwrite')
       const rec = (await tx.store.get(backupId)) as GenerationRecord | undefined
       if (!rec || rec.state !== 'staging') {throw new Error(`no staging generation ${backupId}`)}
-      await tx.store.put({ ...rec, manifest })
+      await tx.store.put(sealed === undefined ? { ...rec, manifest } : { ...rec, manifest, manifestSealed: sealed })
       await tx.done
     },
     getObject: async (backupId, objectId) => {
       const value: unknown = await db.get('objects', objectKey(backupId, objectId))
-      return value === undefined ? undefined : (value as Uint8Array)
+      if (value === undefined || !wiring.enabled) {
+        return value === undefined ? undefined : (value as Uint8Array)
+      }
+      return (await sessionFor(backupId)).open(value as Uint8Array, objectId)
     },
     discard: async (backupId) => {
       const tx = db.transaction(['generations', 'objects'], 'readwrite')
       await dropGeneration(tx, backupId)
       await tx.done
+      generations.delete(backupId)
+      wiring.forget(backupId)
     },
     commit: async (backupId) => {
       const tx = db.transaction(['generations', 'objects'], 'readwrite')
@@ -142,6 +212,7 @@ export const openIdbSnapshotStore = async (): Promise<SnapshotStoreHandle> => {
       if (!rec || rec.state !== 'staging' || !rec.manifest) {
         throw new Error(`generation ${backupId} is unknown, not staging, or has no manifest`)
       }
+      // 对象数对账用 manifest 的**计数**（明文账本字段；内容不参与本判定），加密与否同一口径。
       const stored = await tx.objectStore('objects').count(rangeOf(backupId))
       if (stored !== rec.manifest.objects.length) {
         throw new Error(`object count mismatch: stored ${stored}, manifest ${rec.manifest.objects.length}`)
@@ -155,6 +226,7 @@ export const openIdbSnapshotStore = async (): Promise<SnapshotStoreHandle> => {
       if (lastNonEmpty) {keep.add(lastNonEmpty.backupId)}
       for (const old of committed.filter((g) => !keep.has(g.backupId))) {await dropGeneration(tx, old.backupId)}
       await tx.done
+      wiring.forget(backupId)
     },
   }
 }

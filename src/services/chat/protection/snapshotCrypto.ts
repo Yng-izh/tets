@@ -27,8 +27,14 @@
  * 可选能力：密钥环里没有当前版本（`snapshot.keyVersion` 缺省）时，`sealSnapshotBlob` 原样返回明文字节，
  * `openSnapshotBlob` 对非信封字节原样返回 —— 既有 sha256-only 路径与 `dp*` / `p3f-*` 行为不变。
  *
- * 本文件不 import 任何运行时模块，不碰 localStorage / 原生插件 / IndexedDB / 时钟 / 随机数：
- * 密钥来源与随机数全部经注入端口。
+ * W6-A 补上的两块（都在本文件里，接线层直接用）：
+ *   1. **KEK 派生缓存**（`createSnapshotKekCache`）：按 `(keyVersion, salt, iterations)` 复用 PBKDF2 结果，
+ *      容量有上界、换版本必然失效。原因见 `snapshotCryptoTypes.ts` 的 `SnapshotKekCache` 注释。
+ *   2. **按代复用的封装会话**（`createSnapshotSealSession` / `createSnapshotCryptoWiring`）：同一代共用
+ *      一个盐，于是同代 N 个对象只派生 1 次 KEK；manifest 也过同一个信封（`sealSnapshotManifest`）。
+ *
+ * 本文件不 import 任何碰 IO 的运行时模块（唯一的运行时 import 是迭代次数常量与纯序列化
+ * `canonicalBytes`），不碰 localStorage / 原生插件 / IndexedDB / 时钟 / 随机数：密钥来源与随机数全部经注入端口。
  */
 
 import type { CryptoPort } from '../history/encryptedArchive.js'
@@ -38,25 +44,36 @@ import {
   MIN_PBKDF2_ITERATIONS,
 } from '../history/encryptedArchive.js'
 import type { SecureStorePort } from '../../platform/secureStore.js'
+import { canonicalBytes } from './canonical.js'
+import type { SnapshotManifest } from './types.js'
 import type {
   SnapshotBlobHeader,
   SnapshotCryptoDeps,
   SnapshotCryptoErrorKind,
+  SnapshotCryptoOptions,
+  SnapshotCryptoWiring,
+  SnapshotKekCache,
   SnapshotKeyRing,
   SnapshotOpenContext,
   SnapshotRewrapContext,
   SnapshotSealContext,
+  SnapshotSealSession,
 } from './snapshotCryptoTypes.js'
-import { SNAPSHOT_SEAL_HEADER_VERSION } from './snapshotCryptoTypes.js'
+import { SNAPSHOT_MANIFEST_SUBJECT, SNAPSHOT_SEAL_HEADER_VERSION } from './snapshotCryptoTypes.js'
 
 export type {
   SnapshotBlobHeader,
   SnapshotCryptoDeps,
   SnapshotCryptoErrorKind,
+  SnapshotCryptoOptions,
+  SnapshotCryptoWiring,
+  SnapshotKekCache,
+  SnapshotKekCacheStats,
   SnapshotKeyRing,
   SnapshotOpenContext,
   SnapshotRewrapContext,
   SnapshotSealContext,
+  SnapshotSealSession,
 } from './snapshotCryptoTypes.js'
 export { SNAPSHOT_MANIFEST_SUBJECT, SNAPSHOT_SEAL_HEADER_VERSION } from './snapshotCryptoTypes.js'
 
@@ -171,6 +188,14 @@ const checkIterations = (value: number | undefined): number => {
 
 const checkGeneration = (value: unknown): number => {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+    return fail('invalid-input')
+  }
+  return value
+}
+
+/** 调用方给出的盐必须是恰好一个盐长（16 字节）的字节串；长度不对直接按参数错误拒绝。 */
+const checkSalt = (value: unknown): Uint8Array => {
+  if (!isBytes(value) || value.length !== SALT_LENGTH) {
     return fail('invalid-input')
   }
   return value
@@ -349,25 +374,125 @@ export const createSnapshotKeyRing = (store: SecureStorePort): SnapshotKeyRing =
   },
 })
 
-/** 用密钥材料派生 KEK 并包裹 CEK，返回完整头部（前缀 + 包裹后的 CEK）。 */
-const wrapCek = async (
-  cek: Uint8Array,
-  material: string | undefined,
-  iterations: number,
-  contentNonce: Uint8Array,
-  generation: number,
-  plainLength: number,
-  keyVersion: Uint8Array,
-  subject: Uint8Array,
-  contentTag: Uint8Array,
+// ───────────────────────── KEK 派生缓存（W6-A 性能修复） ─────────────────────────
+
+/** 缓存默认容量（条）：一次会话里同时滞留的代数 ≈ 保留代数（2）+ 保护点为 1 第三代。 */
+export const DEFAULT_KEK_CACHE_ENTRIES = 4
+/** 容量硬上限：再多说明调用方没按代回收，直接钳住，避免缓存长成无界 Map。 */
+export const MAX_KEK_CACHE_ENTRIES = 32
+
+const hex = (bytes: Uint8Array): string => [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('')
+
+/**
+ * 缓存键：`keyVersion | iterations | 盐(hex)`。
+ *
+ * - 含 **keyVersion** ⇒ 换版本必然 miss（"换版本必失效"靠这个，不靠调用方记得 `clear()`）；
+ * - 含 **盐** ⇒ 不同盐绝不共用同一条目（否则就是密码学错误，不是性能优化）；
+ * - 含**迭代次数** ⇒ 迁移期新旧迭代数并存也不会串；
+ * - **不含密钥材料**：材料只由 keyVersion 决定（轮换 = 换版本号；就地改材料不受支持）。
+ */
+export const kekCacheKey = (keyVersion: string, salt: Uint8Array, iterations: number): string =>
+  `${keyVersion}|${iterations}|${hex(salt)}`
+
+/** 有界 KEK 缓存：FIFO 淘汰最旧一条，被淘汰的 KEK 就地清零（不留在堆里等 GC）。 */
+export const createSnapshotKekCache = (options: { maxEntries?: number } = {}): SnapshotKekCache => {
+  const requested = options.maxEntries ?? DEFAULT_KEK_CACHE_ENTRIES
+  const limit =
+    Number.isFinite(requested) && requested >= 1
+      ? Math.min(Math.trunc(requested), MAX_KEK_CACHE_ENTRIES)
+      : DEFAULT_KEK_CACHE_ENTRIES
+  const entries = new Map<string, Uint8Array>()
+  let derived = 0
+  let hits = 0
+  const evictOldest = (): void => {
+    const oldest = entries.keys().next()
+    if (oldest.done === true) {
+      return
+    }
+    entries.get(oldest.value)?.fill(0)
+    entries.delete(oldest.value)
+  }
+  return {
+    get: (key) => {
+      const hit = entries.get(key)
+      if (hit !== undefined) {
+        hits += 1
+      }
+      return hit
+    },
+    set: (key, kek) => {
+      if (!entries.has(key) && entries.size >= limit) {
+        evictOldest()
+      }
+      entries.set(key, kek)
+      derived += 1
+    },
+    clear: () => {
+      for (const kek of entries.values()) {
+        kek.fill(0)
+      }
+      entries.clear()
+    },
+    stats: () => ({ derived, hits, entries: entries.size }),
+  }
+}
+
+/**
+ * 派生 KEK：有缓存就按 `(keyVersion, salt, iterations)` 复用，没有缓存就每次都真跑 PBKDF2。
+ * 返回的字节数组**不得被调用方修改**（它可能正躺在缓存里）。
+ */
+const deriveKek = async (
+  pass: Uint8Array,
   salt: Uint8Array,
-  wrapNonce: Uint8Array,
-  crypto: CryptoPort
+  iterations: number,
+  keyVersion: string,
+  deps: SnapshotCryptoDeps
 ): Promise<Uint8Array> => {
-  const pass = materialBytes(material)
-  const prefix = buildPrefix(contentNonce, generation, plainLength, keyVersion, subject, iterations, salt, wrapNonce)
-  const kek = await crypto.pbkdf2Sha256(pass, salt, iterations, KEY_LENGTH)
-  const wrapped = await crypto.aesGcmEncrypt(kek, wrapNonce, cek, wrapAad(prefix, contentTag))
+  const cache = deps.kekCache
+  if (cache === undefined) {
+    return deps.crypto.pbkdf2Sha256(pass, salt, iterations, KEY_LENGTH)
+  }
+  const key = kekCacheKey(keyVersion, salt, iterations)
+  const cached = cache.get(key)
+  if (cached !== undefined) {
+    return cached
+  }
+  const kek = await deps.crypto.pbkdf2Sha256(pass, salt, iterations, KEY_LENGTH)
+  cache.set(key, kek)
+  return kek
+}
+
+type WrapCekArgs = {
+  cek: Uint8Array
+  material: string | undefined
+  iterations: number
+  contentNonce: Uint8Array
+  generation: number
+  plainLength: number
+  keyVersion: Uint8Array
+  /** 缓存键要的是版本**文本**（与头部里那份逐字符同源，避免重复解码出错）。 */
+  keyVersionText: string
+  subject: Uint8Array
+  contentTag: Uint8Array
+  salt: Uint8Array
+  wrapNonce: Uint8Array
+}
+
+/** 用密钥材料派生 KEK 并包裹 CEK，返回完整头部（前缀 + 包裹后的 CEK）。 */
+const wrapCek = async (args: WrapCekArgs, deps: SnapshotCryptoDeps): Promise<Uint8Array> => {
+  const pass = materialBytes(args.material)
+  const prefix = buildPrefix(
+    args.contentNonce,
+    args.generation,
+    args.plainLength,
+    args.keyVersion,
+    args.subject,
+    args.iterations,
+    args.salt,
+    args.wrapNonce
+  )
+  const kek = await deriveKek(pass, args.salt, args.iterations, args.keyVersionText, deps)
+  const wrapped = await deps.crypto.aesGcmEncrypt(kek, args.wrapNonce, args.cek, wrapAad(prefix, args.contentTag))
   return concat(prefix, wrapped)
 }
 
@@ -376,13 +501,13 @@ const unwrapCek = async (
   bytes: Uint8Array,
   header: ParsedHeader,
   material: string | undefined,
-  crypto: CryptoPort
+  deps: SnapshotCryptoDeps
 ): Promise<Uint8Array> => {
   const pass = materialBytes(material)
   try {
-    const kek = await crypto.pbkdf2Sha256(pass, header.salt, header.iterations, KEY_LENGTH)
+    const kek = await deriveKek(pass, header.salt, header.iterations, header.keyVersion, deps)
     const prefix = bytes.subarray(0, header.headerLength - WRAPPED_CEK_LENGTH)
-    const cek = await crypto.aesGcmDecrypt(kek, header.wrapNonce, header.wrappedCek, wrapAad(prefix, tagOf(bytes)))
+    const cek = await deps.crypto.aesGcmDecrypt(kek, header.wrapNonce, header.wrappedCek, wrapAad(prefix, tagOf(bytes)))
     if (cek.length === KEY_LENGTH) {
       return cek
     }
@@ -409,7 +534,7 @@ const openEnvelope = async (
   }
   const ring = createSnapshotKeyRing(deps.store)
   const material = await ring.readKeyMaterial(header.keyVersion)
-  const cek = await unwrapCek(bytes, header, material, deps.crypto)
+  const cek = await unwrapCek(bytes, header, material, deps)
   return { header, cek }
 }
 
@@ -447,7 +572,7 @@ export const sealSnapshotBlob = async (
     return fail('no-key')
   }
   const cek = deps.crypto.getRandomBytes(KEY_LENGTH)
-  const salt = deps.crypto.getRandomBytes(SALT_LENGTH)
+  const salt = context.salt === undefined ? deps.crypto.getRandomBytes(SALT_LENGTH) : checkSalt(context.salt)
   const wrapNonce = deps.crypto.getRandomBytes(NONCE_LENGTH)
   const contentNonce = deps.crypto.getRandomBytes(NONCE_LENGTH)
   const content = await deps.crypto.aesGcmEncrypt(
@@ -457,18 +582,21 @@ export const sealSnapshotBlob = async (
     contentAad(contentNonce, generation, plain.length, subjectValue)
   )
   const header = await wrapCek(
-    cek,
-    material,
-    iterations,
-    contentNonce,
-    generation,
-    plain.length,
-    keyVersionBytes,
-    subjectValue,
-    tagOf(content),
-    salt,
-    wrapNonce,
-    deps.crypto
+    {
+      cek,
+      material,
+      iterations,
+      contentNonce,
+      generation,
+      plainLength: plain.length,
+      keyVersion: keyVersionBytes,
+      keyVersionText: keyVersion,
+      subject: subjectValue,
+      contentTag: tagOf(content),
+      salt,
+      wrapNonce,
+    },
+    deps
   )
   return concat(header, content)
 }
@@ -535,7 +663,7 @@ export const rewrapSnapshotBlob = async (
   const fromKeyVersion = context.fromKeyVersion === undefined ? header.keyVersion : checkKeyVersion(context.fromKeyVersion)
   const iterations = checkIterations(context.iterations === undefined ? header.iterations : context.iterations)
   const ring = createSnapshotKeyRing(deps.store)
-  const cek = await unwrapCek(bytes, header, await ring.readKeyMaterial(fromKeyVersion), deps.crypto)
+  const cek = await unwrapCek(bytes, header, await ring.readKeyMaterial(fromKeyVersion), deps)
   const material = await ring.readKeyMaterial(toKeyVersion)
   if (material === undefined) {
     return fail('no-key')
@@ -544,20 +672,179 @@ export const rewrapSnapshotBlob = async (
   const salt = deps.crypto.getRandomBytes(SALT_LENGTH)
   const wrapNonce = deps.crypto.getRandomBytes(NONCE_LENGTH)
   const newHeader = await wrapCek(
-    cek,
-    material,
-    iterations,
-    header.contentNonce,
-    header.generation,
-    header.plainLength,
-    utf8(toKeyVersion),
-    subjectBytes(header.subject),
-    tagOf(bytes),
-    salt,
-    wrapNonce,
-    deps.crypto
+    {
+      cek,
+      material,
+      iterations,
+      contentNonce: header.contentNonce,
+      generation: header.generation,
+      plainLength: header.plainLength,
+      keyVersion: utf8(toKeyVersion),
+      keyVersionText: toKeyVersion,
+      subject: subjectBytes(header.subject),
+      contentTag: tagOf(bytes),
+      salt,
+      wrapNonce,
+    },
+    deps
   )
   return concat(newHeader, content)
+}
+
+// ───────────────────────── 按代复用的封装会话（接线层用） ─────────────────────────
+
+/** 同时滞留的会话上限（一代一个会话；配合 KEK 缓存一起钳住内存）。 */
+export const MAX_SEAL_SESSIONS = 4
+
+/**
+ * 造一代的封装会话：**同一代共用同一个盐与同一条 KEK 缓存条目**。
+ *
+ * 为什么可以整代共用一个盐（安全取舍，明写在这里而不是只写在报告里）：
+ *   - 盐复用只削掉「每个对象独立加盐」这一层：对手对**一个代**做一次 PBKDF2，就能拿同一个 KEK
+ *     去试这一代的**每一个**信封 —— 从"每对象 1 次"降到"每代 1 次"。代价可接受的前提是：
+ *     这里的"口令"是 **32 字节随机密钥材料**（不是人记得住的口令），弱口令字典攻击本来就不成立，
+ *     盐的防预计算价值在这里几乎为零；真正挡住攻击者的是"拿不到密钥材料"。
+ *   - **内容不会撞**：每个信封的 CEK 仍然独立随机（AES-256-GCM 密钥从不复用），内容 nonce 独立随机；
+ *     AAD 里还绑了 `subject` + `generation`，所以同盐下不同对象的密文既不可互换也不可跨代重放。
+ *   - **盐随代轮换**：换代 = 新盐 = 新缓存条目（缓存键含盐），一代泄露不影响另一代。
+ *   - 想回到"每对象一个盐"：不传 `salt` 即可 —— `sealSnapshotBlob` 的缺省仍是随机盐（W5-4 口径）。
+ *
+ * 未配置密钥版本时返回**直通会话**（`requireSealed:false`），`seal`/`open` 走上层同一个入口，
+ * 于是"无密钥"这条路上写出来的字节与接线前逐字节相同。
+ */
+export const createSnapshotSealSession = async (
+  generation: number,
+  deps: SnapshotCryptoDeps,
+  options: { keyVersion?: string; iterations?: number } = {}
+): Promise<SnapshotSealSession> => {
+  const gen = checkGeneration(generation)
+  const ring = createSnapshotKeyRing(deps.store)
+  const keyVersion = options.keyVersion === undefined ? await ring.currentKeyVersion() : checkKeyVersion(options.keyVersion)
+  if (keyVersion === null) {
+    return {
+      generation: gen,
+      keyVersion: null,
+      salt: new Uint8Array(0),
+      requireSealed: false,
+      seal: (plain, subject) => sealSnapshotBlob(plain, subject, { generation: gen, iterations: options.iterations }, deps),
+      open: (bytes, subject) => openSnapshotBlob(bytes, subject, { expectedGeneration: gen }, deps),
+    }
+  }
+  const salt = deps.crypto.getRandomBytes(SALT_LENGTH)
+  return {
+    generation: gen,
+    keyVersion,
+    salt,
+    requireSealed: true,
+    seal: (plain, subject) =>
+      sealSnapshotBlob(plain, subject, { generation: gen, keyVersion, iterations: options.iterations, salt }, deps),
+    open: (bytes, subject) => openSnapshotBlob(bytes, subject, { expectedGeneration: gen, requireSealed: true }, deps),
+  }
+}
+
+/**
+ * 接线层用的入口：把"注入密钥端口"变成"按代取会话"。
+ *
+ * `enabled=false`（没传 `options`）= 与接线前完全一样（明文、无缓存、无额外字段），
+ * 所以 `guard.ts` / `backup.ts` 里那些 `openIdbSnapshotStore()` 调用一行都不用改。
+ */
+export const createSnapshotCryptoWiring = (options?: SnapshotCryptoOptions): SnapshotCryptoWiring => {
+  if (options === undefined) {
+    return {
+      enabled: false,
+      session: async () => fail('no-key'),
+      forget: () => {},
+      stats: () => ({ derived: 0, hits: 0, entries: 0, sessions: 0 }),
+    }
+  }
+  const cache = options.kekCache ?? createSnapshotKekCache({ maxEntries: options.kekCacheEntries })
+  const deps: SnapshotCryptoDeps = { store: options.store, crypto: options.crypto, kekCache: cache }
+  const sessions = new Map<string, { generation: number; ready: Promise<SnapshotSealSession> }>()
+  return {
+    enabled: true,
+    session: async (scope, generation) => {
+      const hit = sessions.get(scope)
+      if (hit !== undefined && hit.generation === generation) {
+        return hit.ready
+      }
+      if (sessions.size >= MAX_SEAL_SESSIONS) {
+        const oldest = sessions.keys().next()
+        if (oldest.done !== true) {
+          sessions.delete(oldest.value)
+        }
+      }
+      const ready = createSnapshotSealSession(generation, deps, {
+        keyVersion: options.keyVersion,
+        iterations: options.iterations,
+      })
+      sessions.set(scope, { generation, ready })
+      try {
+        return await ready
+      } catch (err) {
+        sessions.delete(scope) // 建会话失败（密钥环读不出来）不留在表里，下次重试
+        throw err
+      }
+    },
+    forget: (scope) => {
+      sessions.delete(scope)
+    },
+    stats: () => ({ ...cache.stats(), sessions: sessions.size }),
+  }
+}
+
+// ───────────────────────── manifest 的密封 / 认证（接线层共用） ─────────────────────────
+
+/**
+ * manifest 也过同一个信封：序列化口径与 `manifestSha256` 完全一致（`canonicalBytes`），
+ * subject 用 {@link SNAPSHOT_MANIFEST_SUBJECT}，代数是 AAD 的一部分。
+ *
+ * 于是 B13 的"改完 manifest 再重算 `manifestSha256`"在认证处失败 —— 摘要不再是唯一防线。
+ * 未配置密钥时返回的是**明文 canonical 字节**（接线层据此决定要不要落密封副本）。
+ */
+export const sealSnapshotManifest = (manifest: SnapshotManifest, session: SnapshotSealSession): Promise<Uint8Array> =>
+  session.seal(canonicalBytes(manifest), SNAPSHOT_MANIFEST_SUBJECT)
+
+/**
+ * 认证并解出 manifest。`expected` 给出时还要求**与记录里的明文副本逐字节相同**
+ * （明文副本是既有消费者 restoreList / verifySnapshot 读的字段；它被改过就整代不可信）。
+ */
+export const openSnapshotManifest = async (
+  sealed: Uint8Array,
+  session: SnapshotSealSession,
+  expected?: SnapshotManifest
+): Promise<SnapshotManifest> => {
+  const plain = await session.open(sealed, SNAPSHOT_MANIFEST_SUBJECT)
+  const manifest = snapshotManifestFromBytes(plain)
+  if (expected !== undefined && !sameBytes(canonicalBytes(expected), plain)) {
+    return fail('wrong-key-or-corrupt')
+  }
+  return manifest
+}
+
+/** 严格解码 canonical JSON：非法 UTF-8 / 非 JSON / 非普通对象一律 `wrong-key-or-corrupt`，不静默修补。 */
+export const snapshotManifestFromBytes = (bytes: Uint8Array): SnapshotManifest => {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(decodeUtf8(bytes))
+  } catch {
+    return fail('wrong-key-or-corrupt')
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return fail('wrong-key-or-corrupt')
+  }
+  return parsed as SnapshotManifest
+}
+
+const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => {
+  if (a.length !== b.length) {
+    return false
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) {
+      return false
+    }
+  }
+  return true
 }
 
 /** 仅按魔数判断（不校验其余结构）。 */
