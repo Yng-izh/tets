@@ -16,8 +16,7 @@
  *   · 两条回车来源（`onKeyPress` 的 Enter / `onSubmitEditing`）都汇到同一个 `onSubmit`，
  *     重复触发由状态机挡（第二次会因为「正在生成」被拒），不会重复发送。
  */
-import type { ComponentType, ReactNode } from 'react'
-import type { StyleProp, Style } from 'react-native'
+import type { ComponentProps, ComponentType, ReactNode } from 'react'
 import { StyleSheet, TextInput, View } from 'react-native'
 
 import { AppText, Button, TEST_IDS, useTokens } from '@jingluo/ui-native'
@@ -26,28 +25,22 @@ import { isSubmitKey } from './imeGuard.js'
 import type { ComposerBlockedReason } from './chatScreenModel.js'
 
 /**
- * 组合态输入框的最小 props 面。
+ * 组合态输入框的 props 面。
  *
- * 为什么需要 cast：`react-native` 目前用的是 `packages/ui-native/src/types/react-native.d.ts`
- * 这份最小声明（W8-18，属 W11-05 的范围），它没有 `onCompositionStart/End`。
- * 本 WP 不改别人的声明文件，所以在这里做**一次**受控断言，把两个组合事件透传下去；
- * 装上真 RN 后应删掉这个 cast（届时官方类型自带这两个 props）。
+ * 为什么不删这层 cast（W11-09 类型收口时复核）：`react-native` 现在解析到的是真 RN 0.88.1 的
+ * `types_generated`（假桩 `packages/ui-native/src/types/react-native.d.ts` 已删），但官方
+ * `TextInputProps` 里**仍然没有** `onCompositionStart/onCompositionEnd`
+ * （`Libraries/Components/TextInput/TextInput.flow.d.ts` 全文无这两个 key）——
+ * 这两个 prop 只能靠一次受控断言透传；平台不给这两个事件时它们不会被回调。
+ *
+ * 但**不再手抄一份 props**：直接 `ComponentProps<typeof TextInput>` 取官方全量类型，只 ADD
+ * 两个组合事件。W11-06 的手抄版本把 `style` 写成 `StyleProp<ViewStyle>`，而真 RN 的
+ * `TextInputBaseProps.style` 是 `TextStyleProp`（= `StyleProp<TextStyle>`，见同上文件 734 行），
+ * `color` / 字号因此被判红 —— 那是手抄口径错，不是 RN 的类型。手抄面永远会漂，改成取官方类型。
  */
-type CompositionTextInputProps = {
-  readonly value: string
-  readonly onChangeText: (text: string) => void
-  readonly onKeyPress: (event: { nativeEvent: { key: string } }) => void
-  readonly onSubmitEditing: () => void
+type CompositionTextInputProps = ComponentProps<typeof TextInput> & {
   readonly onCompositionStart: () => void
   readonly onCompositionEnd: () => void
-  readonly placeholder: string
-  readonly maxLength: number
-  readonly multiline: boolean
-  readonly blurOnSubmit: boolean
-  readonly style: StyleProp<Style>
-  readonly testID: string
-  readonly placeholderTextColor: string
-  readonly editable: boolean
 }
 
 const CompositionTextInput = TextInput as unknown as ComponentType<CompositionTextInputProps>
@@ -105,7 +98,7 @@ export function ChatComposer(props: ChatComposerProps): ReactNode {
         placeholderTextColor={tokens.color.textMuted}
         maxLength={props.maxLength}
         multiline
-        blurOnSubmit={false}
+        submitBehavior="submit"
         editable={props.blockedReason !== 'assembly-missing'}
         style={[
           styles.input,

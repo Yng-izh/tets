@@ -15,7 +15,7 @@ import type { ReactElement, ReactNode } from 'react'
 import { useEffect, useRef } from 'react'
 import { KeyboardAvoidingView, Platform, StyleSheet, View } from 'react-native'
 
-import { FlashList, type FlashListHandle } from '@shopify/flash-list'
+import { FlashList, type FlashListRef } from '@shopify/flash-list'
 import { AppText, Button, EmptyState, ErrorState, MessageBubble, TEST_IDS, useTokens } from '@jingluo/ui-native'
 
 import { BranchSwitcher } from './BranchSwitcher.js'
@@ -104,7 +104,7 @@ export function ChatWorkbench(props: ChatWorkbenchProps): ReactNode {
   const tokens = useTokens()
   const view = props.view
   const labels = props.labels
-  const listRef = useRef<FlashListHandle | null>(null)
+  const listRef = useRef<FlashListRef<MessageItemView> | null>(null)
   const pinned = view.scroll.pinnedToBottom
   const messageCount = view.messages.length
 
@@ -209,8 +209,10 @@ export function ChatWorkbench(props: ChatWorkbenchProps): ReactNode {
           keyExtractor={(item: MessageItemView) => item.id}
           renderItem={renderItem}
           extraData={view}
-          // 上滑后不再让新内容顶走视野（与 ViewModel 的锚点判定同一口径）
-          maintainVisibleContentPosition={pinned ? null : { minIndexForVisible: 0 }}
+          // 上滑后不再让新内容顶走视野（与 ViewModel 的锚点判定同一口径）。
+          // FlashList v2 这颗开关叫 `disabled`（2.3.3 `dist/FlashListProps.d.ts:292`），不是 RN FlatList 的
+          // `minIndexForVisible`；不传即默认开启（保住锚点），所以「用户没上滑」那一支交给 undefined。
+          maintainVisibleContentPosition={pinned ? { disabled: true } : undefined}
           ListEmptyComponent={
             view.empty ? <EmptyState testID={CHAT_WORKBENCH_IDS.emptyState} title={labels.empty} description={labels.emptyHint} /> : null
           }
