@@ -8,7 +8,7 @@
 | 项目 | 值 |
 | --- | --- |
 | 兼容基线 | Android WebView **83**（Chromium 83.0.4103.106，Android 11 出厂镜像） |
-| 扫描范围 | `src/**` 共 **265** 个文件（**162** `.ts` / 56 `.tsx` / 45 `.css` / 1 `.html` / 1 `.md`） |
+| 扫描范围 | `src/**` 共 **288** 个文件（**185** `.ts` / 56 `.tsx` / 45 `.css` / 1 `.html` / 1 `.md`） |
 | 真值来源 | `scripts/check-bundle-syntax.mjs` 的 `LEGACY_RUNTIME_APIS`、`scripts/compat/matrix-scan.mjs` 的 `RUNTIME_APIS` / `LEGACY_POLYFILLED`、`src/polyfills/legacy.ts`；本单**没有**新建第四份清单 |
 
 ## 一、按类别的命中总数
@@ -16,11 +16,11 @@
 | 类别 | 含义 | 命中数 |
 | --- | --- | --- |
 | **类别 1 / 依赖入口 polyfill**（`entry-polyfill`） | 首次支持 > 83，但 `src/polyfills/legacy.ts` 会补齐（靠 `src/main.tsx` 的第一条 import 生效） | **31** |
-| **基线内**（`baseline`） | 首次支持 ≤ 83，WebView 83 原生自带 | **22** |
+| **基线内**（`baseline`） | 首次支持 ≤ 83，WebView 83 原生自带 | **23** |
 | **真漏洞**（`uncovered`） | 首次支持 > 83 且没有任何兜底 | **0** |
-| 合计 | | **53** |
+| 合计 | | **54** |
 
-类别 1 命中总数 **53 处**：31 处依赖入口 polyfill、22 处落在基线内、**0 处裸调用无兜底**。
+类别 1 命中总数 **54 处**：31 处依赖入口 polyfill、23 处落在基线内、**0 处裸调用无兜底**。
 
 > 文件数 +2 是 #306 新增 `src/services/diagnostics/fields.ts` 与 `timing.ts` 两个源文件；**命中总数仍是 51**（两文件里没有类别 1 命中），§二 的 `文件:行` 已按位移后的行号重算。
 
@@ -34,7 +34,7 @@
 2. 兜底本身规矩：幂等（重复 install 方法引用不变）、不覆盖原生实现（新版内核等于什么都没做）、无第三方依赖、只用 ≤ ES2020 语法（自己不能被降级目标反噬）；
 3. **缺口**：这条「必须第一个 import」的顺序约束目前只靠注释和单测，没有构建期门禁（产物里若 legacy chunk 被排到调用方之后就会重演 #39 的 beta.8 白屏）。构建期校验归 `scripts/check-capabilities.mjs`（另一条 lane 的工作），本条只记录缺口，不在本单实现。
 
-## 二、逐条命中（53 处）
+## 二、逐条命中（54 处）
 
 | 文件:行 | 假设内容 | 类别 | 风险(高/中/低) | 处置(已有兜底/需探测/需动态验证/拆单) |
 | --- | --- | --- | --- | --- |
@@ -52,7 +52,7 @@
 | `src/services/api/openaiAdapter.ts:98` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/api/openaiAdapter.ts:354` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/appUpdate.ts:63` | `crypto.randomUUID` 存在（Chromium 92） | 1 | 中 | 已有兜底 |
-| `src/services/chat/backup.ts:72` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
+| `src/services/chat/backup.ts:73` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
 | `src/services/chat/db.ts:50` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/chat/db.ts:330` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/chat/history/toArchive.ts:61` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
@@ -62,24 +62,25 @@
 | `src/services/chat/history/toLocal.ts:214` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/chat/history/toLocal.ts:291` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/chat/history/urlImport.ts:1279` | `crypto.randomUUID` 存在（Chromium 92） | 1 | 中 | 已有兜底 |
+| `src/services/chat/protection/mergeGuard.ts:31` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/pure/chatPlans.ts:99` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
+| `src/services/chat/pure/chatPlans.ts:171` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
+| `src/services/chat/pure/chatPlans.ts:172` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
+| `src/services/chat/pureSessions.ts:38` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
 | `src/services/chat/reply.ts:35` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/chat/reply.ts:164` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/chat/reply.ts:243` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/chat/reply.ts:263` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
-| `src/services/chat/pureSessions.ts:38` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
 | `src/services/chat/store.ts:152` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
 | `src/services/chat/store.ts:157` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/services/chat/store.ts:303` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/services/chat/store.ts:323` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/services/chat/store.ts:570` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
-| `src/services/chat/store.ts:977` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
-| `src/services/chat/store.ts:1072` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
-| `src/services/chat/store.ts:1073` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
-| `src/services/chat/store.ts:1206` | `Promise.allSettled` 存在（Chromium 76，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/store.ts:244` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
+| `src/services/chat/store.ts:264` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
+| `src/services/chat/store.ts:504` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
+| `src/services/chat/store.ts:1034` | `Promise.allSettled` 存在（Chromium 76，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/chat/view.ts:167` | `String.prototype.trimEnd` 存在（Chromium 66，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/chat/view.ts:269` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
 | `src/services/chat/view.ts:275` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/services/chat/view.ts:392` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
+| `src/services/chat/view.ts:396` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
 | `src/services/diagnostics/collector.ts:321` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
 | `src/services/diagnostics/collector.ts:547` | `crypto.randomUUID` 存在（Chromium 92） | 1 | 中 | 已有兜底 |
 | `src/services/diagnostics/shared.ts:25` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
@@ -98,7 +99,7 @@
 
 | API | 首次支持 | 命中 | 涉及文件 | 判定 | 已兜底 |
 | --- | --- | --- | --- | --- | --- |
-| `Array.prototype.flatMap` | 69 | 15 | 8 | `baseline` | 否 |
+| `Array.prototype.flatMap` | 69 | 16 | 9 | `baseline` | 否 |
 | `Object.hasOwn` | 93 | 14 | 7 | `entry-polyfill` | 是 |
 | `Array.prototype.at / String.prototype.at` | 92 | 13 | 9 | `entry-polyfill` | 是 |
 | `crypto.randomUUID` | 92 | 4 | 4 | `entry-polyfill` | 是 |
@@ -205,3 +206,4 @@ node --test tests/unit/capabilities-docs-sync.test.mjs   # 文档与复算是否
 - 复核（2026-11-20 13:35，基准 `b34ffb4`，本单 #301 分支 `feat/log-spec-301`，reason 字典常量化 + 白名单补漏）：新增 1 个 `.ts` 源文件（`src/services/diagnostics/reasons.ts`：47 条 `reason` 的封闭取值域、默认可重试性表与历史取值清单），扫描范围 262 → **263** 个文件、`.ts` 159 → **160** 个。新文件只用 `Object.values` / `Set` / `Number.isFinite`，**没有任何一条本表里的 API**（`Object.values` 首次支持 Chromium 54，低于基线 83），**命中总数仍是 51 处**，分类分布（31 / 20 / 0）与按 API 分项（3 / 14 / 14 / 13 / 4 / 2 / 1）未变。§二 的 `文件:行` 因顶部新增 import / 注释下移：`src/services/chat/store.ts` `:151/:156/:302/:322/:568/:975/:1070/:1071/:1204` → **`:152/:157/:303/:323/:570/:977/:1072/:1073/:1206`**，`src/services/chat/history/urlImport.ts` `:1273` → **`:1279`**；命中内容与判定一处未变。
 
 - 复核（2026-11-27，P2-5 分支 `refactor/p2-5`，会话分组纯函数抽出）：新增 2 个 `.ts` 源文件（`src/services/chat/pureSessions.ts`、`src/services/chat/sessionRepository.ts`，后者只有类型、无任何 API 命中），扫描范围 263 → **265** 个文件、`.ts` 160 → **162**。`Array.prototype.at` 那一处随分组逻辑从 `sessionGroups.ts:25` 搬到 `pureSessions.ts:38`，**命中总数仍是 52**，分类分布（31 / 21 / 0）与按 API 分项均未变。
+- 复核（2026-11-27，C6-fix，P2 统一复审 §8-5）：P2-3/P2-5/P2-7 之后文档与代码已漂移，本次按 `tests/unit/capabilities-docs-sync.test.mjs` 的口径（`src/**` 去 vendored，`auditApiAssumptions` 实跑）重算：扫描范围 265 → **288** 个文件（`.ts` 162 → **185**），命中总数 53 → **54**（基线内 22 → **23**，`Array.prototype.flatMap` 15 → **16** 处、8 → **9** 个文件，新增 `src/services/chat/protection/mergeGuard.ts:31`；入口 polyfill 31、真漏洞 0 不变），§二 逐条命中表由实跑的命中清单整表重生成（`pure/chatPlans.ts` 三处 `.at`、`store.ts` 与 `view.ts`、`backup.ts` 的行号位移）。
