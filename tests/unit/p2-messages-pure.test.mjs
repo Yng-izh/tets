@@ -41,6 +41,51 @@ const scanImports = (source) => {
   return found
 }
 
+/**
+ * 去注释 + 去字符串内容（保留引号），供平台全局匹配用：注释/字符串里提到 Date 不算违规。
+ * 模板字符串只抹掉文本部分，`${...}` 里的表达式保留（其中的 Date.now() 仍要被抓到）。
+ */
+const stripCode = (source) => {
+  let out = ''
+  const modes = ['code'] // 栈：code | tpl | brace（模板 ${ } 内的 code，遇 } 回到 tpl）
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i]
+    const next = source[i + 1]
+    const mode = modes[modes.length - 1]
+    if (mode === 'tpl') {
+      if (ch === '\\') i += 1
+      else if (ch === '`') (modes.pop(), (out += ch))
+      else if (ch === '$' && next === '{') (modes.push('brace'), (out += '${'), (i += 1))
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      const end = source.indexOf('*/', i + 2)
+      i = end === -1 ? source.length : end + 1
+    } else if (ch === '/' && next === '/') {
+      while (i < source.length && source[i] !== '\n') i += 1
+      out += '\n'
+    } else if (ch === '"' || ch === "'") {
+      out += ch
+      for (i += 1; i < source.length && source[i] !== ch && source[i] !== '\n'; i += 1) if (source[i] === '\\') i += 1
+      out += ch
+    } else if (ch === '`') {
+      modes.push('tpl')
+      out += ch
+    } else {
+      if (mode === 'brace' && ch === '{') modes.push('brace')
+      if (mode === 'brace' && ch === '}') modes.pop()
+      out += ch
+    }
+  }
+  return out
+}
+
+// 平台全局黑名单；匹配时 globalThis. / self. / window. 前缀同样命中
+const GLOBALS = [
+  'window', 'document', 'localStorage', 'sessionStorage', 'indexedDB', 'navigator', 'Capacitor',
+  'Date', 'performance', 'crypto', 'Math.random', 'fetch', 'console', 'setTimeout', 'setInterval', 'setImmediate',
+]
+
 /** 违规清单：非 ./types.js 的依赖、非 type-only 的 import、平台全局 */
 const violations = (source) => {
   const out = []
@@ -51,9 +96,10 @@ const violations = (source) => {
       out.push(`runtime-import:${imp.spec}`)
     }
   }
-  const stripped = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
-  for (const name of ['window', 'document', 'localStorage', 'sessionStorage', 'indexedDB', 'navigator', 'Capacitor', 'Date.now', 'Math.random', 'fetch', 'console']) {
-    const re = new RegExp(`(^|[^\\w.$])${name.replace('.', '\\.')}(?![\\w$])`)
+  const stripped = stripCode(source)
+  for (const name of GLOBALS) {
+    // 行首/非标识符字符之后，或 globalThis. / self. / window. 前缀之后
+    const re = new RegExp(`(?:(?<![\\w$.])|(?<=\\b(?:globalThis|self|window)\\s*\\.\\s*))${name.replace('.', '\\.')}(?![\\w$])`)
     if (re.test(stripped)) {
       out.push(`global:${name}`)
     }
@@ -195,7 +241,27 @@ test('[5] 负向自证：扫描器与冻结检测确实能抓到违规', () => {
     ['runtime-import:./types.js']
   )
   assert.ok(violations("export const f = () => window.localStorage.getItem('a')\n").includes('global:window'))
-  assert.ok(violations('export const f = () => Date.now()\n').includes('global:Date.now'))
+  // 复审 F3 的 8 个漏检样本 + Date.now：每个都必须报出对应全局
+  const leaks = [
+    ['export const f = () => new Date()\n', 'global:Date'],
+    ['export const f = () => Date()\n', 'global:Date'],
+    ['export const f = () => Date.now()\n', 'global:Date'],
+    ['export const f = () => globalThis.Date.now()\n', 'global:Date'],
+    ['export const f = () => globalThis.window\n', 'global:window'],
+    ['export const f = () => self.document\n', 'global:document'],
+    ['export const f = () => performance.now()\n', 'global:performance'],
+    ['export const f = () => crypto.randomUUID()\n', 'global:crypto'],
+    ['export const f = () => setTimeout(() => 1, 0)\n', 'global:setTimeout'],
+    ['export const f = () => setInterval(g, 1)\n', 'global:setInterval'],
+    ['export const f = () => setImmediate(g)\n', 'global:setImmediate'],
+    ['export const f = () => `${Date.now()}`\n', 'global:Date'],
+  ]
+  for (const [code, expected] of leaks) {
+    assert.ok(violations(code).includes(expected), `应抓到 ${expected}：${code.trim()}`)
+  }
+  // 去注释/去字符串：这些不算违规，也不能误报
+  assert.deepEqual(violations("// Date.now() performance\nconst a = 'new Date() setTimeout'\nconst b = `crypto`\nconst c = x.Date + obj.performance + createdAt\n"), [])
+  assert.deepEqual(violations('/* globalThis.window */ export const d = updatedAt + mydate\n'), [])
   assert.ok(scanImports("const m = await import('./store.js')\n").some((i) => i.kind === 'dynamic'))
   // 注释里提到 store / window 不算违规
   assert.deepEqual(violations("// store 与 window 只是注释\nimport type { A } from './types.js'\n"), [])

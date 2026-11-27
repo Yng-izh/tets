@@ -183,9 +183,12 @@ const closureOf = (entries) => {
 
 const rel = (file) => path.relative(root, file).split(path.sep).join('/')
 
-const pureFiles = fs.existsSync(pureDir)
-  ? walk(pureDir).filter((file) => /\.(ts|tsx|js|mjs)$/.test(file))
-  : []
+// pureMessages.ts 不在 pure/ 下（P2-4 切片），单列并入扫描，作为 p2-messages-pure 之外的第二道守卫
+const extraPureFiles = [path.join(root, 'src/services/chat/pureMessages.ts')]
+const pureFiles = [
+  ...(fs.existsSync(pureDir) ? walk(pureDir).filter((file) => /\.(ts|tsx|js|mjs)$/.test(file)) : []),
+  ...extraPureFiles.filter((file) => fs.existsSync(file)),
+]
 
 test('[0] pure/ 目录存在且非空（防止守卫扫空目录后空转通过）', () => {
   assert.ok(
