@@ -1,0 +1,439 @@
+/**
+ * 原生（Expo `expo-file-system`，SDK 52+ 的 File / Directory API）文件端口的真实现：
+ * 归档的导入 / 导出走**分块流式拷贝**，绝不把整个 zip 读进内存。
+ *
+ * 为什么不能只实现 `FilePort.readBytes`：那个方法的返回值就是 `Uint8Array`，天生要求整份在内存里。
+ * 归档动辄几十上百 MB（`LIMITS.importMaxBytes` 默认 200MB），用它搬 zip 只会在低端机上 OOM。
+ * 所以本文件在 `FilePort` 之上补三个归档专用方法（{@link NativeArchiveFilePort}）：
+ *
+ *   copyStreamed(sourceUri, targetPath)   任意 uri → 沙盒逻辑路径，按 `chunkBytes` 分块
+ *   importArchive(sourceUri, targetPath)  SAF / 分享进来的内容 → 沙盒（同上，语义命名）
+ *   exportArchive(logicalPath, options)   沙盒 → 缓存副本 → **注入的分享端口**（不 import expo-sharing）
+ *
+ * 三条硬约束：
+ *
+ * 1. **分块读写**：`File.open()` 拿句柄，`readBytes(chunkBytes)` → `writeBytes` 循环；
+ *    峰值内存 ≈ 一个块（默认 256KiB），与文件大小无关。分块次数进 `onProgress`，可被单测断言。
+ * 2. **分享出口可替换**：`expo-sharing` / SAF 不在这里直接调，走注入的 {@link NativeSharePort}。
+ *    没注入 → `exportArchive` 抛 `unavailable`，**不**返回一个「已导出」的假结果。
+ * 3. **失败关闭**：空间不足 / 权限拒绝 / 路径不存在一律抛 `FilePortError`（kind 沿用
+ *    `services/platform/filePort.ts` 的四档）；空间不足单独给 {@link FilePortNoSpaceError}
+ *    （kind 仍是 `unavailable`，不新增对外 kind）。
+ *
+ * 逻辑路径规则、`remove` 幂等、`list` 段边界等语义**不在这里重写**：直接用
+ * `services/platform/filePort.ts` 的 `normalizeLogicalPath` / `assertBytes` / `classifyFileFault`。
+ *
+ * 依赖注入：`expo-file-system` 的模块与分享端口都从构造参数进来，单测注入替身即可；
+ * `expo-file-system` 的 import **只在本文件出现一处**。
+ *
+ * 真机 / 模拟器验证：**NOT_RUN**（见 W11-03-REPORT.md）。
+ */
+import * as ExpoFileSystem from 'expo-file-system'
+
+import {
+  FilePortError,
+  assertBytes,
+  classifyFileFault,
+  normalizeLogicalPath,
+} from '../../../services/platform/filePort.js'
+import type { FilePort } from '../../../services/platform/filePort.js'
+
+/** 默认单块字节数：256KiB（峰值内存约为它的两倍：读缓冲 + 写缓冲） */
+export const DEFAULT_COPY_CHUNK_BYTES = 256 * 1024
+
+export type NativeFileHandle = {
+  /** 读写偏移；写入前由调用方显式赋值（追加写不靠「当前位置」隐式推进） */
+  offset: number
+  /** 最多读 length 字节；到文件末尾返回空数组 */
+  readBytes(length: number): Uint8Array | Promise<Uint8Array>
+  /** 从当前 offset 写入 */
+  writeBytes(bytes: Uint8Array): void | Promise<void>
+  close(): void
+}
+
+export type NativeFileEntry = {
+  readonly uri: string
+  readonly name: string
+  exists: boolean
+  readonly size: number
+  /** 整份读出（大文件禁止走这条，用句柄分块） */
+  bytes(): Uint8Array
+  /** 整份写入 */
+  write(content: string | Uint8Array): void
+  open(): NativeFileHandle
+  delete(): void
+}
+
+/**
+ * 目录列表里的一项。目录与文件的区分用**鸭子类型**（目录有 `list`），
+ * 不用 `instanceof` —— 注入的替身与真包不是同一个类构造器。
+ */
+export type NativeDirectoryChild = {
+  readonly uri: string
+  readonly name: string
+  /** 目录才有；文件缺省 */
+  list?: () => NativeDirectoryChild[]
+}
+
+export type NativeDirectoryEntry = NativeDirectoryChild & {
+  exists: boolean
+  create(options?: { intermediates?: boolean; idempotent?: boolean }): void
+  list(): NativeDirectoryChild[]
+}
+
+/** 注入点：`expo-file-system` 的模块形状（只写本端口用到的成员） */
+export type NativeFileSystemModule = {
+  File: new (uri: string) => NativeFileEntry
+  Directory: new (uri: string) => NativeDirectoryEntry
+  Paths: { document: string; cache: string }
+}
+
+/** 注入点：分享 / SAF 出口（`expo-sharing` 由组合根注入，端口层不认识它） */
+export type NativeSharePayload = {
+  uri: string
+  mimeType: string
+  dialogTitle?: string
+}
+
+export type NativeSharePort = {
+  /** 真的交出去了返回 true；宿主拒绝 / 不可用返回 false（端口会把它转成抛错） */
+  share(payload: NativeSharePayload): Promise<boolean>
+}
+
+export type NativeFilePortOptions = {
+  /** 缺省用真 `expo-file-system`；`null` = 宿主没有这个能力（每次调用都抛 unavailable） */
+  module?: NativeFileSystemModule | null
+  /** 沙盒根；缺省取 `module.Paths.document` */
+  baseUri?: string
+  /** 分享出口；不注入则 `exportArchive` 抛 unavailable */
+  share?: NativeSharePort
+  /** 默认分块大小，可被单次调用的 `chunkBytes` 覆盖 */
+  chunkBytes?: number
+}
+
+export type CopyProgress = {
+  copiedBytes: number
+  totalBytes: number
+  /** 已完成的块数（证明是分块搬的，不是一次性整份读） */
+  chunks: number
+}
+
+export type CopyOptions = {
+  chunkBytes?: number
+  onProgress?: (progress: CopyProgress) => void
+}
+
+export type CopyResult = {
+  copiedBytes: number
+  totalBytes: number
+  chunks: number
+}
+
+export type ArchiveExportOptions = CopyOptions & {
+  mimeType?: string
+  dialogTitle?: string
+  /** 缓存副本的文件名；缺省用源文件名 */
+  fileName?: string
+}
+
+export type ArchiveExportResult = CopyResult & {
+  /** 交给分享端口的缓存副本 uri */
+  uri: string
+}
+
+/** 文件端口的原生实现：`FilePort` + 归档流式三件套 */
+export type NativeArchiveFilePort = FilePort & {
+  copyStreamed(
+    sourceUri: string,
+    targetPath: string,
+    options?: CopyOptions
+  ): Promise<CopyResult>
+  importArchive(
+    sourceUri: string,
+    targetPath: string,
+    options?: CopyOptions
+  ): Promise<CopyResult>
+  exportArchive(path: string, options?: ArchiveExportOptions): Promise<ArchiveExportResult>
+}
+
+/**
+ * 空间不足。kind 仍是 `unavailable`（沿用端口既有四档，不新增 kind）：
+ * 对调用方来说「这块介质现在写不进去」，与介质不可用是同一档处置（降级 / 提示清理空间），
+ * 但类型上区分开，避免上层把「磁盘满」当成「Keystore 式不可用」而永久放弃写入。
+ */
+export class FilePortNoSpaceError extends FilePortError {
+  /** 出问题的逻辑路径 / uri（给人看的定位信息） */
+  readonly target: string
+
+  constructor(target: string, cause?: unknown) {
+    super('unavailable', `no space left on device while writing ${target}`, cause)
+    this.name = 'FilePortNoSpaceError'
+    this.target = target
+  }
+}
+
+const NO_SPACE = /(?:ENOSPC|no space left|not enough space|insufficient (?:storage|space)|disk is full|disk full)/i
+const DENIED = /(?:EACCES|EPERM|permission denied|not authorized|operation not permitted)/i
+const MISSING = /(?:ENOENT|does not exist|no such file|not found)/i
+
+/** 底层异常归类：空间 → 权限 → 不存在，其余交给端口既有的 `classifyFileFault` */
+const classifyNativeFault = (error: unknown, target: string): FilePortError => {
+  if (error instanceof FilePortError) {
+    return error
+  }
+  const message =
+    error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+  if (NO_SPACE.test(message)) {
+    return new FilePortNoSpaceError(target, error)
+  }
+  if (DENIED.test(message)) {
+    return new FilePortError('denied', `file access denied: ${target}`, error)
+  }
+  if (MISSING.test(message)) {
+    return new FilePortError('not_found', `no such file: ${target}`, error)
+  }
+  return classifyFileFault(error)
+}
+
+const trimTrailing = (uri: string): string => uri.replace(/\/+$/, '')
+
+const assertChunkBytes = (value: unknown, label: string): number => {
+  if (!Number.isInteger(value) || (value as number) < 1) {
+    throw new TypeError(`${label} must be a positive integer, got ${String(value)}`)
+  }
+  return value as number
+}
+
+const defaultModule = ExpoFileSystem as unknown as NativeFileSystemModule
+
+export const createNativeFilePort = (
+  options: NativeFilePortOptions = {}
+): NativeArchiveFilePort => {
+  const native = options.module === undefined ? defaultModule : options.module
+  const defaultChunkBytes = assertChunkBytes(
+    options.chunkBytes ?? DEFAULT_COPY_CHUNK_BYTES,
+    'chunkBytes'
+  )
+  const share = options.share
+
+  const requireModule = (): NativeFileSystemModule => {
+    if (native === null) {
+      throw new FilePortError('unavailable', 'expo-file-system module is not installed')
+    }
+    return native
+  }
+
+  const base = (): string => trimTrailing(options.baseUri ?? requireModule().Paths.document)
+  const uriOf = (logical: string): string => `${base()}/${logical}`
+  const logicalOf = (uri: string): string => {
+    const root = `${base()}/`
+    return uri.startsWith(root) ? uri.slice(root.length) : uri
+  }
+
+  const fileAt = (logical: string): NativeFileEntry => {
+    const mod = requireModule()
+    return new mod.File(uriOf(logical))
+  }
+
+  const dirAt = (relative: string): NativeDirectoryEntry => {
+    const mod = requireModule()
+    return new mod.Directory(relative === '' ? base() : `${base()}/${relative}`)
+  }
+
+  /** 目标父目录不存在就建（`intermediates`：一次建多层） */
+  const ensureParentUri = (mod: NativeFileSystemModule, targetUri: string): void => {
+    const slash = targetUri.lastIndexOf('/')
+    if (slash <= 0) {
+      return
+    }
+    const dir = new mod.Directory(targetUri.slice(0, slash))
+    if (!dir.exists) {
+      dir.create({ intermediates: true, idempotent: true })
+    }
+  }
+
+  const closeQuietly = (handle: NativeFileHandle): void => {
+    try {
+      handle.close()
+    } catch (error) {
+      // 关闭失败不该掩盖拷贝结论（真正的失败在读写那一步已经抛过了）
+      void error
+    }
+  }
+
+  const run = async <T>(target: string, task: () => Promise<T> | T): Promise<T> => {
+    try {
+      return await task()
+    } catch (error) {
+      throw classifyNativeFault(error, target)
+    }
+  }
+
+  /** 分块拷贝的核心：只在这一处碰句柄，峰值内存 = 一个块 */
+  const copyToUri = async (
+    sourceUri: string,
+    targetUri: string,
+    copyOptions: CopyOptions
+  ): Promise<CopyResult> =>
+    run(targetUri, async () => {
+      const mod = requireModule()
+      const chunkBytes = assertChunkBytes(copyOptions.chunkBytes ?? defaultChunkBytes, 'chunkBytes')
+      const onProgress = copyOptions.onProgress
+      const source = new mod.File(sourceUri)
+      if (!source.exists) {
+        throw new FilePortError('not_found', `no such file: ${sourceUri}`)
+      }
+      const totalBytes = source.size
+      ensureParentUri(mod, targetUri)
+      const target = new mod.File(targetUri)
+      if (target.exists) {
+        // 覆盖写：先删掉旧文件，否则旧内容的尾巴会留在新文件后面
+        target.delete()
+      }
+      const input = source.open()
+      const output = target.open()
+      let copiedBytes = 0
+      let chunks = 0
+      try {
+        for (;;) {
+          const piece = await input.readBytes(chunkBytes)
+          const bytes = piece instanceof Uint8Array ? piece : new Uint8Array(0)
+          if (bytes.length === 0) {
+            break
+          }
+          output.offset = copiedBytes
+          await output.writeBytes(bytes)
+          copiedBytes += bytes.length
+          chunks += 1
+          if (onProgress !== undefined) {
+            onProgress({ copiedBytes, totalBytes, chunks })
+          }
+          if (totalBytes > 0 && copiedBytes >= totalBytes) {
+            // 源大小是已知的：到量就停，避免宿主 readBytes 不返回空导致死循环
+            break
+          }
+        }
+      } finally {
+        closeQuietly(input)
+        closeQuietly(output)
+      }
+      return { copiedBytes, totalBytes, chunks }
+    })
+
+  const collectFrom = (dir: NativeDirectoryChild, out: string[]): void => {
+    // 必须按方法调用（`dir.list()`）：注入的目录对象可能是类实例，解构出来的函数拿不到 this
+    if (typeof dir.list !== 'function') {
+      out.push(logicalOf(dir.uri))
+      return
+    }
+    for (const child of dir.list()) {
+      collectFrom(child, out)
+    }
+  }
+
+  return {
+    async readBytes(path) {
+      const logical = normalizeLogicalPath(path)
+      return run(logical, () => {
+        const file = fileAt(logical)
+        if (!file.exists) {
+          throw new FilePortError('not_found', `no such file: ${logical}`)
+        }
+        const bytes = file.bytes()
+        if (!(bytes instanceof Uint8Array)) {
+          throw new FilePortError('corrupt', `file is corrupt: ${logical}`)
+        }
+        return bytes.slice()
+      })
+    },
+
+    async writeBytes(path, bytes) {
+      const logical = normalizeLogicalPath(path)
+      const copy = assertBytes(bytes).slice()
+      return run(logical, () => {
+        const mod = requireModule()
+        ensureParentUri(mod, uriOf(logical))
+        const file = new mod.File(uriOf(logical))
+        file.write(copy)
+      })
+    },
+
+    async exists(path) {
+      const logical = normalizeLogicalPath(path)
+      return run(logical, () => fileAt(logical).exists)
+    },
+
+    async remove(path) {
+      const logical = normalizeLogicalPath(path)
+      return run(logical, () => {
+        const file = fileAt(logical)
+        // 删不存在的文件视为成功（端口约定）
+        if (file.exists) {
+          file.delete()
+        }
+      })
+    },
+
+    async list(prefix) {
+      const dir = prefix === undefined || prefix === '' ? '' : normalizeLogicalPath(prefix)
+      return run(dir === '' ? 'list' : dir, () => {
+        const root = dirAt(dir)
+        if (!root.exists) {
+          return []
+        }
+        const out: string[] = []
+        collectFrom(root, out)
+        return out.sort()
+      })
+    },
+
+    async copyStreamed(sourceUri, targetPath, copyOptions = {}) {
+      const logical = normalizeLogicalPath(targetPath)
+      return copyToUri(sourceUri, uriOf(logical), copyOptions)
+    },
+
+    async importArchive(sourceUri, targetPath, copyOptions = {}) {
+      // 导入与 copyStreamed 是同一条流式路径；留一个归档语义的名字给接线层，读代码时不用猜方向
+      const logical = normalizeLogicalPath(targetPath)
+      return copyToUri(sourceUri, uriOf(logical), copyOptions)
+    },
+
+    async exportArchive(path, exportOptions = {}) {
+      const logical = normalizeLogicalPath(path)
+      return run(logical, async () => {
+        const mod = requireModule()
+        const file = new mod.File(uriOf(logical))
+        if (!file.exists) {
+          throw new FilePortError('not_found', `no such file: ${logical}`)
+        }
+        if (share === undefined) {
+          throw new FilePortError(
+            'unavailable',
+            'no share port injected (cannot hand the archive to SAF/sharing)'
+          )
+        }
+        // 导出的是缓存副本：沙盒原件保持不动，分享端拿到的是这份临时文件
+        const targetUri = `${trimTrailing(mod.Paths.cache)}/${exportOptions.fileName ?? file.name}`
+        const copied = await copyToUri(file.uri, targetUri, {
+          ...(exportOptions.chunkBytes === undefined ? {} : { chunkBytes: exportOptions.chunkBytes }),
+          ...(exportOptions.onProgress === undefined ? {} : { onProgress: exportOptions.onProgress }),
+        })
+        const delivered = await share.share({
+          uri: targetUri,
+          mimeType: exportOptions.mimeType ?? 'application/zip',
+          ...(exportOptions.dialogTitle === undefined
+            ? {}
+            : { dialogTitle: exportOptions.dialogTitle }),
+        })
+        if (!delivered) {
+          // 分享端口说没交出去：不能当成「已导出」
+          throw new FilePortError(
+            'unavailable',
+            'share port refused to deliver the archive (not treated as exported)'
+          )
+        }
+        return { uri: targetUri, ...copied }
+      })
+    },
+  }
+}
