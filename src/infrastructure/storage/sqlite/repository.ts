@@ -15,10 +15,25 @@
  * 载荷不自洽抛 `StorageIntegrityError`（不「跳过坏行继续用」，那会把损坏伪装成空数据）。
  */
 import type { RepositoryCapabilities } from '../../../services/chat/storage/capabilities.js'
+import {
+  requireIntegerTimestamp,
+  StorageIntegrityError,
+  withoutUndefined,
+} from '../../../services/chat/storage/integrity.js'
 import type { SessionRepositoryWithFiles, StoredFile } from '../../../services/chat/storage/sessionRepository.js'
 import type { Session, SessionSummary } from '../../../services/chat/types.js'
 import type { SqlParams, SqlRow, SqlValue, SqliteDriverPort, SqliteTransactionScope } from './driver.js'
 import { assertSupportedSchemaVersion, tableSchemaVersion } from './schema.js'
+
+/**
+ * 载荷不自洽（不是「查不到」）：payload 不是合法 JSON、块没有 type、时间戳不是整数……
+ * 这些只可能来自写坏的库或被别的东西改过的库，必须立刻停，不能当成空数据继续渲染。
+ *
+ * 类**定义**在 `services/chat/storage/integrity.ts`（W10-06）：Fake / IDB / SQLite 三方必须抛同一个类，
+ * 用例的 `error instanceof StorageIntegrityError` 才有意义（三方各抛各的类 = 三方不一致）。
+ * 这里再导出一次，是为了不改动既有 `sqlite/repository.ts` 的导入点。
+ */
+export { StorageIntegrityError }
 
 /**
  * SQLite 后端的能力声明。与 IDB 版逐字一致并非巧合：两者共用同一份合同套件，
@@ -30,17 +45,6 @@ export const SQLITE_SESSION_REPOSITORY_CAPABILITIES: RepositoryCapabilities = {
   revision: false,
   writeConflict: 'last-write-wins',
   summaryOrder: 'id-asc',
-}
-
-/**
- * 载荷不自洽（不是「查不到」）：payload 不是合法 JSON、块没有 type、附件 id 不是字符串……
- * 这些只可能来自写坏的库或被别的东西改过的库，必须立刻停，不能当成空数据继续渲染。
- */
-export class StorageIntegrityError extends Error {
-  constructor(detail: string) {
-    super(`存储内容不自洽：${detail}`)
-    this.name = 'StorageIntegrityError'
-  }
 }
 
 export type SqliteSessionRepositoryOptions = {
@@ -114,7 +118,30 @@ const parseJsonObject = (text: string, what: string): Record<string, unknown> =>
   return parsed as Record<string, unknown>
 }
 
-const jsonText = (value: unknown): string => JSON.stringify(value)
+/**
+ * payload 的写法只有这一处（W10-06 D1）：**先剥显式 `undefined` 键，再序列化**。
+ *
+ * 为什么不让「JSON.stringify 顺手丢掉 undefined」继续当唯一保障：三方统一口径的定义是
+ * 「显式 undefined 一律不落盘」，三个后端都得是同一个**显式**动作（Fake / IDB 走 structured clone，
+ * 本来会保留这个键）。把剥键放在序列化前面，口径就与后端用不用 JSON 文本无关了。
+ */
+const jsonText = (value: unknown): string => JSON.stringify(withoutUndefined(value))
+
+/**
+ * `pinned_at` 列的取值（W10-06 D3）：缺省 / null → NULL（未置顶）；数字 → 必须是非负整数。
+ * 以前是 `typeof x === 'number' ? x : null`，会让 `1_700_000_000_123.5` 悄悄落进 INTEGER 列
+ * （payload 里还是小数，具名列被截断，两处当场漂移），所以这里补上整型校验并失败关闭。
+ */
+const pinnedAtColumn = (value: unknown, what: string): number | null => {
+  if (value === undefined || value === null) {
+    return null
+  }
+  if (typeof value !== 'number') {
+    return null
+  }
+  return requireIntegerTimestamp(value, what)
+}
+
 
 /**
  * 消息的代理主键：`session_id + \u001f + id`。
@@ -304,7 +331,7 @@ export const createSqliteSessionRepository = (
         title,
         createdAt,
         updatedAt,
-        typeof pinnedAt === 'number' ? pinnedAt : null,
+        pinnedAtColumn(pinnedAt, 'sessions.pinnedAt'),
         typeof rootMessageId === 'string' ? rootMessageId : null,
         messageCount,
         sessionsVersion,
@@ -596,7 +623,7 @@ export const createSqliteSessionRepository = (
     await run(scope, 'UPDATE sessions SET payload = ?, title = ?, pinned_at = ? WHERE id = ?', [
       jsonText(envelope),
       title,
-      typeof pinnedAt === 'number' ? pinnedAt : null,
+      pinnedAtColumn(pinnedAt, `会话 ${sessionId} 的 pinnedAt`),
       sessionId,
     ])
   }
