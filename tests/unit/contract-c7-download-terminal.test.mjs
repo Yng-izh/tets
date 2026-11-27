@@ -45,6 +45,8 @@ const fakeBridge = (events, outcome) => {
   const state = { listeners: [], downloadCalls: 0 }
   return {
     state,
+    // W9-05：门禁委托 AppUpdatePort 之后，验签是下载的前置条件；假桥声明「验签通过」。
+    verifySignature: async () => true,
     addListener: async (_name, listener) => {
       state.listeners.push(listener)
       return { remove: async () => {} }
@@ -94,6 +96,7 @@ test('C7 取消 / 缺校验和 / 串台事件：都不许产生「可安装」�
   const seen = []
   let lateListener
   const cancellingBridge = {
+    verifySignature: async () => true,
     addListener: async (_name, listener) => {
       lateListener = listener
       return { remove: async () => {} }
@@ -133,6 +136,7 @@ test('C7 取消 / 缺校验和 / 串台事件：都不许产生「可安装」�
   const otherId = []
   const staleListeners = []
   const staleBridge = {
+    verifySignature: async () => true,
     addListener: async (_name, listener) => {
       staleListeners.push(listener)
       return { remove: async () => {} }

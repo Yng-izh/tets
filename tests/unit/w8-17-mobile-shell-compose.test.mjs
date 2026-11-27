@@ -20,6 +20,48 @@ installTsResolve()
 const { composeRoot, MOBILE_CAPABILITIES } = await loadTsModule('apps/mobile/src/shell/composeRoot.ts')
 const { runBootstrap, BOOT_PHASES } = await loadTsModule('apps/mobile/src/shell/bootstrap.ts')
 const bootModule = await loadTsModule('src/services/chat/storage/migration/boot.ts')
+// W9-05 起 composeRoot 还要装配平台端口组与 F01–F15 的端口分组；成员名照 featurePorts.ts 的真表生成，
+// 不在本文件里另抄一份清单（本文件不调用这些端口，只要求「齐全」）。
+const { FEATURE_PORT_REQUIREMENTS } = await loadTsModule('apps/mobile/src/shell/featurePorts.ts')
+
+const stubMembers = (names) =>
+  Object.fromEntries(
+    names.map((name) => [
+      name,
+      () => {
+        throw new Error(`${name} 不在 w8-17 用例范围`)
+      },
+    ]),
+  )
+
+const fakeAdapters = () => {
+  const capability = () => ({ status: 'available', reason: 'supported', detail: '' })
+  const out = (name) => () => {
+    throw new Error(`${name} 不在 w8-17 用例范围`)
+  }
+  return {
+    lifecycle: { capability, snapshot: out('lifecycle.snapshot'), subscribe: out('lifecycle.subscribe') },
+    clipboardAudio: {
+      capability: () => ({ clipboard: capability(), audio: capability() }),
+      writeText: out('clipboard.writeText'),
+      readText: out('clipboard.readText'),
+      playCue: out('clipboard.playCue'),
+    },
+    checkout: { capability, openPayPage: out('checkout.openPayPage'), verifyPayment: out('checkout.verifyPayment') },
+    deviceIdentity: { capability, read: out('deviceIdentity.read'), rotate: out('deviceIdentity.rotate') },
+    appUpdate: {
+      capability,
+      installed: out('appUpdate.installed'),
+      check: out('appUpdate.check'),
+      apply: out('appUpdate.apply'),
+    },
+  }
+}
+
+const fakeFeaturePorts = () =>
+  Object.fromEntries(
+    Object.entries(FEATURE_PORT_REQUIREMENTS).map(([feature, members]) => [feature, stubMembers(members)]),
+  )
 
 // ───────────────────────── fake 端口 ─────────────────────────
 //
@@ -196,6 +238,10 @@ const fakeEnvironment = ({
       recordCount: Object.values(rows).reduce((sum, list) => sum + list.length, 0),
     }),
     listSnapshots: async () => [],
+    // W9-05：平台端口组（11 §6）与 F01–F15 的端口分组同样在装配层要求「齐全」，
+    // 缺一个就失败关闭（本文件的用例不调用它们，只验证装配本身）。
+    adapters: fakeAdapters(),
+    features: fakeFeaturePorts(),
   }
 
   const env = { platform, ports, ...(capabilities === undefined ? {} : { capabilities }) }
@@ -218,7 +264,10 @@ test('composeRoot：注入 fake 端口后造出全部 feature 用例（boot / mi
   t.after(() => root.dispose())
 
   assert.equal(root.platform, 'ios')
-  assert.deepEqual(Object.keys(root.features).sort(), ['boot', 'dataProtection', 'migration'])
+  // W9-05 之后又多了 F01–F15 的容器；这里只要求「原来的三组仍在」，新容器由 w9-05 的测试逐个点名。
+  for (const key of ['boot', 'dataProtection', 'migration']) {
+    assert.ok(key in root.features, `composeRoot 少了 ${key}`)
+  }
 
   // 三组用例的入口必须都是可调用函数（不是「摆着的对象」）。
   assert.equal(typeof root.features.boot.decide, 'function')

@@ -13,6 +13,7 @@ import {
   APP_UPDATE_PORT,
   AppUpdateError,
   DEFAULT_UPDATE_POLICY,
+  enforceCandidateGates,
   validateCandidate,
   type AppUpdatePolicy,
   type AppUpdatePort,
@@ -65,23 +66,8 @@ export const createWebAppUpdatePort = (options: WebAppUpdateOptions = {}): AppUp
   }
   const readInstalled = async (): Promise<InstalledAppInfo> =>
     bridge === null ? fallbackInstalled : bridge.installed()
-  const verify = async (candidate: UpdateCandidate): Promise<void> => {
-    if (!policy.requiresSignature) {
-      return
-    }
-    if (verifySignature === null) {
-      throw new AppUpdateError('signature-required', '策略要求验签，但没有注入验签实现：拒绝安装')
-    }
-    let accepted: boolean
-    try {
-      accepted = await verifySignature(candidate)
-    } catch (error) {
-      throw new AppUpdateError('signature-invalid', `安装包验签过程失败: ${String(error)}`, error)
-    }
-    if (!accepted) {
-      throw new AppUpdateError('signature-invalid', '安装包签名与渠道公钥不匹配')
-    }
-  }
+  // 验签与形状校验都走 appUpdatePort.ts 的 enforceCandidateGates：门禁只留一份实现，
+  // Web / Fake / 旧调用点（src/services/appUpdate.ts）用的是同一条判定链。
   return {
     capability,
     installed: readInstalled,
@@ -111,8 +97,7 @@ export const createWebAppUpdatePort = (options: WebAppUpdateOptions = {}): AppUp
         throw new AppUpdateError('blocked', '当前宿主不能安装更新（没有原生更新桥）')
       }
       const installed = await readInstalled()
-      validateCandidate(candidate, installed, policy)
-      await verify(candidate)
+      await enforceCandidateGates(candidate, installed, policy, verifySignature)
       try {
         const result = await bridge.install(candidate)
         return { installed: true, versionCode: result.versionCode }

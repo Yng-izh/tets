@@ -9,8 +9,11 @@
 |---|---|---|
 | `app.config.ts` | Expo 配置。包名 / 应用名读 `config/appIdentity.json`，版本 / versionCode 读根 `package.json`（**不硬编码**），指向 `eas.json` | 已写，未执行 |
 | `eas.json` | `development` / `preview` / `production` 三档 profile；`appVersionSource: local` 让包号只认 app config 的真源 | 已写，未提交云端构建 |
-| `app/_layout.tsx` `app/index.tsx` `app/settings/*` | Expo Router 薄路由，页面只做 `<Slot/>` 级壳 | 已写，未渲染 |
-| `src/shell/composeRoot.ts` | 组合根：平台 → 端口 → feature 用例的**唯一**装配点 | 已写，**单测覆盖** |
+| `app/_layout.tsx` `app/index.tsx` `app/settings/*` | Expo Router 薄路由；根布局挂 `startShell()`，只有 `ready` 才渲染 `<Slot/>`，其余状态给恢复入口 | 已写，未渲染 |
+| `src/shell/composeRoot.ts` | 组合根：平台 → 端口（含平台端口组 + F01–F15 端口分组）→ feature 用例的**唯一**装配点 | 已写，**单测覆盖** |
+| `src/shell/featurePorts.ts` | F01–F15 十五组端口的合同与完整性检查（成员名用 `Parameters<typeof 公开用例>` 推出来） | 已写，**单测覆盖** |
+| `src/shell/assembleFeatures.ts` | 把端口分组包成 15 个用例容器（只转发，不做业务、不兜底） | 已写，**单测覆盖** |
+| `src/shell/bootController.ts` | 启动控制器：取端口 → composeRoot → `runBootstrap` → 壳状态（`loading/ready/recovery/unavailable`），不含重试/清库分支 | 已写，**单测覆盖** |
 | `src/shell/bootstrap.ts` | 启动五态拦截 | 已写，**单测逐态覆盖** |
 | `src/shell/providers.tsx` | 主题 / 阅读设置 / 全局错误边界 | 已写，未渲染（RN 未安装） |
 | `plugins/withMobileCapabilities.ts` | config plugin 骨架（两条 Android 权限，幂等） | 已写，未 prebuild |
@@ -44,10 +47,14 @@ const root = composeRoot({
     snapshot, source, target,             // 快照 / 旧库（只读）/ 目标库（无 clear 路径）
     witness, sourceSnapshot,              // 启动判定的两个事实源
     verifiedSnapshots?, listSnapshots?, idbConsistency?,   // 恢复入口的可选证据
+    adapters: { lifecycle, clipboardAudio, checkout, deviceIdentity, appUpdate },  // 11 §6 平台端口组
+    features: { /* accounts … wallet 十五组，见 src/shell/featurePorts.ts */ },
   },
   capabilities?: Partial<CapabilityReport>,
 })
 
+root.adapterCapabilities.lifecycle          // 各平台端口自报的能力（Web 上逐项 degraded）
+root.features.<accounts|announcements|attachments|chat|dataProtection|feedback|history|memory|messages|models|purchases|sessions|settings|updates|wallet>
 root.features.boot.decide()                 // F15 判定（复用 migration/boot.ts，不复制逻辑）
 root.features.migration.run()               // 迁移编排（幂等、无清库路径、失败原样抛）
 root.features.dataProtection.detect()       // 只读安全模式的一致性证据
@@ -57,9 +64,15 @@ await root.dispose()                        // 关掉 source / target 句柄
 三条刻意做成「不好用也不能走偏」的约束：
 
 1. **缺端口直接抛**（列出全部缺失项），不塞默认实现 —— 静默降级的代价是「保存看着成功、其实没写」。
+   平台端口组（`adapters`）查的是**合同方法**在不在（用端口自己的 `*_PORT_METHODS` 表），
+   因为 `checkout: {}` 这种空对象比缺端口更坏：装配成功、界面正常，直到用户点「支付」才 TypeError。
 2. **未知平台直接抛**：平台差异只允许出现在装配层，多一个平台值必须先改规范。
 3. **Web 的能力报告逐项降级**（存储 → IDB、凭据 → 明文 localStorage、应用内更新 → 不可用），
    而不是一律 `available`：恢复页/诊断要按它决定给不给「从快照恢复」这类路径。
+
+`app/_layout.tsx` **没有**端口实现可用（expo-sqlite / SecureStore / FileSystem 属 P4），
+所以它传的加载器 `unavailableEnvironment` 是**抛错**的：当前构建会如实落在 `unavailable` 并显示
+「本机装配失败」，而不是用假端口把启动走绿。P4 接线时只改这一处。
 
 ## 启动五态（`runBootstrap`）
 
@@ -93,14 +106,18 @@ await root.dispose()                        // 关掉 source / target 句柄
 ## 怎么复核本包
 
 ```bash
-# 装配层类型（只覆盖两个纯逻辑文件）
+# 装配层类型（composeRoot / bootstrap / featurePorts / assembleFeatures / bootController；
+# 同时收进根 src/env.d.ts 的构建期全局声明，否则 F01–F15 会带出一堆 TS2304 假红）
 npx tsc -p apps/mobile/tsconfig.json --noEmit
 
 # 组合根 + 五态（fake 端口，不碰网络/IDB）
-node --import ./tests/helpers/injected.mjs tests/unit/w8-17-mobile-shell-compose.test.mjs
+node --import ./tests/helpers/injected.mjs --test tests/unit/w8-17-mobile-shell-compose.test.mjs
+
+# W9-05：平台适配层接入 + 五态 + F01–F15 全量装配（含负向对照）
+node --import ./tests/helpers/injected.mjs --test tests/unit/w9-05-platform-shell-wiring.test.mjs
 
 # 本目录的 lint（见下）
-./node_modules/.bin/oxlint apps/mobile
+./node_modules/.bin/oxlint apps
 ```
 
 `apps/mobile/.oxlintrc.json` 只关了一条 `import/no-default-export`：Expo Router 的页面文件与

@@ -88,6 +88,18 @@ export type AppUpdatePolicy = {
   readonly requiresSignature: boolean
   /** 允许的 runtimeVersion（OTA）；缺省 = 不检查 */
   readonly runtimeVersion?: string
+  /**
+   * 允许从**明文 HTTP** 分发机取包。缺省 false（只收 https）。
+   *
+   * 为什么要有这道开关：11 §6.2 要求「生产官方链路 HTTPS」，同时要求「现有明文兼容缺口列入 ADR」。
+   * 现存分发配置（config/endpoints.json 的 `download.primaryBase`）是裸 HTTP，ADR 还没补完；
+   * 于是「https-only」这条规则不能靠改代码单方面收紧 —— 那会让一半机位的自助更新直接失效。
+   * 所以本字段把缺口写成**显式、逐处可见**的策略，而不是让收调方各自复制一份弱校验：
+   *   · 缺省 false：任何新接线拿到的都是严格口径，忘了写就等于 https-only；
+   *   · true 必须由调用点写明理由（见 src/services/appUpdate.ts 的 legacyUpdatePolicy）。
+   * 缺口收敛后（primaryBase 上 HTTPS + ADR 落地）这个字段应当删除，而不是留着当默认值。
+   */
+  readonly allowInsecureDistribution?: boolean
   /** `notice-only` 时给用户点的下载页（Web 端的「去下载」） */
   readonly noticeUrl?: string
 }
@@ -146,7 +158,14 @@ export const validateCandidate = (
     throw new AppUpdateError('invalid-candidate', `安装包地址不是合法 URL: ${candidate.url}`)
   }
   if (url.protocol !== 'https:') {
-    throw new AppUpdateError('invalid-candidate', `安装包地址必须是 https（当前 ${url.protocol}）`)
+    if (policy.allowInsecureDistribution !== true) {
+      throw new AppUpdateError('invalid-candidate', `安装包地址必须是 https（当前 ${url.protocol}）`)
+    }
+    // 明文兼容缺口：策略显式放行才走到这里，且只放行 http —— 其余协议（file/data/javascript 等）
+    // 一律继续拒。放行的代价由调用点的注释与 ADR 记录，不在端口里静默。
+    if (url.protocol !== 'http:') {
+      throw new AppUpdateError('invalid-candidate', `安装包地址协议不在允许范围（当前 ${url.protocol}）`)
+    }
   }
   if (!SHA256_HEX_PATTERN.test(candidate.sha256)) {
     throw new AppUpdateError('invalid-candidate', 'sha256 必须是 64 位小写十六进制')
@@ -165,6 +184,38 @@ export const validateCandidate = (
       'invalid-candidate',
       `runtimeVersion 不兼容：候选 ${candidate.runtimeVersion ?? '(空)'}，当前 ${policy.runtimeVersion}`
     )
+  }
+}
+
+/**
+ * 全部门禁的唯一入口：候选校验 + 验签（两道，顺序固定：先形状，后签名）。
+ *
+ * 单独抽出来的理由：端口实现（Web / Fake / 原生）与**旧调用点**
+ * （`src/services/appUpdate.ts` 的下载前检查）必须走同一条判定链。谁在调用点自己再拼一遍
+ * 「渠道白名单 + sha256 形状 + 版本前进」，就又回到「两处口径各写一份、改一处漏一处」的老问题。
+ * 形状不合格时不打扰验签实现（省一次公钥运算，也让错误码更准）。
+ */
+export const enforceCandidateGates = async (
+  candidate: UpdateCandidate,
+  installed: InstalledAppInfo,
+  policy: AppUpdatePolicy,
+  verifySignature: SignatureVerifier | null
+): Promise<void> => {
+  validateCandidate(candidate, installed, policy)
+  if (!policy.requiresSignature) {
+    return
+  }
+  if (verifySignature === null) {
+    throw new AppUpdateError('signature-required', '策略要求验签，但没有注入验签实现：拒绝安装')
+  }
+  let accepted: boolean
+  try {
+    accepted = await verifySignature(candidate)
+  } catch (error) {
+    throw new AppUpdateError('signature-invalid', `安装包验签过程失败: ${String(error)}`, error)
+  }
+  if (!accepted) {
+    throw new AppUpdateError('signature-invalid', '安装包签名与渠道公钥不匹配')
   }
 }
 
