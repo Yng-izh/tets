@@ -1,5 +1,5 @@
 /**
- * 「本机快照」区块（W6-B / T2）：让恢复链路有用户摸得到的入口。
+ * 「本机快照」区块（W6-B / T2，W7-5 收口）：让恢复链路有用户摸得到的入口。
  *
  * 三件事，每件都能在界面上看见结果或「为什么不行」：
  *   1. 列出本机快照（代数 / 时间 / 操作名 / 是否受保护 / 对象数 / 字节 / 校验结论），可标记保护点；
@@ -10,10 +10,20 @@
  * 执行失败按 `failure.dataState` 说清现场是「未改动 / 可能已提交 / 无法确认」，绝不替实现担保。
  *
  * 编排逻辑在 `./restoreEntry.ts`（无 React / 无 IndexedDB，可裸 Node 断言）；
- * 本文件只做渲染与端口装配（`openRestoreRuntime`）。文案直接写在组件里：这一批的写集不含
- * `src/i18n/zh.ts` / `en.ts`，加不进翻译键 —— 与 `src/main.tsx` 的只读恢复入口同一口径。
+ * 本文件只做渲染与端口装配（`openRestoreRuntime`）。
+ *
+ * 文案（W7-5）：一律走 `t()`，键在 `src/i18n/zh.ts` / `en.ts` 同步登记。失败文案的契约在编排层 ——
+ * `RestoreFailure` 直接带 `textKey` + `params`（与 `BackupError` 同一口径），本文件只做
+ * `t(textKey, params)` 与排版（阶段后缀、回滚点句子），不再自己拼「失败请重试」这类自由文本。
+ *
+ * 导入互斥（W7-5）：覆盖导入 / 删除历史都会整体改写本机会话，与「恢复」是同一份数据的两条破坏性链路，
+ * 不能并发。锁的来源是**真实状态**：`useChatStore(s => s.importingHistory)`（store 里的覆盖导入执行期）
+ * 与调用方传下来的 `historyBusy`（`SettingsDialog` 的 `historyImport.busy || historyDelete.busy || replacingHistory`，
+ * 覆盖文件解析中 / 删除确认中这些还没翻 `importingHistory` 的本地态）。任一为真即锁全部入口。
  */
 import { useEffect, useRef, useState } from 'react'
+import { useTranslate, type TranslationKey, type TranslationParams } from '../../i18n/index.js'
+import { useChatStore } from '../../services/chat/store.js'
 import { openRestoreRuntime, type RestoreRuntime, type SnapshotRow } from '../../services/chat/backup.js'
 import { Button } from '../base/Button.js'
 import styles from './Settings.module.css'
@@ -36,76 +46,71 @@ const formatBytes = (bytes: number): string => {
 }
 
 /** 本地时间（快照时间只用于「哪一代更新」，不做时区承诺）。 */
-const formatTime = (ms: number): string => {
+const formatTime = (t: ReturnType<typeof useTranslate>, ms: number): string => {
   if (!Number.isFinite(ms) || ms <= 0) {
-    return '时间未知'
+    return t('snapshotRestoreTimeUnknown')
   }
   const date = new Date(ms)
   const pad = (value: number): string => String(value).padStart(2, '0')
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
-/** 操作名 → 人话。未知操作名原样显示（不编一个更好听的）。 */
-const operationText = (operation: string): string => {
-  switch (operation) {
-    case 'import-overwrite':
-      return '覆盖导入前'
-    case 'import-merge':
-      return '增量导入前'
-    case 'clear-history':
-      return '清空历史前'
-    case 'pre-restore':
-      return '恢复前回滚点'
-    default:
-      return operation
-  }
+/**
+ * 操作名 → 词表 key。未知操作名原样显示（不编一个更好听的）。
+ * key 写成字面量，i18n 门禁（R4）能静态看到引用，`TranslationKey` 也会挡住写错的键名。
+ */
+const OPERATION_KEYS: Record<string, TranslationKey> = {
+  'import-overwrite': 'snapshotRestoreOperationImportOverwrite',
+  'import-merge': 'snapshotRestoreOperationImportMerge',
+  'clear-history': 'snapshotRestoreOperationClearHistory',
+  'pre-restore': 'snapshotRestoreOperationPreRestore',
+}
+
+type Translate = ReturnType<typeof useTranslate>
+
+const operationText = (t: Translate, operation: string): string => {
+  const key = OPERATION_KEYS[operation]
+  return key === undefined ? operation : t(key)
 }
 
 /** 一代快照的一行摘要（进入选中态之前的只读信息）。 */
-const rowSummary = (row: SnapshotRow): string =>
-  `第 ${row.generation} 代 · ${formatTime(row.createdAt)} · ${operationText(row.operation)} · ${
-    row.protected ? '已保护' : '未保护'
-  } · 会话 ${row.sessions} · 附件 ${row.files} · 对象 ${row.objects} · ${formatBytes(row.bytes)}`
+const rowSummary = (t: Translate, row: SnapshotRow): string =>
+  t('snapshotRestoreRowSummary', {
+    generation: row.generation,
+    time: formatTime(t, row.createdAt),
+    operation: operationText(t, row.operation),
+    protection: row.protected ? t('snapshotRestoreProtected') : t('snapshotRestoreUnprotected'),
+    sessions: row.sessions,
+    files: row.files,
+    objects: row.objects,
+    bytes: formatBytes(row.bytes),
+  })
 
 /** 差异一句话：恢复后哪些会消失 / 被覆盖 / 不变。 */
-const diffText = (preview: NonNullable<RestoreEntryState['preview']>): string | null => {
+const diffText = (t: Translate, preview: NonNullable<RestoreEntryState['preview']>): string | null => {
   const { diff } = preview
   if (diff === null) {
     return null
   }
   return (
-    `会话：快照多出 ${diff.sessions.added} 个、内容不同 ${diff.sessions.changed} 个、` +
-    `现场独有 ${diff.sessions.removed} 个（恢复后会消失）、相同 ${diff.sessions.same} 个；` +
-    `附件：快照多出 ${diff.files.added} 个、内容不同 ${diff.files.changed} 个、` +
-    `现场独有 ${diff.files.removed} 个（恢复后会消失）、相同 ${diff.files.same} 个。`
+    t('snapshotRestoreDiffSessions', diff.sessions) + t('snapshotRestoreDiffFiles', diff.files)
   )
 }
 
-/** 失败文案：把「停在哪一步」与「现场有没有变」一起说清，不留模糊的「失败请重试」。 */
-const failureText = (failure: RestoreFailure): string => {
-  if (failure.step === 'list') {
-    return `读取本机快照失败：${failure.detail}。这一步只读列表，没有改动任何数据。`
-  }
-  if (failure.step === 'protect') {
-    return `标记保护点失败：${failure.detail}。快照内容没有被改动。`
-  }
-  if (failure.step === 'preview') {
-    const reason = failure.code === 'snapshot-invalid' ? `这一代没有通过校验（${failure.detail}）` : failure.detail
-    return `无法预览这一代，因此不能确认它可以恢复：${reason}。预览是只读的，本机数据没有被改动。`
-  }
-  const phase = failure.phase === null ? '' : `（停在 ${failure.phase} 阶段）`
-  if (failure.dataState === 'unchanged') {
-    const rollback =
-      failure.rollbackPointIds.length > 0 ? `已为恢复前的现场留下回滚点：${failure.rollbackPointIds.join('、')}。` : ''
-    return `恢复失败${phase}：${failure.detail}。本机数据没有被改动。${rollback}`
-  }
-  if (failure.dataState === 'changed') {
-    return `恢复已提交，但提交后的核对没有通过${phase}：${failure.detail}。请对照快照列表人工核对当前数据；已落盘的回滚点：${
-      failure.rollbackPointIds.length > 0 ? failure.rollbackPointIds.join('、') : '无'
-    }（不会自动删除）。`
-  }
-  return `恢复过程报错${phase}：${failure.detail}。无法确认本机数据是否已被改动，请对照快照列表人工核对。`
-}
+/**
+ * 失败文案的排版（`t(textKey, params)` 的两个补充参数，不改任何语义）：
+ *   - `phase`：端口阶段名，非 null 时包成「（停在 x 阶段）」后缀 —— 为 null 就留空，
+ *     不让用户看到「停在 阶段」这种半句话；
+ *   - `rollback`：「已留下回滚点」整句，只有真的留了回滚点才出现。
+ */
+const failureParams = (t: Translate, failure: RestoreFailure): TranslationParams => ({
+  ...failure.params,
+  phase: failure.phase === null ? '' : t('snapshotRestoreFailurePhase', { phase: failure.phase }),
+  rollback:
+    failure.rollbackPointIds.length === 0
+      ? ''
+      : t('snapshotRestoreFailureRollbackKept', { rollbackPoints: failure.rollbackPointIds.join(', ') }),
+})
 
 /** 一行快照：只读摘要 + 选中 + 保护点开关。 */
 const SnapshotRowView = ({
@@ -120,51 +125,64 @@ const SnapshotRowView = ({
   busy: boolean
   onSelect: () => void
   onToggleProtected: () => void
-}) => (
-  <li className={styles.traceRow} data-testid="snapshot-row" data-snapshot-id={row.snapshotId}>
-    <span className={styles.traceText}>
-      {rowSummary(row)}
-      {row.valid ? null : `（校验未通过：${row.invalidReasons.join('; ') || '未知原因'}，不能用于恢复）`}
-    </span>
-    <span className={styles.cellActions}>
-      <Button
-        variant={selected ? 'primary' : 'outlined'}
-        size="s"
-        disabled={busy || !row.valid}
-        data-testid="snapshot-select"
-        onClick={onSelect}
-      >
-        {selected ? '已选中' : '选中这一代'}
-      </Button>
-      <Button
-        variant="outlined"
-        size="s"
-        disabled={busy}
-        data-testid="snapshot-protect"
-        onClick={onToggleProtected}
-      >
-        {row.protected ? '取消保护' : '标记为保护点'}
-      </Button>
-    </span>
-  </li>
-)
+}) => {
+  const t = useTranslate()
+  return (
+    <li className={styles.traceRow} data-testid="snapshot-row" data-snapshot-id={row.snapshotId}>
+      <span className={styles.traceText}>
+        {rowSummary(t, row)}
+        {row.valid
+          ? null
+          : t('snapshotRestoreRowInvalid', {
+              reasons: row.invalidReasons.join('; ') || t('snapshotRestoreRowInvalidReasonUnknown'),
+            })}
+      </span>
+      <span className={styles.cellActions}>
+        <Button
+          variant={selected ? 'primary' : 'outlined'}
+          size="s"
+          disabled={busy || !row.valid}
+          data-testid="snapshot-select"
+          onClick={onSelect}
+        >
+          {selected ? t('snapshotRestoreSelected') : t('snapshotRestoreSelect')}
+        </Button>
+        <Button
+          variant="outlined"
+          size="s"
+          disabled={busy}
+          data-testid="snapshot-protect"
+          onClick={onToggleProtected}
+        >
+          {row.protected ? t('snapshotRestoreUnprotect') : t('snapshotRestoreProtect')}
+        </Button>
+      </span>
+    </li>
+  )
+}
 
 export const RestoreSnapshots = ({
-  heading = '本机快照',
-  hint = '每次覆盖导入、清空历史、恢复之前都会在本机留一代快照。恢复会把会话与附件整体换回某一代，执行前会先给当前现场再留一个回滚点。',
+  heading,
+  hint,
+  historyBusy = false,
   onRestored,
 }: {
   heading?: string
   hint?: string
+  /** 调用方的历史忙碌态（导入解析 / 删除确认 / 覆盖导入执行期）：与「恢复」互斥。 */
+  historyBusy?: boolean
   onRestored?: () => void
 }) => {
+  const t = useTranslate()
+  // 覆盖导入执行期在 store 里：即使调用方漏传 `historyBusy`，这条也是最硬的那把锁。
+  const importingHistory = useChatStore((state) => state.importingHistory)
   const [entry, setEntry] = useState<RestoreEntry | null>(null)
   const [view, setView] = useState<RestoreEntryState | null>(null)
   const [openError, setOpenError] = useState<string | null>(null)
   const [opening, setOpening] = useState(false)
   const runtime = useRef<RestoreRuntime | null>(null)
 
-  // 端口生命周期跟着组件走：卸载时关掉三个连接（否则设置弹窗反复开关会攒着 IndexedDB 连接）。
+  // 端口生命周期跟着组件走：卸载时关掉连接（否则设置弹窗反复开关会攒着 IndexedDB 连接）。
   useEffect(
     () => () => {
       runtime.current?.close()
@@ -186,6 +204,9 @@ export const RestoreSnapshots = ({
     setOpening(true)
     try {
       const next = await openRestoreRuntime()
+      // 换新端口前先关旧的：`openRestoreRuntime` 每次开 3 条 IndexedDB 连接（catalog / live / target，
+      // 都在 `backup.ts` 内），漏一条就是 3 条常驻连接。
+      runtime.current?.close()
       runtime.current = next
       setEntry(createRestoreEntry(next))
     } catch (error) {
@@ -196,50 +217,69 @@ export const RestoreSnapshots = ({
   }
 
   const busy = view !== null && (view.stage === 'listing' || view.stage === 'previewing' || view.stage === 'restoring')
+  // 导入互斥：任一方忙，恢复链路的每个入口都关掉（不是只关「恢复」那一个按钮）。
+  const locked = historyBusy || importingHistory
+  const blocked = busy || locked
   const preview = view?.preview ?? null
+  const previewDiff = preview === null ? null : diffText(t, preview)
   const selected = view?.selectedId ?? null
   const confirming = view?.stage === 'confirming'
+  const failure = view?.failure ?? null
 
   return (
     <div className={styles.cell} data-testid="restore-snapshots">
       <div className={styles.text}>
-        <div className={styles.label}>{heading}</div>
-        <div className={styles.description}>{hint}</div>
-        {openError === null ? null : (
-          <div className={styles.errorBox}>
-            <div className={styles.error}>读取本机快照库失败：{openError}。没有改动任何数据。</div>
-          </div>
-        )}
-        {view?.failure ? (
-          <div className={styles.errorBox}>
-            <div className={styles.error} data-testid="restore-failure">
-              {failureText(view.failure)}
-            </div>
+        <div className={styles.label}>{heading ?? t('snapshotRestoreTitle')}</div>
+        <div className={styles.description}>{hint ?? t('snapshotRestoreHint')}</div>
+        {locked ? (
+          <div className={styles.description} data-testid="restore-locked">
+            {t('snapshotRestoreLocked')}
           </div>
         ) : null}
+        {openError === null ? null : (
+          <div className={styles.errorBox}>
+            <div className={styles.error}>
+              {t('snapshotRestoreOpenFailed', { detail: openError })}
+            </div>
+          </div>
+        )}
+        {failure === null ? null : (
+          <div className={styles.errorBox}>
+            <div className={styles.error} data-testid="restore-failure">
+              {t(failure.textKey, failureParams(t, failure))}
+            </div>
+          </div>
+        )}
         {view?.result ? (
           <div className={styles.description} data-testid="restore-result">
-            {`已恢复：会话 ${view.result.restored.sessions} 个、附件 ${view.result.restored.files} 个${
-              view.result.restored.missingFiles > 0
-                ? `（其中 ${view.result.restored.missingFiles} 个附件在快照里就是缺失状态，恢复后仍是缺图）`
-                : ''
-            }。已为恢复前的现场留下回滚点：${
-              view.result.rollbackPointIds.length > 0 ? view.result.rollbackPointIds.join('、') : '无'
-            }（不会自动删除）。请重新打开会话列表查看当前数据。`}
+            {t('snapshotRestoreResult', {
+              sessions: view.result.restored.sessions,
+              files: view.result.restored.files,
+              missing:
+                view.result.restored.missingFiles > 0
+                  ? t('snapshotRestoreResultMissing', { missing: view.result.restored.missingFiles })
+                  : '',
+              rollbackPoints:
+                view.result.rollbackPointIds.length > 0
+                  ? view.result.rollbackPointIds.join(', ')
+                  : t('snapshotRestoreRollbackNone'),
+            })}
           </div>
         ) : null}
         {view?.lastProtect ? (
           <div className={styles.description} data-testid="restore-protect-notice">
-            {`已${view.lastProtect.protected ? '标记为' : '取消'}保护点：${view.lastProtect.snapshotId}。`}
+            {view.lastProtect.protected
+              ? t('snapshotRestoreProtectMarked', { snapshotId: view.lastProtect.snapshotId })
+              : t('snapshotRestoreProtectCleared', { snapshotId: view.lastProtect.snapshotId })}
           </div>
         ) : null}
         {view === null || !view.loaded ? (
           <div className={styles.description}>
-            {view === null ? '还没有读取本机快照。' : '正在读取本机快照…'}
+            {view === null ? t('snapshotRestoreIdle') : t('snapshotRestoreReading')}
           </div>
         ) : view.rows.length === 0 ? (
           // loaded=true 才敢说「没有」：读不到列表只显示错误，不冒充空。
-          <div className={styles.description}>本机还没有快照。</div>
+          <div className={styles.description}>{t('snapshotRestoreEmpty')}</div>
         ) : (
           <ul className={styles.traceList} data-testid="snapshot-list">
             {view.rows.map((row) => (
@@ -247,7 +287,7 @@ export const RestoreSnapshots = ({
                 key={row.snapshotId}
                 row={row}
                 selected={row.snapshotId === selected}
-                busy={busy}
+                busy={blocked}
                 onSelect={() => entry?.select(row.snapshotId)}
                 onToggleProtected={() => void entry?.toggleProtected(row.snapshotId)}
               />
@@ -256,17 +296,23 @@ export const RestoreSnapshots = ({
         )}
         {preview === null ? null : (
           <div className={styles.description} data-testid="restore-preview">
-            {`这一代可以恢复：会话 ${preview.counts.sessions} 个、附件 ${preview.counts.files} 个、消息 ${preview.counts.messages} 条。`}
+            {t('snapshotRestorePreviewSummary', {
+              sessions: preview.counts.sessions,
+              files: preview.counts.files,
+              messages: preview.counts.messages,
+            })}
             {preview.counts.missing > 0
-              ? `其中 ${preview.counts.missing} 个附件在快照里就是缺失状态，恢复后仍然缺图（不会被伪造成字节）。`
+              ? t('snapshotRestorePreviewMissing', { missing: preview.counts.missing })
               : ''}
-            {diffText(preview) === null ? '（未与当前现场比对。）' : ` 与当前现场相比 —— ${diffText(preview)}`}
+            {previewDiff === null
+              ? t('snapshotRestorePreviewNoDiff')
+              : t('snapshotRestorePreviewCompared', { diff: previewDiff })}
           </div>
         )}
         {confirming ? (
           <div className={styles.errorBox}>
             <div className={styles.error} data-testid="restore-confirm-hint">
-              {'即将用这一代快照整体替换本机现有的会话与附件：现场独有的记录会消失。这一步需要人工确认后执行，执行期间请不要关闭应用。'}
+              {t('snapshotRestoreConfirmHint')}
             </div>
           </div>
         ) : null}
@@ -276,7 +322,7 @@ export const RestoreSnapshots = ({
           variant="outlined"
           size="m"
           className={styles.cellButton}
-          disabled={busy || opening}
+          disabled={blocked || opening}
           data-testid="snapshot-refresh"
           onClick={() => {
             if (entry === null) {
@@ -286,25 +332,27 @@ export const RestoreSnapshots = ({
             void entry.refresh({ keepSelection: true })
           }}
         >
-          {entry === null ? (opening ? '正在打开…' : '读取本机快照') : '刷新快照列表'}
+          {entry === null
+            ? opening
+              ? t('snapshotRestoreLoading')
+              : t('snapshotRestoreLoad')
+            : t('snapshotRestoreRefresh')}
         </Button>
         <Button
           variant="outlined"
           size="m"
           className={styles.cellButton}
-          disabled={busy || entry === null || selected === null || confirming}
+          disabled={blocked || entry === null || selected === null || confirming}
           data-testid="snapshot-preview"
           onClick={() => void entry?.preview()}
         >
-          预览选中的一代
+          {t('snapshotRestorePreviewAction')}
         </Button>
         <Button
           variant={confirming ? 'danger' : 'outlined'}
           size="m"
           className={styles.cellButton}
-          disabled={
-            busy || entry === null || (confirming ? false : preview === null || selected === null)
-          }
+          disabled={blocked || entry === null || (confirming ? false : preview === null || selected === null)}
           data-testid="snapshot-restore"
           onClick={() => {
             if (entry === null) {
@@ -321,18 +369,18 @@ export const RestoreSnapshots = ({
             })
           }}
         >
-          {confirming ? '确认恢复（需人工确认后执行）' : '恢复这一代（需二次确认）'}
+          {confirming ? t('snapshotRestoreConfirmAction') : t('snapshotRestoreRestoreAction')}
         </Button>
         {confirming ? (
           <Button
             variant="outlined"
             size="m"
             className={styles.cellButton}
-            disabled={busy}
+            disabled={blocked}
             data-testid="snapshot-restore-cancel"
             onClick={() => entry?.cancel()}
           >
-            取消
+            {t('cancel')}
           </Button>
         ) : null}
       </div>

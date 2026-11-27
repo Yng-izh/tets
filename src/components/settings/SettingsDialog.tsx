@@ -175,8 +175,9 @@ const SettingsContent = ({ visible }: { visible: boolean }) => {
               <ImportHistory historyImport={historyImport} disabled={historyBusy} />
               <ExportHistory disabled={historyBusy} />
               {/* 本机快照（W6-B）：恢复链路的入口。列表 / 预览 / 二次确认 / 执行全在这里，
-                  失败关闭的语义由 './restoreEntry.ts' 保证（裸 Node 单测覆盖）。 */}
-              <RestoreSnapshots />
+                  失败关闭的语义由 './restoreEntry.ts' 保证（裸 Node 单测覆盖）。
+                  `historyBusy` 传下去做导入互斥（W7-5）：导入 / 删除历史期间不许并发恢复。 */}
+              <RestoreSnapshots historyBusy={historyBusy} />
               {/* 付款记录（#115）/ 我的购买（#158）/ 支付记录时间线（#189）：只读历史，刷新不产生新订单。
                   三格都只在自有渠道下有意义（#166）：判定与上面 <OursServicesRow /> 是同一份
                   （apiConfig.useIsOursChannel），第三方 / 自定义地址下整块不渲染，别在这里再写一份。 */}
@@ -523,8 +524,8 @@ const ImportConfirm = ({
             {historyImport.needsPassphrase ? (
               // 加密包：口令只用于这一次解封，不写盘、不进日志。
               <ArchivePassphraseField
-                label="这个包是加密的，请填写导出时设置的口令"
-                hint="口令只用于本次解封，不会被保存。填错时导入会失败关闭，本机数据不会被改动。"
+                label={t('historyArchivePassphraseImportLabel')}
+                hint={t('historyArchivePassphraseImportHint')}
                 value={historyImport.passphrase}
                 testId="import-passphrase"
                 onChange={historyImport.setPassphrase}
@@ -1518,8 +1519,8 @@ const ExportHistory = ({ disabled }: { disabled: boolean }) => {
       {/* 口令写在导出按钮下面：先看到「导出全部对话」，需要加密时再填一格。 */}
       <div className={clsx(styles.cell, styles.row)}>
         <ArchivePassphraseField
-          label="导出加密口令（可选）"
-          hint="填了就导出加密包（文件名带 .enc）：打开它需要同一个口令，口令丢了无法找回。留空则导出普通 ZIP，与以前完全一样。"
+          label={t('historyArchivePassphraseExportLabel')}
+          hint={t('historyArchivePassphraseExportHint')}
           value={passphrase}
           disabled={disabled || progress !== null}
           testId="export-passphrase"

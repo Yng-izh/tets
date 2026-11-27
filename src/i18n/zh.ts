@@ -1060,4 +1060,76 @@ export const zh = {
   emailBindSuccess: '绑定成功',
   emailBindUnbindSuccess: '解绑成功',
   emailBindFailed: '绑定失败，请稍后重试',
+
+  // 本机快照恢复（W6-B 入口的收口）：界面文案全部进词表，与项目既有 UI 同一口径。
+  // 失败文案由 `components/settings/restoreEntry.ts` 直接产出 key（同 `BackupError` 带 `key` 的做法），
+  // `detail` 只作为占位符参数带原始错误原文，不再把自由文本塞进只认 key 的位置。
+  snapshotRestoreTitle: '本机快照',
+  snapshotRestoreHint:
+    '每次覆盖导入、清空历史、恢复之前都会在本机留一代快照。恢复会把会话与附件整体换回某一代，执行前会先给当前现场再留一个回滚点。',
+  snapshotRestoreLocked:
+    '导入或删除历史正在进行，恢复入口暂时锁定：这两条链路都会整体改写本机会话，不能并发执行。',
+  snapshotRestoreLoad: '读取本机快照',
+  snapshotRestoreLoading: '正在打开…',
+  snapshotRestoreRefresh: '刷新快照列表',
+  snapshotRestorePreviewAction: '预览选中的一代',
+  snapshotRestoreRestoreAction: '恢复这一代（需二次确认）',
+  snapshotRestoreConfirmAction: '确认恢复（需人工确认后执行）',
+  snapshotRestoreSelect: '选中这一代',
+  snapshotRestoreSelected: '已选中',
+  snapshotRestoreProtect: '标记为保护点',
+  snapshotRestoreUnprotect: '取消保护',
+  snapshotRestoreIdle: '还没有读取本机快照。',
+  snapshotRestoreReading: '正在读取本机快照…',
+  snapshotRestoreEmpty: '本机还没有快照。',
+  snapshotRestoreOpenFailed: '读取本机快照库失败：{detail}。没有改动任何数据。',
+  snapshotRestoreConfirmHint:
+    '即将用这一代快照整体替换本机现有的会话与附件：现场独有的记录会消失。这一步需要人工确认后执行，执行期间请不要关闭应用。',
+  snapshotRestoreRowSummary:
+    '第 {generation} 代 · {time} · {operation} · {protection} · 会话 {sessions} · 附件 {files} · 对象 {objects} · {bytes}',
+  snapshotRestoreRowInvalid: '（校验未通过：{reasons}，不能用于恢复）',
+  snapshotRestoreRowInvalidReasonUnknown: '未知原因',
+  snapshotRestoreProtected: '已保护',
+  snapshotRestoreUnprotected: '未保护',
+  snapshotRestoreTimeUnknown: '时间未知',
+  snapshotRestoreOperationImportOverwrite: '覆盖导入前',
+  snapshotRestoreOperationImportMerge: '增量导入前',
+  snapshotRestoreOperationClearHistory: '清空历史前',
+  snapshotRestoreOperationPreRestore: '恢复前回滚点',
+  snapshotRestorePreviewSummary: '这一代可以恢复：会话 {sessions} 个、附件 {files} 个、消息 {messages} 条。',
+  snapshotRestorePreviewMissing:
+    '其中 {missing} 个附件在快照里就是缺失状态，恢复后仍然缺图（不会被伪造成字节）。',
+  snapshotRestorePreviewNoDiff: '（未与当前现场比对。）',
+  snapshotRestorePreviewCompared: ' 与当前现场相比 —— {diff}',
+  snapshotRestoreDiffSessions:
+    '会话：快照多出 {added} 个、内容不同 {changed} 个、现场独有 {removed} 个（恢复后会消失）、相同 {same} 个；',
+  snapshotRestoreDiffFiles:
+    '附件：快照多出 {added} 个、内容不同 {changed} 个、现场独有 {removed} 个（恢复后会消失）、相同 {same} 个。',
+  snapshotRestoreResult:
+    '已恢复：会话 {sessions} 个、附件 {files} 个{missing}。已为恢复前的现场留下回滚点：{rollbackPoints}（不会自动删除）。请重新打开会话列表查看当前数据。',
+  snapshotRestoreResultMissing: '（其中 {missing} 个附件在快照里就是缺失状态，恢复后仍是缺图）',
+  snapshotRestoreRollbackNone: '无',
+  snapshotRestoreProtectMarked: '已标记为保护点：{snapshotId}。',
+  snapshotRestoreProtectCleared: '已取消保护点：{snapshotId}。',
+  snapshotRestoreFailureList: '读取本机快照失败：{detail}。这一步只读列表，没有改动任何数据。',
+  snapshotRestoreFailureProtect: '标记保护点失败：{detail}。快照内容没有被改动。',
+  snapshotRestoreFailurePreview: '无法预览这一代，因此不能确认它可以恢复：{detail}。预览是只读的，本机数据没有被改动。',
+  snapshotRestoreFailurePreviewInvalid:
+    '无法预览这一代，因此不能确认它可以恢复：这一代没有通过校验（{detail}）。预览是只读的，本机数据没有被改动。',
+  snapshotRestoreFailurePreviewMissing:
+    '选中的这一代已经不在列表里（{detail}），请刷新快照列表后重试。预览是只读的，本机数据没有被改动。',
+  snapshotRestoreFailureRestoreUnchanged: '恢复失败{phase}：{detail}。本机数据没有被改动。{rollback}',
+  snapshotRestoreFailureRestoreChanged:
+    '恢复已提交，但提交后的核对没有通过{phase}：{detail}。请对照快照列表人工核对当前数据；已落盘的回滚点：{rollbackPoints}（不会自动删除）。',
+  snapshotRestoreFailureRestoreUnknown:
+    '恢复过程报错{phase}：{detail}。无法确认本机数据是否已被改动，请对照快照列表人工核对。',
+  snapshotRestoreFailurePhase: '（停在 {phase} 阶段）',
+  snapshotRestoreFailureRollbackKept: '已为恢复前的现场留下回滚点：{rollbackPoints}。',
+
+  // 归档口令输入（W6-B `ArchivePassphraseField` 的调用点）：组件本身不含文案，标签/提示由调用方经 t() 注入。
+  historyArchivePassphraseImportLabel: '这个包是加密的，请填写导出时设置的口令',
+  historyArchivePassphraseImportHint: '口令只用于本次解封，不会被保存。填错时导入会失败关闭，本机数据不会被改动。',
+  historyArchivePassphraseExportLabel: '导出加密口令（可选）',
+  historyArchivePassphraseExportHint:
+    '填了就导出加密包（文件名带 .enc）：打开它需要同一个口令，口令丢了无法找回。留空则导出普通 ZIP，与以前完全一样。',
 } as const
