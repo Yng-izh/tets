@@ -13,3 +13,8 @@ export * from './parse.js'
 export * from './upload.js'
 export * from './resolve.js'
 export * from './release.js'
+// W13-04：发送前的上下文注入计划（子项 A）、渠道能力闸门与缺失附件降级（子项 B）、
+// 解析器端口（子项 C 的端口面，实现位于 `src/infrastructure/attachments/parsers/**`）。
+export * from './contextBuilder.js'
+export * from './providerCapabilityGate.js'
+export * from './parserPort.js'

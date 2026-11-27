@@ -1,0 +1,354 @@
+/**
+ * 附件的 SQLite 仓储（W13-04 子项 D）—— 纯**映射 + SQL**，不含任何业务判断。
+ *
+ * 覆盖三张表（W13-04 明确划定的范围）：
+ *   · `attachment_meta`  → `AttachmentPorts.readMeta / writeMeta / readServerId / saveServerId`
+ *   · `file_objects`     → `readOriginal / writeOriginal / deleteOriginal`
+ *   · `attachment_texts` → `readParseProgress / saveParseProgress` + 解析文本缓存（`ParserCachePort`）
+ *
+ * 引用关系（`message_attachments`）**不在**本文件范围：它属于「消息 ↔ 附件」的引用面，
+ * 已由 `storage/sqlite/repository.ts` 与 features 的 `refCounts.ts` 负责，这里再写一份就是第二套计数。
+ *
+ * 三条实现纪律：
+ *  1. **保真靠 payload**：`attachment_meta` 的具名列是可查询投影，完整元数据另存 `payload` JSON。
+ *     读回时以 `payload` 为准（认不出的字段一个都不丢），具名列只做交叉核对。
+ *  2. **坏行不静默**：`payload` 不是合法 JSON、或缺必要字段 → **抛错**。把它当成空元数据继续
+ *     渲染会让界面显示「未命名附件」，用户会以为文件没了。
+ *  3. **写不覆盖别的列**：`INSERT OR REPLACE` 会先删行再插，`server_id` 这类由别的入口写的列
+ *     必须**先读再带上**，否则一次 `writeMeta` 就把上传结果抹掉（这是最容易漏的一处）。
+ *
+ * 已知的表结构局限（写在这里，避免下一个人以为是 bug）：
+ *  · `attachment_texts` 没有 `cursor` / `carry_hex` 列。`ParseProgress` 的这两个字段是实现
+ *    「取消后可继续」的关键，但 W13-04 不许改 `storage/**` 的 schema，所以这里把它们序列化进
+ *    `content`（`parser_version` 用保留值 `parse-progress@1`，`char_count` 存 `cursor`）。
+ *    后续应加真实列（见 `W13-04-REPORT.md` 的未覆盖项）；
+ *  · `attachment_texts` 没有 `warnings` 列：缓存的解析结果读回来 `warnings` 为空数组
+ *    （正文与版本是准的，只有「跳过了多少处嵌入对象」这类提示会丢）。
+ */
+
+import type { ParserCachePort, ParsedDocument } from '../../features/attachments/parserPort.js'
+import type { AttachmentMeta, AttachmentPorts, ParseProgress } from '../../features/attachments/types.js'
+import { assertSupportedSchemaVersion, tableSchemaVersion } from '../storage/sqlite/schema.js'
+import type { SqlParams, SqlRow, SqliteDriverPort, SqlValue } from '../storage/sqlite/driver.js'
+
+/**
+ * 解析进度的保留行标识。`attachment_texts` 的 `parser_version` 有 `CHECK (length > 0)`，
+ * 保留值不会和真实解析器版本（`txt@1` / `docx@1` / `pdf@0`）撞。
+ */
+export const PARSE_PROGRESS_PARSER_VERSION = 'parse-progress@1'
+
+const requireString = (row: SqlRow, column: string, table: string): string => {
+  const value = row[column]
+  if (typeof value !== 'string') {
+    throw new Error(`${table}.${column} 期望 TEXT，实际是 ${typeof value}（行被写坏了，不按空值继续）`)
+  }
+  return value
+}
+
+const optionalString = (row: SqlRow, column: string): string | undefined => {
+  const value = row[column]
+  return typeof value === 'string' ? value : undefined
+}
+
+const requireNumber = (row: SqlRow, column: string, table: string): number => {
+  const value = row[column]
+  if (typeof value !== 'number') {
+    throw new Error(`${table}.${column} 期望 INTEGER，实际是 ${typeof value}`)
+  }
+  return value
+}
+
+const toBytes = (value: SqlValue | undefined, table: string, column: string): Uint8Array | undefined => {
+  if (value === undefined) {
+    return undefined
+  }
+  if (value instanceof Uint8Array) {
+    return value
+  }
+  throw new Error(`${table}.${column} 期望 BLOB，实际是 ${typeof value}`)
+}
+
+const isImageMime = (mimeType: string): number => (mimeType.toLowerCase().startsWith('image/') ? 1 : 0)
+
+/** 缓存键 `<sha256>@<parserVersion>` → (sha256, parserVersion)。注意版本里自己带 `@`（`txt@1`）。 */
+const splitCacheKey = (key: string): { sha256: string; parserVersion: string } => {
+  const at = key.indexOf('@')
+  if (at <= 0 || at === key.length - 1) {
+    throw new Error(`解析缓存键格式非法：${key}（应为 <sha256>@<parserVersion>）`)
+  }
+  return { sha256: key.slice(0, at), parserVersion: key.slice(at + 1) }
+}
+
+/** 附件 id 的口径：`att:<sha256>`（与 `add.ts` 一致；缓存键只能反推 id，所以这里必须同一套规则）。 */
+const attachmentIdOfSha = (sha256: string): string => `att:${sha256}`
+
+export type SqliteAttachmentRepository = {
+  /** `features/attachments` 需要的存储端口 */
+  readonly ports: AttachmentPorts
+  /** 解析结果缓存（`attachment_texts`） */
+  readonly textCache: ParserCachePort
+}
+
+export type SqliteAttachmentRepositoryOptions = {
+  /** 写入 `created_at` / `updated_at` 的时钟（默认 `Date.now`） */
+  readonly now?: () => number
+}
+
+export const createSqliteAttachmentRepository = (
+  driver: SqliteDriverPort,
+  options: SqliteAttachmentRepositoryOptions = {}
+): SqliteAttachmentRepository => {
+  const now = options.now ?? (() => Date.now())
+  const metaVersion = tableSchemaVersion('attachment_meta')
+  const textsVersion = tableSchemaVersion('attachment_texts')
+
+  /** `payload` 是保真层：写出时存整份元数据，读回时以它为准。 */
+  const encodeMetaPayload = (meta: AttachmentMeta): string =>
+    JSON.stringify({
+      id: meta.id,
+      name: meta.name,
+      mimeType: meta.mimeType,
+      size: meta.size,
+      sha256: meta.sha256,
+    })
+
+  const decodeMetaPayload = (row: SqlRow, sha256FromObject: string | undefined): AttachmentMeta => {
+    const payloadText = requireString(row, 'payload', 'attachment_meta')
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(payloadText)
+    } catch (error) {
+      throw new Error(
+        `attachment_meta.payload 不是合法 JSON（id=${String(row.id)}）：${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      )
+    }
+    if (typeof parsed !== 'object' || parsed === null) {
+      throw new Error(`attachment_meta.payload 不是对象（id=${String(row.id)}）`)
+    }
+    const record = parsed as Record<string, unknown>
+    const id = typeof record.id === 'string' && record.id !== '' ? record.id : requireString(row, 'id', 'attachment_meta')
+    const name = typeof record.name === 'string' ? record.name : requireString(row, 'name', 'attachment_meta')
+    const mimeType =
+      typeof record.mimeType === 'string' ? record.mimeType : requireString(row, 'mime_type', 'attachment_meta')
+    const size = typeof record.size === 'number' ? record.size : requireNumber(row, 'size', 'attachment_meta')
+    // sha256 的权威来源是 `file_objects`；原件被释放后回落到 payload 登记的那份
+    const sha256 =
+      sha256FromObject ??
+      (typeof record.sha256 === 'string' ? record.sha256 : '')
+    return { id, name, mimeType, size, sha256 }
+  }
+
+  const readMeta = async (attachmentId: string): Promise<AttachmentMeta | undefined> => {
+    const metaStatement = await driver.prepare(
+      'SELECT id, name, size, is_image, mime_type, server_id, schema_version, payload FROM attachment_meta WHERE id = ?',
+    )
+    const row = await metaStatement.get([attachmentId])
+    if (row === undefined) {
+      return undefined
+    }
+    assertSupportedSchemaVersion('attachment_meta', requireNumber(row, 'schema_version', 'attachment_meta'))
+    const objectStatement = await driver.prepare('SELECT sha256 FROM file_objects WHERE attachment_id = ?')
+    const objectRow = await objectStatement.get([attachmentId])
+    const sha256FromObject = objectRow === undefined ? undefined : requireString(objectRow, 'sha256', 'file_objects')
+    return decodeMetaPayload(row, sha256FromObject)
+  }
+
+  const writeMeta = async (meta: AttachmentMeta): Promise<void> => {
+    // 先读旧的 server_id：`INSERT OR REPLACE` 会先删行，不带回来就等于「写元数据把上传结果清了」
+    const existingStatement = await driver.prepare('SELECT server_id FROM attachment_meta WHERE id = ?')
+    const existing = await existingStatement.get([meta.id])
+    const serverId = existing === undefined ? null : (existing.server_id as SqlValue)
+    const insert = await driver.prepare(
+      `INSERT OR REPLACE INTO attachment_meta
+       (id, name, size, is_image, mime_type, server_id, schema_version, payload)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    await insert.run([
+      meta.id,
+      meta.name,
+      meta.size,
+      isImageMime(meta.mimeType),
+      meta.mimeType,
+      serverId,
+      metaVersion,
+      encodeMetaPayload(meta),
+    ])
+  }
+
+  const readOriginal = async (attachmentId: string): Promise<Uint8Array | undefined> => {
+    const statement = await driver.prepare('SELECT bytes FROM file_objects WHERE attachment_id = ?')
+    const row = await statement.get([attachmentId])
+    if (row === undefined) {
+      return undefined
+    }
+    return toBytes(row.bytes, 'file_objects', 'bytes')
+  }
+
+  /**
+   * 写原件。`sha256` / `byte_length` 由**调用方给的元数据**派生（这里不自己算摘要：
+   * 摘要算法是注入项，仓储算一遍就等于有第二套口径）。
+   */
+  const writeOriginal = async (attachmentId: string, bytes: Uint8Array): Promise<void> => {
+    const metaStatement = await driver.prepare('SELECT name, mime_type, payload FROM attachment_meta WHERE id = ?')
+    const metaRow = await metaStatement.get([attachmentId])
+    if (metaRow === undefined) {
+      // 外键会拦，但报错信息远不如这一句清楚（缺元数据时先写元数据是有序要求的）
+      throw new Error(`writeOriginal：attachment_meta 里没有 ${attachmentId}（必须先写元数据再写原件）`)
+    }
+    const mimeType = requireString(metaRow, 'mime_type', 'attachment_meta')
+    const payload = JSON.parse(requireString(metaRow, 'payload', 'attachment_meta')) as Record<string, unknown>
+    const sha256 = typeof payload.sha256 === 'string' ? payload.sha256 : ''
+    if (sha256 === '') {
+      throw new Error(`writeOriginal：${attachmentId} 的 payload 里没有 sha256，无法登记原件摘要`)
+    }
+    const insert = await driver.prepare(
+      `INSERT OR REPLACE INTO file_objects (attachment_id, sha256, byte_length, mime_type, bytes, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    )
+    await insert.run([attachmentId, sha256, bytes.byteLength, mimeType, bytes, now()])
+  }
+
+  const deleteOriginal = async (attachmentId: string): Promise<void> => {
+    const statement = await driver.prepare('DELETE FROM file_objects WHERE attachment_id = ?')
+    await statement.run([attachmentId])
+  }
+
+  const readServerId = async (attachmentId: string): Promise<string | undefined> => {
+    const statement = await driver.prepare('SELECT server_id FROM attachment_meta WHERE id = ?')
+    const row = await statement.get([attachmentId])
+    if (row === undefined) {
+      return undefined
+    }
+    return optionalString(row, 'server_id')
+  }
+
+  const saveServerId = async (attachmentId: string, serverId: string): Promise<void> => {
+    const statement = await driver.prepare('UPDATE attachment_meta SET server_id = ? WHERE id = ?')
+    const result = await statement.run([serverId, attachmentId])
+    if (result.changes === 0) {
+      throw new Error(`saveServerId：attachment_meta 里没有 ${attachmentId}（不能给不存在的附件挂服务端 id）`)
+    }
+  }
+
+  /** 进度行 → `ParseProgress`。`content` 里是 JSON（见文件头的表结构局限）。 */
+  const readParseProgress = async (attachmentId: string): Promise<ParseProgress | undefined> => {
+    const statement = await driver.prepare(
+      'SELECT char_count, content, schema_version FROM attachment_texts WHERE attachment_id = ? AND parser_version = ?',
+    )
+    const row = await statement.get([attachmentId, PARSE_PROGRESS_PARSER_VERSION])
+    if (row === undefined) {
+      return undefined
+    }
+    assertSupportedSchemaVersion('attachment_texts', requireNumber(row, 'schema_version', 'attachment_texts'))
+    const content = optionalString(row, 'content')
+    if (content === undefined) {
+      throw new Error(`attachment_texts 的进度行缺 content（attachment_id=${attachmentId}）`)
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(content)
+    } catch (error) {
+      throw new Error(
+        `attachment_texts 的进度行不是合法 JSON（attachment_id=${attachmentId}）：${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      )
+    }
+    const record = parsed as Record<string, unknown>
+    return {
+      attachmentId,
+      cursor: requireNumber(row, 'char_count', 'attachment_texts'),
+      text: typeof record.text === 'string' ? record.text : '',
+      carryHex: typeof record.carryHex === 'string' ? record.carryHex : '',
+      done: record.done === true,
+    }
+  }
+
+  const saveParseProgress = async (progress: ParseProgress): Promise<void> => {
+    const insert = await driver.prepare(
+      `INSERT OR REPLACE INTO attachment_texts
+       (attachment_id, parser_version, status, char_count, content, updated_at, schema_version)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+    const params: SqlParams = [
+      progress.attachmentId,
+      PARSE_PROGRESS_PARSER_VERSION,
+      // 'skipped' 是「这行不是解析结果」的准确表达（'ok' 要求 content 非空，语义也不对）
+      'skipped',
+      progress.cursor,
+      JSON.stringify({ text: progress.text, carryHex: progress.carryHex, done: progress.done }),
+      now(),
+      textsVersion,
+    ]
+    await insert.run(params)
+  }
+
+  const ports: AttachmentPorts = {
+    readMeta,
+    writeMeta,
+    readOriginal,
+    writeOriginal,
+    deleteOriginal,
+    readParseProgress,
+    saveParseProgress,
+    readServerId,
+    saveServerId,
+  }
+
+  /**
+   * 解析文本缓存：键 `<sha256>@<parserVersion>`，行落在 `attachment_texts`
+   * （`attachment_id = att:<sha256>`，`parser_version` = 版本，`status='ok'`，`content` = 正文）。
+   */
+  const textCache: ParserCachePort = {
+    read: async (key) => {
+      const { sha256, parserVersion } = splitCacheKey(key)
+      const statement = await driver.prepare(
+        'SELECT status, char_count, content, schema_version FROM attachment_texts WHERE attachment_id = ? AND parser_version = ?',
+      )
+      const row = await statement.get([attachmentIdOfSha(sha256), parserVersion])
+      if (row === undefined) {
+        return undefined
+      }
+      assertSupportedSchemaVersion('attachment_texts', requireNumber(row, 'schema_version', 'attachment_texts'))
+      const status = requireString(row, 'status', 'attachment_texts')
+      if (status !== 'ok') {
+        // 失败 / 跳过的行不是缓存命中：重试逻辑只看命中与否，把失败读成命中会永久锁死
+        return undefined
+      }
+      const content = optionalString(row, 'content')
+      if (content === undefined) {
+        throw new Error(`attachment_texts 的 ok 行缺 content（attachment_id=${attachmentIdOfSha(sha256)}）`)
+      }
+      const document: ParsedDocument = {
+        parserId: parserVersion.split('@')[0] ?? parserVersion,
+        parserVersion,
+        sha256,
+        text: content,
+        // 表里没有 warnings 列（见文件头）：缓存命中时这一项为空，正文与版本不受影响
+        warnings: [],
+      }
+      return document
+    },
+    write: async (key, document) => {
+      const { sha256, parserVersion } = splitCacheKey(key)
+      const insert = await driver.prepare(
+        `INSERT OR REPLACE INTO attachment_texts
+         (attachment_id, parser_version, status, char_count, content, updated_at, schema_version)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      await insert.run([
+        attachmentIdOfSha(sha256),
+        parserVersion,
+        'ok',
+        document.text.length,
+        document.text,
+        now(),
+        textsVersion,
+      ])
+    },
+  }
+
+  return { ports, textCache }
+}
