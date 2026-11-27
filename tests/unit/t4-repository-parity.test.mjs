@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { installTsResolve } from '../helpers/dom-env.mjs'
+import { FAKE_SUMMARY_ORDER, makeFakeRepo } from '../helpers/fake-repository.mjs'
 import { CONTRACT_CASES, makeRichSession, makeSession, plain } from '../helpers/repository-contract.mjs'
 
 installTsResolve()
@@ -16,49 +17,11 @@ const { openDB } = await import('idb')
 const db = await import('../../src/services/chat/db.ts')
 const storage = await import('../../src/services/chat/storage/index.ts')
 
-const clone = (v) => structuredClone(v)
-const summaryOf = (s) => ({
-  id: s.id, title: s.title, createdAt: s.createdAt, updatedAt: s.updatedAt,
-  ...(s.pinnedAt === undefined ? {} : { pinnedAt: s.pinnedAt }),
-})
-
 /**
- * 与 P3-a「内存 fake」同语义的实现（结构化克隆存取、按 id 覆盖、附件按 id 单份共用）。
- * 为什么在这里重写：P3-a 的 makeFakeRepo 定义在 p3a-fake-repository-contract.test.mjs 里，
- * import 它会把那 33 条合同用例连带注册进本文件，且它没有导出到 helpers —— 见报告的接线缺口 G6。
+ * 内存 fake 后端来自 tests/helpers/fake-repository.mjs（与 P3-a 合同套件同一份实现）：
+ * 以前这里内联抄了一份「同语义」副本，两份实现会各自漂移（W5-5 / G6 的接线缺口）；
+ * 现在只用 `makeFakeRepo(fault?)`，fault 用来做负控（'drop-fields' 故意丢字段）。
  */
-const makeFakeRepo = ({ dropFields = [] } = {}) => {
-  const sessions = new Map()
-  const files = new Map()
-  const keep = (s) => {
-    const copy = clone(s)
-    for (const path of dropFields) {
-      const [msgIndex, field] = path.split('.')
-      if (field === undefined) { delete copy[msgIndex] } else if (copy.messages?.[msgIndex]) { delete copy.messages[msgIndex][field] }
-    }
-    return copy
-  }
-  return {
-    async loadSessionSummaries() { return [...sessions.values()].map(summaryOf) },
-    async loadSession(id) { return sessions.has(id) ? clone(sessions.get(id)) : undefined },
-    async saveSession(session, fs = []) {
-      const staged = fs.map((f) => [f.id, f.blob])
-      for (const [id, blob] of staged) { files.set(id, blob) }
-      sessions.set(session.id, keep(session))
-    },
-    async pinSession(id, pinnedAt) {
-      const s = sessions.get(id)
-      if (!s) { return }
-      if (pinnedAt === undefined) { delete s.pinnedAt } else { s.pinnedAt = pinnedAt }
-    },
-    async renameSession(id, title) {
-      const s = sessions.get(id)
-      if (s) { s.title = title }
-    },
-    async deleteSession(id) { sessions.delete(id) },
-    async loadFile(id) { return files.get(id) },
-  }
-}
 
 /** 每个用例前清空三个正式 store（独立连接，不动 db.ts 缓存的连接）。 */
 const idbRepo = async () => {
@@ -70,8 +33,8 @@ const idbRepo = async () => {
 }
 
 /** 同一批数据分别喂给两个后端，逐条比 load 结果。 */
-const parity = async (sessions, { fakeOpts } = {}) => {
-  const fake = makeFakeRepo(fakeOpts)
+const parity = async (sessions, { fault } = {}) => {
+  const fake = makeFakeRepo(fault)
   const real = await idbRepo()
   const out = { fake: [], real: [] }
   for (const s of sessions) {
@@ -97,6 +60,8 @@ test('链路2-a 富会话（多分支树 + 附件引用 + 状态字段）：fake
   assert.deepEqual(r.real, sessions.map(plain), 'IDB 的 loadSession 必须等于原值')
   assert.deepEqual(r.fakeSummaries, r.realSummaries, '两个后端的摘要集合必须深相等')
   assert.deepEqual(r.realOrder, [...r.realOrder].sort(), 'IDB 声明 summaryOrder=id-asc，实测必须升序')
+  // 内存 fake 的顺序口径由 helper 声明（不在这里再写一遍字面量）：unspecified = 「不作保证」，只能按集合比
+  assert.equal(FAKE_SUMMARY_ORDER.summaryOrder, 'unspecified', '内存 fake 的顺序口径必须仍是 unspecified')
   assert.deepEqual(r.fakeOrder, ['t4-rich', 't4-plain'], '内存 fake 是插入序（=unspecified），调用方须自行排序')
 })
 
@@ -127,7 +92,7 @@ test('链路2-c 附件：两个后端都可按 id 取回同一份字节（共用
 
 test('负控：丢字段的 fake 必须让「深相等」变红（证明该断言有鉴别力）', async () => {
   const sessions = [makeRichSession('t4-neg')]
-  const r = await parity(sessions, { fakeOpts: { dropFields: ['0.selectedChildId', 'rootMessageId'] } })
+  const r = await parity(sessions, { fault: 'drop-fields' })
   assert.notDeepEqual(r.fake, r.real, '丢字段的 fake 不应与 IDB 相等')
   assert.throws(() => assert.deepEqual(r.fake, r.real))
 })

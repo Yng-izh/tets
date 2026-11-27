@@ -2,7 +2,7 @@
 /**
  * check-architecture.mjs —— 03-architecture §2.2 源码依赖门禁（纯 Node，零依赖，不需要 pnpm）。
  *
- * 只固化「当前代码已满足」的分层规则；已违反的写进下面的 ALLOWLIST（带理由 + 数量上限，只能减不能增）。
+ * 只固化「当前代码已满足」的分层规则；已违反的写进下面的 ALLOWLIST（带理由 + 每条的最多命中次数 max + 条目数上限，只能减不能增）。
  * 退出码：0 通过；1 有违规（或 allowlist 超限/过期/缺理由）；2 工具故障（扫描范围为空、读不到、相对 import 解析不到）。
  * 违规输出：`<file>:<line>  <RULE-ID>  <说明>`。
  *
@@ -25,7 +25,7 @@ export const RULES = [
   { id: 'ARCH-CONTRACTS-INBOUND', spec: '§2 Contracts', text: 'contracts/ 只被依赖：其文件只能 import 同一 contracts 目录，不得反向依赖上层或平台库' },
   { id: 'ARCH-SVC-NO-UI', spec: '§2 Feature/Infra 不得依赖 Presentation/Shell', text: 'src/services 不得 import src/app、src/components、src/styles' },
   { id: 'ARCH-UI-NO-INFRA', spec: 'D03', text: 'src/components 与 src/app 不得直接 import idb/@capacitor/DB 仓库/网络客户端/ours 传输层' },
-  { id: 'ARCH-ALLOWLIST', spec: 'D07', text: 'allowlist 必须带理由、精确到文件、条目数 ≤ 上限、不得有过期（未命中）条目' },
+  { id: 'ARCH-ALLOWLIST', spec: 'D07', text: 'allowlist 必须带理由、精确到文件、写明最多命中次数 max 且与实际命中数逐一吻合、条目数 ≤ 上限、不得有过期（未命中）条目' },
 ]
 
 export const CONFIG = {
@@ -70,21 +70,26 @@ export const CONFIG = {
 
 // ───────────────────────── allowlist：已违反的规则，显式登记（只能减不能增） ─────────────────────────
 // key = rule + file + detail；detail 对 import 类是说明符，对 UI/依赖类是解析后的目标路径或外部包名。
-// 数量上限 ALLOW_MAX 是「当前存量」；新增违规不得靠加条目放行（条目数超上限即红），修掉后删条目并下调上限。
+// **max = 这条条目允许的命中次数上限（review-p2-unified-rereview 的修复点）**：
+//   旧口径只按「rule + file」放行，条目一登记，该文件里任意数量的同类违规都被放行
+//   （实测：pureSessions.ts 登记 1 处 Date 之后，再叠 10 处 Date.now() 仍然 PASS）。
+//   现在 max 必须与该 (rule,file,detail) 的**实际命中数逐一吻合**：超出即红（超出的那几处按违规报出），
+//   虚高也红（要求下调）。新增违规不得靠加条目或抬 max 放行：条目数上限 ALLOW_MAX 只能减，
+//   且既有条目的 max 也不得抬（改了就得在报告里说明为什么这处旧违规变多了）。
 export const ALLOW_MAX = { 'ARCH-UI-NO-INFRA': 9, 'ARCH-PURE-NONDET': 1 }
 const UI = 'ARCH-UI-NO-INFRA'
 const LEGACY = '旧代码存量（59f9f84f 基线即存在）；迁移到用例/ViewModel 后删除条目并下调上限'
 export const ALLOWLIST = [
-  { rule: 'ARCH-PURE-NONDET', file: 'src/services/chat/pureSessions.ts', detail: 'Date', reason: 'startOfDay 用 new Date(time).setHours 按本地时区取日界；时间由调用方传入，非时钟读取，但依赖运行环境时区（P2 审查 F3）。后续改为注入 startOfDay/时区后删条目并把上限降到 0' },
-  { rule: UI, file: 'src/components/messages/MessageFile.tsx', detail: 'src/services/chat/db.ts', reason: `${LEGACY}：组件直接 loadFile 读 IndexedDB` },
-  { rule: UI, file: 'src/components/settings/ApiConfigFields.tsx', detail: 'src/services/api/client.ts', reason: `${LEGACY}：组件直接 probeProvider 发网络请求` },
-  { rule: UI, file: 'src/components/settings/useApiKeyForm.ts', detail: 'src/services/api/client.ts', reason: `${LEGACY}：hook 直接 verifyApiKey 发网络请求` },
-  { rule: UI, file: 'src/components/settings/AppUpdateField.tsx', detail: '@capacitor/core', reason: `${LEGACY}：组件直接 registerPlugin 调原生桥` },
-  { rule: UI, file: 'src/components/settings/FeedbackDialog.tsx', detail: '@capacitor/core', reason: `${LEGACY}：组件直接用 Capacitor 探测平台` },
-  { rule: UI, file: 'src/components/settings/OursServicesDialog.tsx', detail: 'src/services/ours/api.ts', reason: `${LEGACY}：组件直接调 ours 业务 API` },
-  { rule: UI, file: 'src/components/settings/OursServicesDialog.tsx', detail: 'src/services/ours/transport.ts', reason: `${LEGACY}：组件直接用 httpTransport/openPayLinkInApp` },
-  { rule: UI, file: 'src/components/settings/PaymentRecordsDialog.tsx', detail: 'src/services/ours/api.ts', reason: `${LEGACY}：仅 type 导入 OursMessageKey（D01 要求 type-only 也算）` },
-  { rule: UI, file: 'src/components/settings/PaymentRecordsDialog.tsx', detail: 'src/services/ours/transport.ts', reason: `${LEGACY}：组件直接用 httpTransport` },
+  { rule: 'ARCH-PURE-NONDET', file: 'src/services/chat/pureSessions.ts', detail: 'Date', max: 1, reason: 'startOfDay 用 new Date(time).setHours 按本地时区取日界；时间由调用方传入，非时钟读取，但依赖运行环境时区（P2 审查 F3）。后续改为注入 startOfDay/时区后删条目并把上限降到 0' },
+  { rule: UI, file: 'src/components/messages/MessageFile.tsx', detail: 'src/services/chat/db.ts', max: 1, reason: `${LEGACY}：组件直接 loadFile 读 IndexedDB` },
+  { rule: UI, file: 'src/components/settings/ApiConfigFields.tsx', detail: 'src/services/api/client.ts', max: 1, reason: `${LEGACY}：组件直接 probeProvider 发网络请求` },
+  { rule: UI, file: 'src/components/settings/useApiKeyForm.ts', detail: 'src/services/api/client.ts', max: 1, reason: `${LEGACY}：hook 直接 verifyApiKey 发网络请求` },
+  { rule: UI, file: 'src/components/settings/AppUpdateField.tsx', detail: '@capacitor/core', max: 1, reason: `${LEGACY}：组件直接 registerPlugin 调原生桥` },
+  { rule: UI, file: 'src/components/settings/FeedbackDialog.tsx', detail: '@capacitor/core', max: 1, reason: `${LEGACY}：组件直接用 Capacitor 探测平台` },
+  { rule: UI, file: 'src/components/settings/OursServicesDialog.tsx', detail: 'src/services/ours/api.ts', max: 1, reason: `${LEGACY}：组件直接调 ours 业务 API` },
+  { rule: UI, file: 'src/components/settings/OursServicesDialog.tsx', detail: 'src/services/ours/transport.ts', max: 1, reason: `${LEGACY}：组件直接用 httpTransport/openPayLinkInApp` },
+  { rule: UI, file: 'src/components/settings/PaymentRecordsDialog.tsx', detail: 'src/services/ours/api.ts', max: 1, reason: `${LEGACY}：仅 type 导入 OursMessageKey（D01 要求 type-only 也算）` },
+  { rule: UI, file: 'src/components/settings/PaymentRecordsDialog.tsx', detail: 'src/services/ours/transport.ts', max: 1, reason: `${LEGACY}：组件直接用 httpTransport` },
 ]
 
 // ───────────────────────── 源码解析 ─────────────────────────
@@ -451,33 +456,62 @@ const layerRules = (files) => {
 }
 
 // ───────────────────────── allowlist 应用 ─────────────────────────
+/**
+ * 放行粒度 = rule + file + detail + **最多命中次数 max**（review-p2-unified-rereview）。
+ * 每处命中按 (file, line) 顺序逐处消费条目额度，额度用完后的同类命中照旧算违规：
+ *   实际命中 > max → 超出的那几处红（附一条治理提示，说明是额度被突破，不要求「加条目/抬 max」）；
+ *   实际命中 < max → 条目虚高，红（要求把 max 下调到实际值）；
+ *   实际命中 = 0   → 条目过期，红（要求删条目并下调规则上限）；
+ *   max 缺失/非正整数 → 条目不合格，红。
+ */
 export const applyAllowlist = (violations, allowlist, caps) => {
   const gov = []
-  const used = new Set()
+  const govAt = (detail, msg) => gov.push(v('ARCH-ALLOWLIST', 'scripts/check-architecture.mjs', 0, detail, msg))
   const keyOf = (e) => `${e.rule}\u0000${e.file}\u0000${e.detail}`
+  const budget = new Map() // key → { max, entry, index }
   const entryKeys = new Set()
   const perRule = {}
   allowlist.forEach((e, i) => {
-    const where = `allowlist[${i}] ${e.rule} ${e.file}`
-    if (!e.reason || String(e.reason).trim().length < 4) gov.push(v('ARCH-ALLOWLIST', 'scripts/check-architecture.mjs', 0, where, `${where} 缺少理由`))
-    if (!e.file || /[*?]/.test(e.file) || !e.detail) gov.push(v('ARCH-ALLOWLIST', 'scripts/check-architecture.mjs', 0, where, `${where} 必须精确到文件与 detail，禁止通配`))
-    if (entryKeys.has(keyOf(e))) gov.push(v('ARCH-ALLOWLIST', 'scripts/check-architecture.mjs', 0, where, `${where} 重复条目`))
+    const at = `allowlist[${i}] ${e.rule} ${e.file}`
+    if (!e.reason || String(e.reason).trim().length < 4) govAt(at, `${at} 缺少理由`)
+    if (!e.file || /[*?]/.test(e.file) || !e.detail) govAt(at, `${at} 必须精确到文件与 detail，禁止通配`)
+    if (!Number.isInteger(e.max) || e.max < 1) govAt(at, `${at} 必须写明最多命中次数 max（正整数），当前 ${JSON.stringify(e.max)}`)
+    if (entryKeys.has(keyOf(e))) govAt(at, `${at} 重复条目`)
     entryKeys.add(keyOf(e))
+    budget.set(keyOf(e), { max: Number.isInteger(e.max) && e.max >= 1 ? e.max : 1, entry: e, index: i })
     perRule[e.rule] = (perRule[e.rule] ?? 0) + 1
   })
   for (const [rule, n] of Object.entries(perRule)) {
     const cap = caps[rule] ?? 0
-    if (n > cap) gov.push(v('ARCH-ALLOWLIST', 'scripts/check-architecture.mjs', 0, rule, `${rule} allowlist 条目 ${n} 超过上限 ${cap}（只能减不能增）`))
+    if (n > cap) govAt(rule, `${rule} allowlist 条目 ${n} 超过上限 ${cap}（只能减不能增）`)
   }
-  const remaining = violations.filter((x) => {
+  // 逐处消费额度：同一 key 只放行前 max 处，其余继续算违规（这是「同一文件后续违规被一起放行」的修复点）
+  const consumed = new Map()
+  const remaining = []
+  let allowed = 0
+  for (const x of [...violations].sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)) {
     const key = keyOf(x)
-    if (entryKeys.has(key)) { used.add(key); return false }
-    return true
-  })
-  for (const e of allowlist) {
-    if (!used.has(keyOf(e))) gov.push(v('ARCH-ALLOWLIST', 'scripts/check-architecture.mjs', 0, e.file, `过期条目（已无对应违规，请删除并下调上限）：${e.rule} ${e.file} ${e.detail}`))
+    const slot = budget.get(key)
+    const used = consumed.get(key) ?? 0
+    if (slot && used < slot.max) {
+      consumed.set(key, used + 1)
+      allowed += 1
+      continue
+    }
+    remaining.push(x)
   }
-  return { remaining, gov, allowed: violations.length - remaining.length, perRule }
+  for (const [key, slot] of budget) {
+    const actual = consumed.get(key) ?? 0
+    const at = `allowlist[${slot.index}] ${slot.entry.rule} ${slot.entry.file}`
+    if (actual === 0) govAt(slot.entry.file, `过期条目（已无对应违规，请删除并下调上限）：${slot.entry.rule} ${slot.entry.file} ${slot.entry.detail}`)
+    else if (actual < slot.max) govAt(at, `${at} 声明 max=${slot.max} 但实际只有 ${actual} 处（条目虚高，请把 max 下调到 ${actual}）`)
+  }
+  const overflow = remaining.filter((x) => budget.has(keyOf(x)))
+  if (overflow.length > 0) {
+    const list = overflow.map((x) => `${x.file}:${x.line}`).slice(0, 5).join(', ')
+    govAt('allowlist', `allowlist 额度被突破：${overflow.length} 处同类新增命中未被条目覆盖（${list}）；修代码，不要抬 max 或加条目`)
+  }
+  return { remaining, gov, allowed, perRule }
 }
 
 // ───────────────────────── 主流程 ─────────────────────────

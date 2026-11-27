@@ -15,6 +15,7 @@ const backends = await import('../../src/services/chat/protection/idbBackends.ts
 const { createHistoryCommitGuard } = await import('../../src/services/chat/protection/guard.ts')
 const { createIdbSnapshotPort, readLiveCountsFrom } = await import('../../src/services/chat/protection/idbAdapter.ts')
 const { webCryptoSha256 } = await import('../../src/services/chat/protection/canonical.ts')
+const restoreIdb = await import('../../src/services/chat/protection/restoreIdb.ts')
 
 const wipe = (name) => new Promise((resolve) => {
   const r = indexedDB.deleteDatabase(name)
@@ -145,6 +146,54 @@ test('F3 提交失败（真实 commit 的对象数校验）：旧两代原样', 
     return s.commit(b)
   } })
   await expectBlockedKeepsOld('commit', openWith(sabotage), before, /object count mismatch/)
+})
+
+// ───────── N3（review-dp-2-rereview）：3 代已提交 + 第 4 代注入失败，配额淘汰必须认受保护点（杀变异 M13a）─────────
+// 变异 M13a = `planRetention` 的配额淘汰不认 `protected`（applyQuota 里少判 g.protected）：
+// 旧用例只有「最近 N 代 + 最后一个非空点」，没有「已提交代里有受保护点」这个组合，所以 M13a 存活。
+// 这里走生产接线 restoreIdb.openRetentionGuardBackends（commitWithRetention → planRetention），
+// 配额按实测字节数算（B*2+1：3 代超限、任意 2 代不超限），让淘汰真的发生。
+const retentionOpen = (opts = {}, failCommitOn) => {
+  let calls = 0
+  return async () => {
+    calls += 1
+    const b = await restoreIdb.openRetentionGuardBackends(opts)
+    return calls === failCommitOn
+      ? { ...b, port: { ...b.port, commit: async () => { throw new Error('injected commit failure (N3)') } } }
+      : b
+  }
+}
+const genBytes = (g) => g.manifest.objects.reduce((n, o) => n + o.byteLength, 0)
+const retentionGuard = (opts, failCommitOn) => createHistoryCommitGuard('clear-history', { open: retentionOpen(opts, failCommitOn) })
+const markProtected = async (backupId) => {
+  const catalog = await restoreIdb.openIdbSnapshotCatalog()
+  try { await catalog.setProtected(backupId, true) } finally { catalog.close() }
+}
+
+test('N3 3 代已提交（其中一代受保护）+ 第 4 代提交失败：配额淘汰不得删掉受保护代', async () => {
+  await reset()
+  await seedLive(goodData())
+  // gen1 / gen2：先不给配额，拿同一份现场数据的稳定字节数 B（配额按实测值算，不拍脑袋写大数）
+  await retentionGuard()(async () => {})
+  await retentionGuard()(async () => {})
+  const before = await dump()
+  assert.deepEqual(before.gens.map((g) => g.generation), [1, 2])
+  const B = genBytes(before.gens[0])
+  assert.equal(genBytes(before.gens[1]), B, '同一份现场数据的每代字节数必须相同，配额才算得出')
+  await markProtected(before.gens[0].backupId) // 用户把最旧那代标成保护点（恢复页的操作）
+  const quota = B * 2 + 1 // 3 代 > 配额，任意 2 代 ≤ 配额
+  // gen3：配额淘汰只能从「可淘汰点」里挑 → 受保护的 gen1 必须活着，被淘汰的是 gen2
+  await retentionGuard({ quotaBytes: quota })(async () => {})
+  const after3 = await dump()
+  assert.deepEqual(after3.gens.map((g) => g.generation), [1, 3], `配额淘汰删错了代（受保护点被删 = 变异 M13a）：${after3.summary}`)
+  assert.equal(after3.gens[0].protected, true, `受保护标记必须还在：${after3.summary}`)
+  // gen4：提交失败 → 已提交代原样；受保护代仍在，配额淘汰没有删掉它
+  let ran = false
+  await assert.rejects(retentionGuard({ quotaBytes: quota }, 1)(async () => { ran = true }), /injected commit failure/)
+  assert.equal(ran, false, '提交失败时破坏性操作不得执行')
+  const after4 = await dump()
+  assert.deepEqual(after4.gens, after3.gens, '第 4 代提交失败后已提交代必须原样（受保护代未被配额淘汰删掉）')
+  assert.deepEqual(after4.keys, after3.keys, '对象也必须原样')
 })
 
 // ───────── 低②：现场库不存在时只读探测，不得创建空 chat-demo@1 ─────────

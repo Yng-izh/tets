@@ -130,6 +130,11 @@ const FORBIDDEN_GLOBAL = [
 /** 扫一段源码，返回命中的违规名（去重）。closure=true 只用旧口径（闭包里的 utils/format 等合法使用 Date，不在纯度范围内） */
 export const scanSource = (source, { closure = false } = {}) => {
   const code = stripI18nTypeImports(stripComments(source))
+  // R5（全局标识符）先剥离字符串字面量 / 模板文本 / 注释，再判标识符：
+  // 旧口径把文案里的 'window.' / 'globalThis.' 也当成违规（review-p2-unified-rereview 的误报），
+  // 结果是后来的人为了让守卫绿去放宽规则。剥离只作用于「标识符」这一半 ——
+  // import 说明符仍从带字符串的 code 里取；模板 `${…}` 里的表达式保留，所以 `${window.x}` 仍然红。
+  const bare = arch.codeOnly(source)
   const hits = new Set()
   for (const specifier of specifiersOf(code)) {
     for (const rule of FORBIDDEN_SPECIFIER) {
@@ -139,7 +144,7 @@ export const scanSource = (source, { closure = false } = {}) => {
     }
   }
   for (const rule of FORBIDDEN_GLOBAL) {
-    if (rule.re.test(code)) {
+    if (rule.re.test(bare)) {
       hits.add(`global:${rule.name}`)
     }
   }
@@ -312,6 +317,39 @@ test('[3b] pure 文件集合含 pureMessages / pureSessions / waitHintController
     assert.ok(names.includes(f), `${f} 应在扫描集合里`)
   }
   assert.deepEqual([...PURITY_ALLOW], [['src/services/chat/pureSessions.ts', ['global:Date']]])
+})
+
+// review-p2-unified-rereview：R5 标识符扫描先把字符串字面量/模板文本/注释剥离，再判标识符。
+// 剥离前，字符串里的 'window.' / 'globalThis.' 会被当成违规命中 → 误报 → 后来的人为了让守卫绿去放宽规则。
+// 剥离后必须仍然抓住真违规（否则就是拿安静换漏检），所以下面两半都要断言。
+const PLATFORM_NAMES = [
+  ['const w = window.innerWidth', 'global:window.'],
+  ['const d = document.title', 'global:document.'],
+  ["const k = localStorage.getItem('k')", 'global:localStorage'],
+  ["const o = indexedDB.open('x')", 'global:indexedDB'],
+  ['const n = navigator.onLine', 'global:navigator.'],
+  ['const g = globalThis.x', 'global:globalThis'],
+  ['const s = self.document', 'global:self.'],
+  ['const c = Capacitor.isNativePlatform()', 'global:Capacitor'],
+]
+
+test('[3c] R5 剥离：字符串/模板文本/注释里的平台名不误报，同样的名字出现在代码里仍然红', () => {
+  // 只在文本里出现 → 零命中（旧口径会报 global:window./global:globalThis 等）
+  const asText = [
+    "export const a = 'window.innerWidth document.title localStorage globalThis indexedDB navigator.onLine'",
+    'export const b = `document.body self.eval globalThis.x Capacitor`',
+    "export const c = \"Capacitor.isNativePlatform() window['x']\"",
+    '// window. globalThis. document.\n/* localStorage indexedDB navigator. */\nexport const d = 1',
+  ]
+  for (const source of asText) assert.deepEqual(scanSource(source), [], `文本里的平台名被误报：${source}`)
+  // 负控：同样的名字出现在真实代码里（含模板 ${} 表达式）必须仍然红
+  for (const [source, expected] of PLATFORM_NAMES) {
+    assert.ok(scanSource(source).includes(expected), `剥离后漏掉了真违规 ${expected}：${source}`)
+  }
+  assert.ok(scanSource('const t = `${window.innerWidth}`').includes('global:window'), '模板 ${} 里的表达式不得被当成文本剥掉')
+  // 同一文件里「文本 + 真代码」共存：真代码那条仍须报出（不做整文件放过）
+  const mixed = scanSource("export const a = 'window.innerWidth'\nexport const b = window.innerHeight")
+  assert.ok(mixed.includes('global:window.'), `共存时真代码仍须报出：${mixed.join(',')}`)
 })
 
 test('[4] 负向自证：真实闭包里临时注入违规后会被抓到', () => {

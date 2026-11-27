@@ -16,7 +16,8 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
-const { main } = await import(pathToFileURL(path.join(ROOT, 'scripts', 'check-architecture.mjs')).href)
+const arch = await import(pathToFileURL(path.join(ROOT, 'scripts', 'check-architecture.mjs')).href)
+const { main } = arch
 
 const CLEAN = {
   'src/services/limits.ts': 'export const LIMITS = { a: 1 }\n',
@@ -174,7 +175,7 @@ test('[9] ARCH-UI-NO-INFRA：components/app 直接依赖 DB / 网络 / 原生桥
 })
 
 const DB_IMPORT = { 'src/components/Ok.tsx': "import { loadFile } from '../services/chat/db.js'\nexport const Ok = loadFile\n" }
-const ENTRY = { rule: 'ARCH-UI-NO-INFRA', file: 'src/components/Ok.tsx', detail: 'src/services/chat/db.ts', reason: '旧代码存量，迁移后删除' }
+const ENTRY = { rule: 'ARCH-UI-NO-INFRA', file: 'src/components/Ok.tsx', detail: 'src/services/chat/db.ts', max: 1, reason: '旧代码存量，迁移后删除' }
 const GOV = 'scripts/check-architecture.mjs:0'
 
 test('[10] allowlist：登记的存量放行并计数；新增违规 / 超上限 / 过期 / 缺理由 / 通配 都变红', () => {
@@ -219,11 +220,16 @@ test('[12] 修复违规样例后恢复通过（负控可逆，证明红不是样
   assert.equal(run(dir).code, 0)
 })
 
-test('[13] 真实仓库：check:architecture exit 0，且 allowlist 数量与上限一致', () => {
+test('[13] 真实仓库：check:architecture exit 0，且 allowlist 数量与上限一致、每条都写明了命中次数', () => {
   const r = exec([])
   assert.equal(r.code, 0, r.out)
   assert.match(r.out, /check:architecture PASS/)
   assert.match(r.out, /规则 10 条/)
+  // 条目额度：每条必须写明 max（正整数），且各规则条目数正好用满上限（10/10，只减不增）
+  assert.equal(arch.ALLOWLIST.length, 10)
+  for (const e of arch.ALLOWLIST) assert.ok(Number.isInteger(e.max) && e.max >= 1, `${e.file} 缺少命中次数 max`)
+  assert.equal(arch.ALLOWLIST.reduce((n, e) => n + e.max, 0), 10, '现有 10 条条目每条各放行 1 处，合计 10')
+  assert.deepEqual(arch.ALLOW_MAX, { 'ARCH-UI-NO-INFRA': 9, 'ARCH-PURE-NONDET': 1 })
 })
 
 // ───────────── C6-fix：纯度守卫（非确定性 / 平台全局 / 显式纯文件清单）─────────────
@@ -318,7 +324,7 @@ test('[18] 显式纯文件清单：文件缺失 → exit 2（失败关闭）；�
 
 test('[19] 纯度 allowlist：登记后放行；超上限、过期、新增同类命中仍红', () => {
   const file = 'src/services/chat/pureSessions.ts'
-  const entry = { rule: 'ARCH-PURE-NONDET', file, detail: 'Date', reason: '本地时区取日界，后续改注入' }
+  const entry = { rule: 'ARCH-PURE-NONDET', file, detail: 'Date', max: 1, reason: '本地时区取日界，后续改注入' }
   const dir = makeTree({ [file]: 'export const t = new Date(1).setHours(0)\n' })
   assert.equal(run(dir, allowFile(dir, [entry], { 'ARCH-PURE-NONDET': 1 })).code, 0)
   assertRed(dir, 'ARCH-ALLOWLIST', GOV, allowFile(dir, [entry], { 'ARCH-PURE-NONDET': 0 }))
@@ -328,4 +334,32 @@ test('[19] 纯度 allowlist：登记后放行；超上限、过期、新增同�
   // 违规已修 → 条目过期
   const fixed = makeTree()
   assertRed(fixed, 'ARCH-ALLOWLIST', GOV, allowFile(fixed, [entry], { 'ARCH-PURE-NONDET': 1 }))
+})
+
+// ───────────── review-p2-unified-rereview：allowlist 从「文件+规则」升级为「文件+规则+最多命中次数」─────────────
+test('[20] allowlist 额度：同文件同规则的第二次命中不得被一条 max=1 的条目一起放行', () => {
+  const file = 'src/services/chat/pureSessions.ts'
+  const entry = { rule: 'ARCH-PURE-NONDET', file, detail: 'Date', max: 1, reason: '本地时区取日界，后续改注入' }
+  const caps = { 'ARCH-PURE-NONDET': 1 }
+  // 1 处命中：额度正好用满 → 绿
+  const one = makeTree({ [file]: 'export const t = new Date(1).setHours(0)\n' })
+  assert.equal(run(one, allowFile(one, [entry], caps)).code, 0)
+  // 同文件再叠 3 处同类命中：旧口径（按文件+规则放行）会全部放行 → 现在必须红，且只放行额度内那 1 处
+  const four = makeTree({ [file]: 'export const t = new Date(1)\nexport const a = Date.now()\nexport const b = Date.now()\nexport const c = Date.now()\n' })
+  const r = run(four, allowFile(four, [entry], caps))
+  assert.equal(r.code, 1, `3 处超额命中必须红：\n${r.out}`)
+  for (const line of [2, 3, 4]) assert.ok(r.out.includes(`${file}:${line}  ARCH-PURE-NONDET`), `第 ${line} 行必须报红：\n${r.out}`)
+  assert.ok(!r.out.includes(`${file}:1  ARCH-PURE-NONDET`), `额度内第 1 处仍应放行：\n${r.out}`)
+  // 声明次数与实际吻合（4 处 → max=4）才放行：证明拦的是「次数」而不是同类一律禁
+  assert.equal(run(four, allowFile(four, [{ ...entry, max: 4 }], caps)).code, 0)
+})
+
+test('[21] allowlist 次数治理：缺 max / 非正整数 / 声明次数虚高 都变红', () => {
+  const dir = makeTree(DB_IMPORT)
+  const caps = { 'ARCH-UI-NO-INFRA': 1 }
+  const base = { rule: 'ARCH-UI-NO-INFRA', file: 'src/components/Ok.tsx', detail: 'src/services/chat/db.ts', reason: '旧存量' }
+  assertRed(dir, 'ARCH-ALLOWLIST', GOV, allowFile(dir, [base], caps)) // 缺 max
+  assertRed(dir, 'ARCH-ALLOWLIST', GOV, allowFile(dir, [{ ...base, max: 1.5 }], caps)) // 非正整数
+  assertRed(dir, 'ARCH-ALLOWLIST', GOV, allowFile(dir, [{ ...base, max: 3 }], caps)) // 声明 3 处、实际 1 处
+  assert.match(run(dir, allowFile(dir, [{ ...base, max: 3 }], caps)).out, /实际只有 1 处/)
 })
