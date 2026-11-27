@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { ApiError, verifyApiKey } from '../../services/api/client.js'
+// F04 用例：Key 校验与错误文案都走 probeUseCase，hook 不再直接依赖 network 客户端（D03）
+import { apiErrorLocalMessage, resolveCapabilities } from '../../services/api/probeUseCase.js'
 import { classifyApiError } from '../../services/api/errors.js'
 import { checkApiKeyBeforeSend, recordKeySuccess, setApiKey } from '../../services/api/apiConfig.js'
 import { clearApiKeyFormatBlocked } from './settingsDialogState.js'
@@ -19,6 +20,9 @@ export const useApiKeyForm = (
   const [verifying, setVerifying] = useState(false)
   const [failure, setFailure] = useState<{ cause: unknown } | null>(null)
   const cause = failure?.cause
+  // 持久化过的错误文案可能来自别的版本：未识别的 key 走上报 + 兜底。
+  // localMessage 经用例取（组件不认识 ApiError 类，见 probeUseCase）
+  const localMessage = failure === null ? undefined : apiErrorLocalMessage(cause)
   const error =
     failure === null
       ? null
@@ -28,10 +32,9 @@ export const useApiKeyForm = (
           ? t('commonNetworkErrorToast')
           : t('apiKeyVerificationFailed', {
               message:
-                cause instanceof ApiError && cause.localMessage
-                  ? // 持久化过的错误文案可能来自别的版本：未识别的 key 走上报 + 兜底。
-                    // 这里是 render 体内求值，裸 `t(key)` 一旦缺 key 就会把整个设置页换成错误页（#314）
-                    translateUntrusted(cause.localMessage.key, cause.localMessage.params)
+                localMessage !== undefined
+                  ? // 这里是 render 体内求值，裸 `t(key)` 一旦缺 key 就会把整个设置页换成错误页（#314）
+                    translateUntrusted(localMessage.key, localMessage.params)
                   : cause instanceof Error
                     ? cause.message
                     : String(cause),
@@ -55,7 +58,7 @@ export const useApiKeyForm = (
     setVerifying(true)
     setFailure(null)
     try {
-      await verifyApiKey(apiKey)
+      await resolveCapabilities(apiKey)
       // #451：GET /models 成功 = 这把 Key 现在真的被上游认了，记一次「确认可用」
       // （「最近一次成功使用」的五个写入点之一，见 services/invite/keyIdentity.ts 文件头）
       recordKeySuccess(apiKey)

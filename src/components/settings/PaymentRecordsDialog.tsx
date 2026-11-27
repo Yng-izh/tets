@@ -12,13 +12,12 @@ import { useCallback, useEffect, useState } from 'react'
 import { useApiConfig } from '../../services/api/apiConfig.js'
 import { useTranslate } from '../../i18n/index.js'
 import {
-  fetchPaymentRecords,
   type PaymentRecord,
   type PaymentRecordsData,
   type PaymentRecordStatus,
 } from '../../services/ours/paymentRecords.js'
-import type { OursMessageKey } from '../../services/ours/api.js'
-import { httpTransport } from '../../services/ours/transport.js'
+// F07 用例：取数与文案 key 都走 useCases，组件不再直接依赖 ours 传输层（D03）
+import { listPaymentRecords, type OursMessageKey } from '../../services/ours/useCases.js'
 import { copyText } from '../../utils/clipboard.js'
 import { Button } from '../base/Button.js'
 import { Modal } from '../base/Modal.js'
@@ -58,7 +57,7 @@ export const PaymentRecordsDialog = ({ onClose }: { onClose: () => void }) => {
 
   const load = useCallback(async () => {
     setView({ status: 'loading' })
-    const result = await fetchPaymentRecords(apiKey, httpTransport)
+    const result = await listPaymentRecords(apiKey)
     setView(result.kind === 'ok' ? { status: 'ok', data: result.data } : { status: 'error', messageKey: result.messageKey })
   }, [apiKey])
 

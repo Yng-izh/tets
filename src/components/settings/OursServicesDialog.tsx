@@ -9,12 +9,14 @@ import {
 } from '../../services/api/apiConfig.js'
 import { useTranslate } from '../../i18n/index.js'
 import {
-  fetchPayLink,
   formatPoints,
-  probeApiKey,
+  openPayLink,
+  oursTransport,
+  probeOursKey,
+  redeemCode,
   type OursKeyProbe,
   type OursMessageKey,
-} from '../../services/ours/api.js'
+} from '../../services/ours/useCases.js'
 import {
   applyForKey,
   claimMessageKeyFor,
@@ -23,7 +25,6 @@ import {
   isEmailShape,
   isInviteCodeShape,
   normalizeInviteCode,
-  redeemCardMigrated,
   redeemInviteCode,
   runWithDeviceSelfHeal,
   sendEmailCode,
@@ -62,7 +63,7 @@ import {
   markDeviceBackupHintSeen,
   shouldShowDeviceBackupHint,
 } from '../../services/invite/device.js'
-import { httpTransport, openPayLinkInApp } from '../../services/ours/transport.js'
+
 import { copyText } from '../../utils/clipboard.js'
 import { Button } from '../base/Button.js'
 import { Modal } from '../base/Modal.js'
@@ -327,7 +328,7 @@ const OursServicesDialog = ({ onClose }: { onClose: () => void }) => {
    * 顺带处理第 5 点：已绑邮箱 → 不再提示「复制设备码备份」（账号可以靠邮箱找回）。
    */
   const probeEmail = async (device: string) => {
-    const status = await fetchEmailStatus(device, httpTransport, deviceFpRef.current)
+    const status = await fetchEmailStatus(device, oursTransport, deviceFpRef.current)
     if (!alive.current) {
       return
     }
@@ -372,7 +373,7 @@ const OursServicesDialog = ({ onClose }: { onClose: () => void }) => {
     setEmailConflict(null)
     const result = await sendEmailCode(
       { deviceId, email: emailInput },
-      httpTransport,
+      oursTransport,
       deviceFpRef.current
     )
     if (!alive.current) {
@@ -407,7 +408,7 @@ const OursServicesDialog = ({ onClose }: { onClose: () => void }) => {
       choice === undefined
         ? { deviceId, email: emailInput, code: emailCode }
         : { deviceId, email: emailInput, code: emailCode, choice },
-      httpTransport,
+      oursTransport,
       {
         storage: localStorageDeviceIdStorage(),
         currentDeviceId: deviceId,
@@ -455,7 +456,7 @@ const OursServicesDialog = ({ onClose }: { onClose: () => void }) => {
     const outcome = await refreshProfile({
       deviceId,
       deviceFp: deviceFpRef.current,
-      transport: httpTransport,
+      transport: oursTransport,
       hasLocalKey: true,
       regenerate: regenerateDevice,
       persistDeviceId: persistDevice,
@@ -483,7 +484,7 @@ const OursServicesDialog = ({ onClose }: { onClose: () => void }) => {
    */
   const claimKey = async () => {
     setClaim({ status: 'busy' })
-    const result = await applyForKey(deviceId, httpTransport, deviceFpRef.current)
+    const result = await applyForKey(deviceId, oursTransport, deviceFpRef.current)
     if (!alive.current) {
       return
     }
@@ -513,7 +514,7 @@ const OursServicesDialog = ({ onClose }: { onClose: () => void }) => {
       setPendingKey(result.apiKey)
     }
     // 服务端认不认这把 Key：只用来提示，不参与额度
-    const probe = await probeApiKey(result.apiKey, httpTransport)
+    const probe = await probeOursKey(result.apiKey)
     if (alive.current) {
       setKeyProbe(probe)
       // #451：探测说「有效」才记「最近一次确认可用」——刚领到的 Key 也可能当场就是坏的
@@ -546,7 +547,7 @@ const OursServicesDialog = ({ onClose }: { onClose: () => void }) => {
     if (device.deviceId !== deviceId) {
       setDeviceId(device.deviceId)
     }
-    const result = await bindExistingKey({ deviceId: device.deviceId, apiKey: key }, httpTransport)
+    const result = await bindExistingKey({ deviceId: device.deviceId, apiKey: key }, oursTransport)
     if (!alive.current) {
       return
     }
@@ -584,7 +585,7 @@ const OursServicesDialog = ({ onClose }: { onClose: () => void }) => {
         deviceId,
         deviceFp: deviceFpRef.current,
         hasLocalKey: useApiConfig.getState().apiKey.trim() !== '',
-        transport: httpTransport,
+        transport: oursTransport,
         regenerate: regenerateDevice,
         persistDeviceId: persistDevice,
       })
@@ -640,16 +641,9 @@ const OursServicesDialog = ({ onClose }: { onClose: () => void }) => {
       return
     }
     setPayLink({ status: 'busy' })
-    const next = await fetchPayLink(httpTransport)
-    if (!alive.current) {
-      return
-    }
-    if (next.status === 'error') {
-      setPayLink({ status: 'error', messageKey: next.messageKey })
-      return
-    }
+    // 取地址与打开内嵌浏览器都在 F07 用例里；组件只拿「打开了 / 为什么没打开」
     // 关掉收款页 = 回到 App：只刷新额度显示（卡密由小铺直接发给买家，额度可能已经变了）
-    const opened = await openPayLinkInApp(next.url, () => {
+    const outcome = await openPayLink(() => {
       if (alive.current) {
         void refreshBalance()
       }
@@ -657,7 +651,7 @@ const OursServicesDialog = ({ onClose }: { onClose: () => void }) => {
     if (!alive.current) {
       return
     }
-    setPayLink(opened ? { status: 'idle' } : { status: 'error', messageKey: 'oursPayOpenFailed' })
+    setPayLink(outcome)
   }
 
   // ---------------------------------------------------------------- 兑换 / 邀请
@@ -676,8 +670,8 @@ const OursServicesDialog = ({ onClose }: { onClose: () => void }) => {
     // 打本机池（62.106:60013/redeem-card），池整条链路不通才兜底旧 /api/redeem；
     // device_not_found / invalid_device 由 runWithDeviceSelfHeal 自愈一次，绝不循环。
     const outcome = await runWithDeviceSelfHeal(
-      { deviceId, deviceFp: deviceFpRef.current, transport: httpTransport, saveKey: saveHealedKey, regenerate: regenerateDevice, persistDeviceId: persistDevice },
-      () => redeemCardMigrated({ cardNo: trimmed, apiKey }, httpTransport)
+      { deviceId, deviceFp: deviceFpRef.current, transport: oursTransport, saveKey: saveHealedKey, regenerate: regenerateDevice, persistDeviceId: persistDevice },
+      () => redeemCode({ cardNo: trimmed, apiKey })
     )
     if (!alive.current) {
       return
@@ -710,7 +704,7 @@ const OursServicesDialog = ({ onClose }: { onClose: () => void }) => {
 
   const submitInvite = async () => {
     setInviteBusy(true)
-    const result = await redeemInviteCode({ deviceId, inviteCode: inviteInput }, httpTransport)
+    const result = await redeemInviteCode({ deviceId, inviteCode: inviteInput }, oursTransport)
     if (!alive.current) {
       return
     }
@@ -761,7 +755,7 @@ const OursServicesDialog = ({ onClose }: { onClose: () => void }) => {
     setRotateResult(null)
     const outcome = await rotateKey({
       deviceId,
-      transport: httpTransport,
+      transport: oursTransport,
       currentKey: apiKey,
       saveKey: (key) => setApiKey(key),
     })
