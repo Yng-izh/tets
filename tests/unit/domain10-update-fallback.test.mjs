@@ -19,6 +19,8 @@ import { test } from 'node:test'
 
 import { installTsResolve, loadTsModule } from '../helpers/dom-env.mjs'
 
+const { BUILD_TYPES } = await import('../../shared/build-types.mjs')
+
 installTsResolve()
 
 const {
@@ -192,7 +194,8 @@ test('#412 C 渠道下拉语义：请求参数不随渠道变、候选结论必�
    */
   const requested = new Set()
   for (const row of CHANNEL_ROWS) {
-    for (const channel of ['stable', 'prerelease']) {
+    // 枚举只有 shared/build-types.mjs 一处定义（releases-manifest-buildtype.test.mjs 第 11 项门禁）
+    for (const channel of BUILD_TYPES) {
       const result = await runCheck(row, channel)
       for (const url of result.urls) {
         requested.add(url)

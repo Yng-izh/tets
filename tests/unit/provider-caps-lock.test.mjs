@@ -154,7 +154,8 @@ test('能力矩阵快照：四个渠道逐字段锁定（防止改错误分类�
     ours: {
       caps: {
         text: true,
-        thinking: false,
+        // #363：ours 的 reasoningParam 由 none 改为 reasoning_effort，派生值随之为 true（P0-8 同步快照）
+        thinking: true,
         search: false,
         title: false,
         vision: false,
