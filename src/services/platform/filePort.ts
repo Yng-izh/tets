@@ -16,7 +16,11 @@ export class FilePortError extends Error {
   readonly kind: FilePortErrorKind
 
   constructor(kind: FilePortErrorKind, message: string, cause?: unknown) {
-    super(message, cause === undefined ? undefined : { cause })
+    // 同 SecureStoreError：`super(message, { cause })` 是 Chrome 93+ 的写法，WebView 83 会丢掉 cause
+    super(message)
+    if (cause !== undefined) {
+      (this as { cause?: unknown }).cause = cause
+    }
     this.name = 'FilePortError'
     this.kind = kind
   }

@@ -329,6 +329,7 @@
         "src/services/settings.ts": ["tests/unit/domain09-*.test.mjs", "tests/unit/reading-settings.test.mjs", "tests/integration/domain09-settings-reload.test.mjs"],
         "src/services/api/apiConfig.ts": ["tests/unit/domain09-*.test.mjs", "tests/unit/config-migration.test.mjs", "tests/unit/domain03-provider-config-matrix.test.mjs", "tests/integration/domain09-settings-reload.test.mjs"],
         "src/services/api/configMigration.ts": ["tests/unit/domain09-config-migration-invariants.test.mjs", "tests/unit/config-migration.test.mjs", "tests/integration/domain09-settings-reload.test.mjs"],
+        "src/services/platform/**": ["tests/unit/p3d-*.test.mjs", "tests/unit/w4g-*.test.mjs"],
         "src/i18n/**": ["tests/unit/i18n-missing-key.test.mjs", "tests/unit/format-points-i18n.test.mjs", "tests/regression/issue-94-i18n-parity.test.mjs"],
         "src/components/settings/ChatBackgroundField.tsx": ["tests/integration/domain09-settings-reload.test.mjs", "tests/unit/domain09-settings-persistence.test.mjs"],
         "src/components/settings/settingsDialogState.ts": ["tests/unit/domain09-settings-persistence.test.mjs", "tests/integration/domain09-delete-all-retention.test.mjs", "tests/integration/domain09-settings-reload.test.mjs"],
