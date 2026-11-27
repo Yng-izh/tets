@@ -49,7 +49,7 @@ import {
   settleReply,
   toRequestMessages,
 } from './reply.js'
-import { buildMessageBody } from './requestBody.js'
+import { assembleRequest, buildMessageBody, SYSTEM_PROMPT } from './requestBody.js'
 import { STREAM_NOTICE_TIERS } from './streamNotice.js'
 import { composeWaitNotice, needsUpload, type WaitHint, type WaitStage } from './waitStage.js'
 import type { MergePlan, ImportMode } from './history/mergeSessions.js'
@@ -64,32 +64,12 @@ import {
   type UserMessage,
 } from './types.js'
 
-/** 所有生成请求统一携带的助手身份说明 */
-const SYSTEM_PROMPT = '该助手为DeepSeek，由深度求索公司创造。'
 /** 保留最近打开的详情；当前会话、生成中及尚未成功保存的会话不淘汰。 */
 const SESSION_CACHE_LIMIT = 5
 /** 自动重试的最多次数（不含首次请求）：附件补传、断网、5xx、超时共用这一个上限 */
 export const STREAM_RETRY_LIMIT = LIMITS.streamRetryLimit
 /** 退避基数，第 n 次重试等待 2^n 倍；连续失败达到上限就放弃，把原始报错展示出来 */
 const RETRY_BASE_DELAY = LIMITS.retryBaseDelayMs
-
-/**
- * 按当前服务类型的 spec 组装 system 与 messages：
- * 支持 latest_reminder 的协议（DeepSeek）原样发送快照行；
- * 不支持的协议把快照内容折进 system 前缀，并从 messages 里删掉这些行。
- */
-const toRequestBody = (
-  messages: ReturnType<typeof toRequestMessages>
-): { system: string; messages: ReturnType<typeof toRequestMessages> } => {
-  if (requestGates(getCurrentSpec()).latest_reminder) {
-    return { system: SYSTEM_PROMPT, messages }
-  }
-  const folded = foldReminders(messages)
-  return {
-    system: [SYSTEM_PROMPT, ...folded.reminders].join('\n'),
-    messages: folded.messages,
-  }
-}
 
 /** 允许自动补标题的请求；手动重命名后取消本轮标题写入，包含主动清空标题的情况。 */
 const titleRequests = new Set<AbortController>()
@@ -1503,8 +1483,10 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         // 协议不支持思考（caps.thinking=false，由 reasoningParam 派生）时请求侧也不开，
         // 避免历史里带思考块回传
         const thinking = (initial.thinking ?? false) && spec.caps.thinking
-        const { system, messages } = toRequestBody(
-          toRequestMessages(
+        const { system, messages } = assembleRequest({
+          supportsLatestReminder: requestGates(spec).latest_reminder,
+          systemPrompt: SYSTEM_PROMPT,
+          messages: toRequestMessages(
             prepared.history,
             prepared.question,
             prepared.prefix,
@@ -1513,8 +1495,9 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             // 裁剪边界跟着会话走（#345）：同一会话的后续轮次沿用同一个边界，
             // 请求前缀逐字节稳定，上游上下文缓存才会命中
             { anchorKey: sessionId }
-          )
-        )
+          ),
+          fold: foldReminders,
+        })
         // 附件已补齐、请求即将发出：prepMs 到此为止，后面的耗时才是「等上游」
         meter.markRequest()
         // 字段发不发由 requestBody.ts 里的 REQUEST_GATES 决定，这里只把本轮信息传进去
