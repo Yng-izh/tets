@@ -17,7 +17,12 @@
  * 建议另开单」。它们的默认值就是下面表里的对应项。
  */
 
-import { DEFAULT_MAX_IMPORT_BYTES } from './chat/history/importLimit.js'
+/**
+ * 导入包大小上限的默认值（issue #34）：**一个数字，两条导入链路共用**，默认 200MB。
+ * 单一来源在这里；`chat/history/importLimit.ts` 从这里再导出（P2-2：limits 不得反向依赖 chat）。
+ * 改默认值属于行为变更，要有人明确拍板；测试/诊断要小上限请通过调用方的 `maxBytes` 传入。
+ */
+export const DEFAULT_MAX_IMPORT_BYTES = 200 * 1024 * 1024
 
 export const LIMITS = {
   /** 建连预算：只约束「拿到响应头」这一段，不限制流式正文（#41） */
@@ -31,7 +36,7 @@ export const LIMITS = {
   /** 请求侧上下文预算双闸：token 估算上限 + 轮次上限（#122） */
   contextBudget: { maxTokens: 120_000, maxRounds: 200 },
   /**
-   * 单个导入包大小上限。**单一来源仍是 `chat/history/importLimit.ts`**（#34 的纪律：
+   * 单个导入包大小上限。**单一来源是本文件上方的 `DEFAULT_MAX_IMPORT_BYTES`，`chat/history/importLimit.ts` 再导出它**（#34 的纪律：
    * 一个数字两条导入链路共用、改默认值要有人拍板），这里只做转出，不另写一遍数字。
    */
   importMaxBytes: DEFAULT_MAX_IMPORT_BYTES,

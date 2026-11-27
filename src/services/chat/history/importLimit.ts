@@ -10,7 +10,10 @@
  * 改默认值属于行为变更，要有人明确拍板，不许在测试或调试里顺手改。
  * 测试/诊断要小上限，请通过调用方的 `maxBytes` 传入，不要动这个常量。
  */
-export const DEFAULT_MAX_IMPORT_BYTES = 200 * 1024 * 1024
+import { DEFAULT_MAX_IMPORT_BYTES } from '../../limits.js'
+
+// 原导出路径保持不变；数值的单一来源已上移到 services/limits.ts（P2-2 解环）。
+export { DEFAULT_MAX_IMPORT_BYTES }
 
 /** 上限对应的 MB 数，用于提示文案里的 {size}（向下取整：宁可提示小一点，也不要报未达的余量）。 */
 export const maxImportMegabytes = (bytes: number = DEFAULT_MAX_IMPORT_BYTES): number =>
