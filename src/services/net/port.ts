@@ -4,6 +4,14 @@
  * 只描述「发请求、拿按字节的流 / JSON」和「出错时长什么样」，不含任何平台代码。
  * 适配器：web.ts（包装注入的 fetch）、fake.ts（回放脚本 / fixture，供测试）。
  * 合同见 tests/helpers/network-port-contract.mjs，两个适配器必须同时通过。
+ *
+ * 两条**分层**约定（P3-i 接线时定的，改动前先读 evidence/w5-1-report.md）：
+ * 1. **端口无副作用**：401 之后要「记一次这把 Key 已失效」（#303 问题 3）这类副作用不在这里做。
+ *    端口只把 `status: 401` 如实交给调用方，由接线层（`api/client.ts` 的 request 包装）决定记账与文案
+ *    —— 端口不认识 store、不认识诊断、不认识 Key 状态。
+ * 2. **端口的错误分类只管「网络与字节」**：NetworkErrorKind 是传输层的五档，
+ *    SSE 语义（上游错误帧 / 未到 message_stop / 正文空闲超时）不在端口里，由上层定 kind。
+ *    `ApiError.kind ↔ NetworkErrorKind` 的整张映射表见 `api/client.ts` 的 `NETWORK_ERROR_KINDS`。
  */
 
 /** 统一错误分类：network 连接/读取失败；timeout 超预算；aborted 调用方取消；http-status 非 2xx；protocol 响应体不是约定格式 */
@@ -43,11 +51,14 @@ export class NetworkError extends Error {
 
 export const isNetworkError = (value: unknown): value is NetworkError => value instanceof NetworkError
 
+/** 请求体：只要适配器能原样交给底层即可（上传走 FormData，语音合成 / 对话走字符串） */
+export type NetworkBody = string | Uint8Array | FormData | Blob | URLSearchParams
+
 export type NetworkRequest = {
   url: string
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   headers?: Record<string, string>
-  body?: string | Uint8Array
+  body?: NetworkBody
   /**
    * 预算（毫秒）。fetchStream 只覆盖「到响应头」，之后长回答的正文不受它限制（空闲超时由 SSE 层负责）；
    * fetchJson 覆盖到正文读完。不传 / 非正数表示不设限。
@@ -66,6 +77,17 @@ export type NetworkStreamResponse = {
   headers: Record<string, string>
   /** 按字节的正文；读取失败以 NetworkError（network / aborted）拒绝；cancel 会断开连接 */
   body: ReadableStream<Uint8Array>
+  /**
+   * 底层是否真的给了响应体（`raw.body !== null`）。
+   *
+   * 为什么必须单独回一个布尔：`body` 在本契约里**永远非空**（null 被归一成空流，见 call.ts 的
+   * settleStream），只看 `body` 分不出两种完全不同的现场——
+   *   · `hadBody: false` → 上游给了 200 却没有正文（网关空壳 / 非 SSE 的 HTML 首页），
+   *     接线层应当按 protocol / 空响应处理，不能当「一帧都没来」的流读完就算了；
+   *   · `hadBody: true` + 读到 0 字节 → 正文确实是空的，靠 SSE 帧计数判 stream_empty。
+   * T4 链路 4（G4）实测的就是这个坑：接线后 `!response.body` 恒不成立，这条分支会变死代码。
+   */
+  hadBody: boolean
 }
 
 export type NetworkJsonResponse<T> = {

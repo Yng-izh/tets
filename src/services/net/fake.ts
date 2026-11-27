@@ -13,6 +13,12 @@ export type FakeResponse = {
   status?: number
   headers?: Record<string, string>
   steps?: FakeStep[]
+  /**
+   * 底层有没有正文（缺省 true）。置 false 用来复现「200 + 响应体为 null」这种现场
+   * （真实 fetch 下 `new Response(null, { status: 200 })` 的形态）——端口会照实回 `hadBody: false`，
+   * 接线层因此仍然分得清「上游没给正文」与「正文是空的」（G4）。
+   */
+  hadBody?: boolean
   /** 连接阶段（响应头之前）的行为 */
   connect?: { delayMs?: number; error?: Error; hang?: true }
 }
@@ -87,7 +93,7 @@ const respond = async (script: FakeResponse, guard: CallGuard): Promise<RawRespo
   return {
     status: script.status ?? 200,
     headers,
-    body: stepsToStream(script.steps ?? [], guard.signal),
+    body: script.hadBody === false ? null : stepsToStream(script.steps ?? [], guard.signal),
   }
 }
 

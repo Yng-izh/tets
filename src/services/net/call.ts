@@ -174,12 +174,20 @@ export const headersToRecord = (headers: { forEach(cb: (value: string, key: stri
   return out
 }
 
-/** 拿到响应头之后的统一收口：非 2xx 抛 http-status（带正文预览），2xx 撤预算并返回包装后的流 */
+/**
+ * 拿到响应头之后的统一收口：非 2xx 抛 http-status（带正文预览），2xx 撤预算并返回包装后的流。
+ *
+ * `hadBody` 记的是**底层到底有没有正文**（`raw.body !== null`），而不是包装后的流：
+ * 下面这一行会把 null 归一成空流（`raw.body ?? emptyBody()`），只看 `body` 就分不出
+ * 「上游给了 200 却没有正文」与「正文是空的」（T4 链路 4 / G4）。这条信息只有适配器这一层
+ * 还看得见，所以必须跟着响应一起往上传。
+ */
 export const settleStream = async (
   guard: CallGuard,
   raw: RawResponse,
   keepBudget = false
 ): Promise<NetworkStreamResponse> => {
+  const hadBody = raw.body !== null
   const body = wrapBody(raw.body ?? emptyBody(), guard)
   if (raw.status < 200 || raw.status > 299) {
     const bodyText = await readPreview(body, BODY_PREVIEW_LIMIT)
@@ -192,7 +200,7 @@ export const settleStream = async (
   if (!keepBudget) {
     guard.clearBudget()
   }
-  return { status: raw.status, headers: raw.headers, body }
+  return { status: raw.status, headers: raw.headers, body, hadBody }
 }
 
 /** 同 settleStream，但把 2xx 正文读完（预算覆盖到读完）并解析 JSON */
