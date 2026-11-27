@@ -1,6 +1,6 @@
-// L0（单元层）的**公共装配**：`.js→.ts` 解析 hook + 模块桩 + 浏览器全局。
+// 测试侧模块装配的**唯一入口**：`.js→.ts` 解析 hook + 模块桩 + 浏览器全局。
 //
-// 为什么要有它（Issue #366 第一批）：90/121 个 L0 文件各自抄了一遍同一套装配 ——
+// 为什么要有它（Issue #366 第一批）：90/121 个文件各自抄了一遍同一套装配 ——
 // `import { registerHooks } from 'node:module'` + 本地 `asTypescript()` + 逐个 `stub(...)` 分支，
 // 每个文件 40~60 行、合计约 3000 行样板。样板本身没有断言，却把「Node 的 loader 约定」
 // 复制了 90 份：换一次解析规则就要改 90 处，漏一处就是一条假红或一条假绿。
@@ -21,7 +21,13 @@
 // 之前求值（那时 hook 还不存在，`.js` 说明符依然解析不到 `.ts`）。
 //
 // 分工：`helpers/env.mjs` 管集成层「环境守卫」（端口 / 产物 / variant），`helpers/runtime.mjs`
-// 管「跑一个用例进程」，本文件只管单测的「模块装配」，三者互不依赖。
+// 管「跑一个用例进程」，本文件只管「把 `.js` 说明符解析到 `.ts` + 换掉进程边界」。
+//
+// **适用范围不是只有 L0**（W8-19 订正）：`tests/regression/` 的用例、`tests/helpers/contract.mjs`
+// （契约层）、`tests/fixtures/domain05/hooks.mjs`（域 5）、`tests/helpers/chat-host-stubs.mjs`（聊天层）
+// 以及 `scripts/check-redact.mjs` / `scripts/perf-bench.mjs` / `tests/tools/log-313-probe.mjs`
+// 这些门禁与基准脚本，装的都是同一套解析规则。以前每处手抄一份，改一处漏一处不会有任何门禁变红 ——
+// 所以现在这些地方一律 import 本文件，`tests/unit/w8-19-hygiene.test.mjs` 守着别再抄回去。
 import { registerHooks } from 'node:module'
 import { existsSync } from 'node:fs'
 import path from 'node:path'

@@ -10,9 +10,9 @@
 //
 // 输出：每个场景一条 JSON（日志按 message 分组，附每条 meta 的键），最后一份 summary。
 import { existsSync } from 'node:fs'
-import { registerHooks } from 'node:module'
 import { resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { pathToFileURL } from 'node:url'
+import { installTsResolve } from '../helpers/dom-env.mjs'
 
 const root = resolve(process.argv[2] ?? process.cwd())
 if (!existsSync(`${root}/src/services/chat/history/urlImport.ts`)) {
@@ -66,35 +66,16 @@ export const CapacitorHttp = {
 }
 `)
 
-/** 相对导入写的是 `.js`、实际文件是 `.ts`：按**目标 src** 解析 */
-const asTypescript = (specifier, parentURL) => {
-  if (!parentURL || !specifier.startsWith('.') || !specifier.endsWith('.js')) {
-    return null
-  }
-  const target = fileURLToPath(new URL(specifier, parentURL)).replace(/\.js$/, '.ts')
-  return existsSync(target) ? pathToFileURL(target).href : null
-}
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === '@capacitor/core') {
-      return { url: capacitorStub, shortCircuit: true }
-    }
-    if (/diagnostics\/collector\.js$/.test(specifier)) {
-      return { url: collectorStub, shortCircuit: true }
-    }
-    if (specifier === '../backup.js') {
-      return { url: fixture('backup.mjs'), shortCircuit: true }
-    }
-    if (specifier === './errors.js') {
-      return { url: fixture('errors.mjs'), shortCircuit: true }
-    }
-    const typescript = asTypescript(specifier, context.parentURL)
-    if (typescript !== null) {
-      return { url: typescript, shortCircuit: true }
-    }
-    return nextResolve(specifier, context)
-  },
+/** 相对导入写的是 `.js`、实际文件是 `.ts`：按**目标 src** 解析
+ *  —— `.js → .ts` 这一段不再手抄（W8-19），统一走 tests/helpers/dom-env.mjs 的 installTsResolve；
+ *  它按父模块 URL 换算，所以「目标 src 是 argv 传进来的任意一份」这个前提照旧成立。 */
+installTsResolve({
+  stubs: [
+    [/^@capacitor\/core$/, capacitorStub],
+    [/diagnostics\/collector\.js$/, collectorStub],
+    [/^\.\.\/backup\.js$/, fixture('backup.mjs')],
+    [/^\.\/errors\.js$/, fixture('errors.mjs')],
+  ],
 })
 
 globalThis.__API_ORIGIN__ = 'https://api.deepseek.com'

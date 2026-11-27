@@ -61,11 +61,10 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { registerHooks } from 'node:module'
+import { installTsResolve } from '../tests/helpers/dom-env.mjs'
 
 const SELF = fileURLToPath(import.meta.url)
 const ROOT = path.resolve(path.dirname(SELF), '..')
@@ -254,25 +253,13 @@ class UsageError extends Error {}
 // ───────────────────────────── 被测源码的加载 ─────────────────────────────
 
 /**
- * `.js → .ts` 解析钩子（与 tests/helpers/dom-env.mjs:installTsResolve 同口径）。
+ * `.js → .ts` 解析钩子：直接复用 `tests/helpers/dom-env.mjs:installTsResolve`。
+ *
+ * 这里原先手抄了一份「只认 /src/ 下的父模块」的等价实现（W8-19 收掉）：两份规则一旦漂移，
+ * 表现是「基准脚本能量、单测加载不了」或反过来 —— 而漂移本身不会让任何一条用例变红。
  * 源码里写的是构建产物名，裸 Node 直接 import 会把 `./errors.js` 当成不存在的文件。
  */
-const installSourceResolve = () => {
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (specifier.startsWith('.') && specifier.endsWith('.js') && context.parentURL?.startsWith('file:')) {
-        const parent = context.parentURL
-        if (parent.includes('/src/') || parent.includes('%2Fsrc%2F')) {
-          const candidate = new URL(specifier, parent).href.replace(/\.js$/u, '.ts')
-          if (existsSync(fileURLToPath(candidate))) {
-            return { url: candidate, shortCircuit: true }
-          }
-        }
-      }
-      return nextResolve(specifier, context)
-    },
-  })
-}
+const installSourceResolve = () => installTsResolve()
 
 /** 仓库相对源码的动态加载（钩子装好之后才 import）。 */
 const loadSource = (relativePath) => import(pathToFileURL(path.join(SRC, relativePath)).href)

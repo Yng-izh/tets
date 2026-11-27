@@ -153,8 +153,8 @@
 | 会话管理 | 无（IndexedDB） | 无 | `Sider.tsx:66-75,121`、`SessionItem.tsx:23-70`、`store.ts:462,478,503` |
 | 历史导入导出 | 无（ZIP 本地） | 无 | `SettingsDialog.tsx` 的「数据管理」分组、`history/zipWriter.ts`、`history/importArchive.ts` |
 | 附件/图片 | `POST {messages}/files`（`client.ts:553-576`）+ `anthropic-beta:files-api-2025-04-14`（`client.ts:27,160-163`）；引用 `image`/`document` + `file_id`（`reply.ts:22-32`） | 无特殊事件（图片只上行） | `ChatInput.tsx:81-94,260-275`、`DraftAttachments.tsx`、`FileCard.tsx`、`MessageFile.tsx` |
-| 语音输入 ASR | `POST {baseUrl}{paths.tools}/asr`（`speech.ts:24`） | 纯 JSON `{text}`（`speech.ts:30-45`） | `ChatInput.tsx:245-259`、`VoiceButton.tsx`、`useVoiceInput.ts` |
-| 朗读 TTS | `POST {baseUrl}{paths.tools}/tts`（`speech.ts:55`） | 裸 PCM 流（`speech.ts:64-67`） | `ReadAloudButton.tsx:15-33`、`ReadingBars.tsx`、`services/speech/readAloud.ts` |
+| 语音输入 ASR | `POST {baseUrl}{paths.tools}/asr`（前缀来自 `apiConfig.ts:469` 的 `getToolsBaseUrl()`；`speech.ts:26` 的 `transcribe()` 发请求） | 纯 JSON `{text}`（`speech.ts:32-47`） | `ChatInput.tsx:245-259`、`VoiceButton.tsx`、`useVoiceInput.ts` |
+| 朗读 TTS | `POST {baseUrl}{paths.tools}/tts`（`speech.ts:57` 的 `synthesize()` 发请求） | 裸 PCM 流（`speech.ts:66-69`） | `ReadAloudButton.tsx:15-33`、`ReadingBars.tsx`、`services/speech/readAloud.ts` |
 
 **已有测试覆盖**（`tests/integration/full-acceptance.test.mjs`，8 组断言）
 

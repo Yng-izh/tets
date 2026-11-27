@@ -11,6 +11,11 @@ import { listenFetchablePort, listenFreePort } from './ports.mjs'
  * 每个用例进程的预加载：把 rspack DefinePlugin 在打包期注入的 `__ENDPOINTS__` 挂到 globalThis
  * （src 里几个模块顶层就在读它）。只设这一个标识符，`__API_ORIGIN__` / `__INTERNAL_BUILD__`
  * 仍然由各用例自己按需 `??=`，见 ./injected.mjs 的文件头。
+ *
+ * 这里**没有**解析钩子：`./injected.mjs` 只设置 `__ENDPOINTS__` 一个全局，`.js → .ts` 的解析
+ * 钩子装在 `./dom-env.mjs` 的 `installTsResolve()` 里，由用例/脚本自己按需装（W8-19 订正：
+ * 原先此处写成预加载里含 resolve 钩子，照着它排查会一路找错地方）。
+ *
  * 用 file URL 传参：Windows 盘符路径带 `D:` 会被当成「未知选项的值」。
  */
 const PRELOAD = new URL('./injected.mjs', import.meta.url)

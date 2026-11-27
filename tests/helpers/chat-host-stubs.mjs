@@ -11,7 +11,7 @@
 //   const { useChatStore } = await import('../../src/services/chat/store.ts')
 //
 // 需要自己造 `__log` 之类全局的用例，可以在调用后用 `globalThis.__log` 读写（本模块已初始化）。
-import { registerHooks } from 'node:module'
+import { installTsResolve } from './dom-env.mjs'
 
 const stub = (name) => new URL(`../fixtures/chat-stubs/${name}`, import.meta.url).href
 
@@ -107,27 +107,17 @@ export const installChatHostStubs = (options = {}) => {
   installGlobals()
   // db 模块首次求值时读它：预置会话与原件读取入口，不需要用例自己拼 db 替身
   globalThis.__stubChatHost = { sessions: options.sessions ?? [], loadFile: options.loadFile }
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (specifier === '@capacitor/core') {
-        return { url: stub('capacitor.mjs'), shortCircuit: true }
-      }
-      if (/diagnostics\/collector\.js$/.test(specifier)) {
-        return { url: collectorStub, shortCircuit: true }
-      }
-      try {
-        return nextResolve(specifier, context)
-      } catch (error) {
-        const parent = String(context.parentURL ?? '')
-        if (specifier === './db.js' && parent.endsWith('/chat/store.ts')) {
-          return { url: fakeDB, shortCircuit: true }
-        }
-        // 与打包器一致：源码内部用 .js 说明符指向 .ts 文件
-        if (specifier.startsWith('.') && specifier.endsWith('.js')) {
-          return nextResolve(`${specifier.slice(0, -3)}.ts`, context)
-        }
-        throw error
-      }
-    },
+  // `.js → .ts` 由 installTsResolve 统一装（W8-19）：这里只剩「换哪几个模块」这一件事。
+  // 以前收在 `nextResolve` 抛错之后才改后缀，等于「先让 Node 报一次找不到」—— 顺序换了但结果一致，
+  // 且少一次必然失败的解析。
+  installTsResolve({
+    stubs: [
+      [/^@capacitor\/core$/, stub('capacitor.mjs')],
+      [/diagnostics\/collector\.js$/, collectorStub],
+    ],
+    onResolve: (specifier, context) =>
+      specifier === './db.js' && String(context.parentURL ?? '').endsWith('/chat/store.ts')
+        ? fakeDB
+        : undefined,
   })
 }
