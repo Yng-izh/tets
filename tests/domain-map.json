@@ -178,6 +178,7 @@
         ],
         "src/services/chat/db.ts": ["tests/unit/session-*.test.mjs", "tests/integration/domain04-session-list-flow.test.mjs"],
         "src/services/chat/storage/**": ["tests/unit/p3a-*.test.mjs"],
+        "src/services/chat/storage/migration/**": ["tests/unit/p3b-*.test.mjs"],
         "src/services/chat/view.ts": ["tests/unit/domain04-session-load-matrix.test.mjs", "tests/integration/domain04-session-list-flow.test.mjs"],
         "src/services/chat/sessionGroups.ts": ["tests/unit/session-*.test.mjs", "tests/integration/domain04-session-list-flow.test.mjs"],
         "src/components/session/**": [
