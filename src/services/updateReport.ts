@@ -1,4 +1,4 @@
-import { scrubReportText } from '../app/errorReport.js'
+import { scrubReportText } from './diagnostics/redact.js'
 import { RELEASE_BASES } from './updateManifest.js'
 
 /**
@@ -8,7 +8,7 @@ import { RELEASE_BASES } from './updateManifest.js'
  * 而弹窗组件本身只能在浏览器里验。这里只拼字符串，不碰 React、不碰采集层。
  *
  * 复用既有能力，不另造一套：
- * - 脱敏走 `src/app/errorReport.ts:scrubReportText`（错误页「复制诊断信息」用的同一套规则）；
+ * - 脱敏走 `src/services/diagnostics/redact.ts:scrubReportText`（`src/app/errorReport.ts` 再导出同一份）（错误页「复制诊断信息」用的同一套规则）；
  * - 剪贴板走 `src/utils/clipboard.ts:copyText`（调用方负责）。
  */
 

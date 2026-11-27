@@ -189,3 +189,22 @@ export const safeString = (value: unknown): string => {
     return String(value)
   }
 }
+
+/**
+ * 复制诊断信息前的最后一道关口：密钥 / 签名 / 完整 URL 全部抹掉。
+ *
+ * 完整 URL 一律收敛成「协议//host/***」：链接里可能带签名参数。
+ * 与 redact 一起放在这个零依赖模块里（P2-2：services 层不得反向依赖 app 层；
+ * `src/app/errorReport.ts` 从这里再导出，导出名与行为不变）。
+ */
+const redactUrls = (text: string): string =>
+  text.replace(/https?:\/\/[^\s)"']+/gi, (match) => {
+    try {
+      const url = new URL(match)
+      return `${url.protocol}//${url.host}/***`
+    } catch {
+      return '***'
+    }
+  })
+
+export const scrubReportText = (text: string): string => redact(redactUrls(text))

@@ -7,7 +7,7 @@
  * - **不记**任何对话正文、附件内容、API Key —— 复制前整段再过一遍脱敏（密钥 / 签名 / 完整 URL）；
  * - 长度有上限，长栈只留前若干行，避免复制出一屏噪音（用户要贴到 Issue 里）。
  */
-import { redact, safeString, truncate } from '../services/diagnostics/redact.js'
+import { redact, safeString, scrubReportText, truncate } from '../services/diagnostics/redact.js'
 
 /** 状态摘要：只允许短标量，避免把会话正文写进报告 */
 export type ErrorReportFacts = Record<string, string | number | boolean>
@@ -33,19 +33,8 @@ export const MAX_REPORT_LINE_CHARS = 240
 /** 整份报告最长字符数（超出直接截断并标注） */
 export const MAX_REPORT_CHARS = 4000
 
-/** 完整 URL 一律收敛成「协议//host/***」：链接里可能带签名参数 */
-const redactUrls = (text: string): string =>
-  text.replace(/https?:\/\/[^\s)"']+/gi, (match) => {
-    try {
-      const url = new URL(match)
-      return `${url.protocol}//${url.host}/***`
-    } catch {
-      return '***'
-    }
-  })
-
-/** 复制前的最后一道关口：密钥 / 签名 / 完整 URL 全部抹掉 */
-export const scrubReportText = (text: string): string => redact(redactUrls(text))
+// scrubReportText 的实现在 services/diagnostics/redact.ts（P2-2 下沉）；这里再导出保持原路径。
+export { scrubReportText }
 
 const errorLine = (error: unknown): string => {
   if (error instanceof Error) {
