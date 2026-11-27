@@ -8,7 +8,7 @@
 | 项目 | 值 |
 | --- | --- |
 | 兼容基线 | Android WebView **83**（Chromium 83.0.4103.106，Android 11 出厂镜像） |
-| 扫描范围 | `src/**` 共 **307** 个文件（**204** `.ts` / 56 `.tsx` / 45 `.css` / 1 `.html` / 1 `.md`） |
+| 扫描范围 | `src/**` 共 **314** 个文件（**211** `.ts` / 56 `.tsx` / 45 `.css` / 1 `.html` / 1 `.md`） |
 | 真值来源 | `scripts/check-bundle-syntax.mjs` 的 `LEGACY_RUNTIME_APIS`、`scripts/compat/matrix-scan.mjs` 的 `RUNTIME_APIS` / `LEGACY_POLYFILLED`、`src/polyfills/legacy.ts`；本单**没有**新建第四份清单 |
 
 ## 一、按类别的命中总数
@@ -17,10 +17,10 @@
 | --- | --- | --- |
 | **类别 1 / 依赖入口 polyfill**（`entry-polyfill`） | 首次支持 > 83，但 `src/polyfills/legacy.ts` 会补齐（靠 `src/main.tsx` 的第一条 import 生效） | **31** |
 | **基线内**（`baseline`） | 首次支持 ≤ 83，WebView 83 原生自带 | **23** |
-| **真漏洞**（`uncovered`） | 首次支持 > 83 且没有任何兜底 | **0** |
-| 合计 | | **54** |
+| **真漏洞**（`uncovered`） | 首次支持 > 83 且没有任何兜底 | **1** |
+| 合计 | | **55** |
 
-类别 1 命中总数 **54 处**：31 处依赖入口 polyfill、23 处落在基线内、**0 处裸调用无兜底**。
+类别 1 命中总数 **55 处**：31 处依赖入口 polyfill、23 处落在基线内、**1 处裸调用无兜底**。
 
 > 文件数 +2 是 #306 新增 `src/services/diagnostics/fields.ts` 与 `timing.ts` 两个源文件；**命中总数仍是 51**（两文件里没有类别 1 命中），§二 的 `文件:行` 已按位移后的行号重算。
 
@@ -34,7 +34,7 @@
 2. 兜底本身规矩：幂等（重复 install 方法引用不变）、不覆盖原生实现（新版内核等于什么都没做）、无第三方依赖、只用 ≤ ES2020 语法（自己不能被降级目标反噬）；
 3. **缺口**：这条「必须第一个 import」的顺序约束目前只靠注释和单测，没有构建期门禁（产物里若 legacy chunk 被排到调用方之后就会重演 #39 的 beta.8 白屏）。构建期校验归 `scripts/check-capabilities.mjs`（另一条 lane 的工作），本条只记录缺口，不在本单实现。
 
-## 二、逐条命中（54 处）
+## 二、逐条命中（55 处）
 
 | 文件:行 | 假设内容 | 类别 | 风险(高/中/低) | 处置(已有兜底/需探测/需动态验证/拆单) |
 | --- | --- | --- | --- | --- |
@@ -63,6 +63,7 @@
 | `src/services/chat/history/toLocal.ts:291` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/services/chat/history/urlImport.ts:1279` | `crypto.randomUUID` 存在（Chromium 92） | 1 | 中 | 已有兜底 |
 | `src/services/chat/protection/mergeGuard.ts:31` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
+| `src/services/chat/protection/restorePreview.ts:65` | `Error` 的 `cause` 选项存在（Chromium 93） | 1 | 高 | 需探测 |
 | `src/services/chat/pure/chatPlans.ts:99` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
 | `src/services/chat/pure/chatPlans.ts:171` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
 | `src/services/chat/pure/chatPlans.ts:172` | `Array.prototype.at` 存在（Chromium 92；13 处接收者全是数组，零字符串接收者） | 1 | 中 | 已有兜底 |
@@ -106,6 +107,9 @@
 | `Intl.DisplayNames` | 81 | 3 | 1 | `baseline` | 否 |
 | `String.prototype.trimEnd` | 66 | 3 | 3 | `baseline` | 否 |
 | `Promise.allSettled` | 76 | 1 | 1 | `baseline` | 否 |
+| `Error 的 cause 选项` | 93 | 1 | 1 | `uncovered` | 否 |
+
+> `Error 的 cause 选项` 这一行是 P3 合入后新增的唯一一条 `uncovered`：规则只认 `new Xxx(..., { cause: … })` 这个形状，而 `src/services/chat/protection/restorePreview.ts:65` 传的是本项目自己的 `RestoreError`——它的构造函数**不把 `options` 交给 `super`**（`restoreTypes.ts:17-21` 手动给 `this.cause` 赋值，正是为了让 WebView 83 不依赖 Chrome 93 的 cause 选项）。所以它是字面量形状命中、不是真实漏洞；规则不改，照记 `uncovered`，人工结论在此备案。
 
 ## 四、扫过但确认为 0 命中的能力
 
@@ -127,7 +131,7 @@
 | V2 | `src/services/diagnostics/capabilityTruth.ts`（原 `src/services/diagnostics/collector.ts:452-454`） | 诊断能力探测假设 `typeof Object.hasOwn/toSorted/at === 'function'` 能反映内核原生能力 | 探针跑在入口 polyfill **之后**，WebView 83 上三项恒为 `true`（Node 里删原生→装兜底实测：`false,false` → `true,true`）；`legacyPolyfillReport()` 已存在却无人引用。**已修（#220）**：改报 `runtime` / `native` / `polyfilled` 两个维度 + 兜底台账，原生结论取自 `legacyPolyfillReport().installed`（见下节） | 中（已关闭） | [#220](https://github.com/zzy-repo/deepseek-app/issues/220) ✅ |
 | V3 | `src/polyfills/legacy.ts` 的 `String.prototype.at` 兜底（上面那段注释块） | 注释假设「原生 `String.prototype.at` 按 code point 取值，与兜底不同」 | 原生同样按 UTF-16 码元；7 字符串 × 8 索引共 56 组对照**零差异**。行为正确，错的是注释——但它会诱导后来者把正确实现「修正」成错的 | 低 | [#221](https://github.com/zzy-repo/deepseek-app/issues/221) |
 
-其余 51 处（31 处入口兜底 + 20 处基线内）经逐行核对，不构成需要拆单的漏洞。
+其余 54 处（31 处入口兜底 + 23 处基线内）经逐行核对，不构成需要拆单的漏洞。
 
 复核（2026-11-19 12:19，基准 `55c4d1e`）：本轮再复算一次，只动了扫描范围与两处行号——`#239`–`#256` 这十条合并把 `src/**` 从 238 个文件带到 **240** 个（新增文件里没有上述任何一条 API，命中总数因此仍是 51）；`src/services/diagnostics/collector.ts` 因 #237 的取数通道重构整体移位，`Array.prototype.at` 从 `:298` → **`:299`**、`crypto.randomUUID` 从 `:524` → **`:525`**。分类分布（31 / 20 / 0）与按 API 汇总（3 / 14 / 14 / 13 / 4 / 2 / 1）全部未变。
 
@@ -207,3 +211,5 @@ node --test tests/unit/capabilities-docs-sync.test.mjs   # 文档与复算是否
 
 - 复核（2026-11-27，P2-5 分支 `refactor/p2-5`，会话分组纯函数抽出）：新增 2 个 `.ts` 源文件（`src/services/chat/pureSessions.ts`、`src/services/chat/sessionRepository.ts`，后者只有类型、无任何 API 命中），扫描范围 263 → **265** 个文件、`.ts` 160 → **162**。`Array.prototype.at` 那一处随分组逻辑从 `sessionGroups.ts:25` 搬到 `pureSessions.ts:38`，**命中总数仍是 52**，分类分布（31 / 21 / 0）与按 API 分项均未变。
 - 复核（2026-11-27，C6-fix，P2 统一复审 §8-5）：P2-3/P2-5/P2-7 之后文档与代码已漂移，本次按 `tests/unit/capabilities-docs-sync.test.mjs` 的口径（`src/**` 去 vendored，`auditApiAssumptions` 实跑）重算：扫描范围 265 → **288** 个文件（`.ts` 162 → **185**），命中总数 53 → **54**（基线内 22 → **23**，`Array.prototype.flatMap` 15 → **16** 处、8 → **9** 个文件，新增 `src/services/chat/protection/mergeGuard.ts:31`；入口 polyfill 31、真漏洞 0 不变），§二 逐条命中表由实跑的命中清单整表重生成（`pure/chatPlans.ts` 三处 `.at`、`store.ts` 与 `view.ts`、`backup.ts` 的行号位移）。
+
+- 复核（2026-11-27，P3 合入后 `integration/p3` @ `e8613657`）：按 `tests/unit/capabilities-docs-sync.test.mjs` 的口径（`src/**` 去 vendored，`auditApiAssumptions` 实跑）重算：扫描范围 288 → **314** 个文件（`.ts` 185 → **211**，`.tsx` 56 / `.css` 45 / `.html` 1 / `.md` 1 未变）；命中总数 54 → **55**，分类分布（入口 polyfill **31** / 基线内 **23** / 真漏洞 **0 → 1**），差额是新增 `src/services/chat/protection/restorePreview.ts:65` 的 `{ cause: … }` 形状命中（记 `uncovered`，人工判定见 §三 下方备注）；按 API 分项新增 `Error 的 cause 选项` 一行（1 处 / 1 个文件），其余 7 行计数与涉及文件数未变。§二 逐条命中表由实跑命中清单整表核对（54 → 55 行，新增行已插入原位），其余 `文件:行` 全部命中。
