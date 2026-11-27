@@ -170,6 +170,12 @@ export const verifySnapshot = async (
       checkedObjects++
       continue
     }
+    if (data !== undefined && !(data instanceof Uint8Array)) {
+      // null / string / ArrayBuffer 等不是合法对象字节：受控失败，不外抛 TypeError。
+      failures.push(fail('object-read-error', `${entry.id.slice(0, 60)}: readObject returned a non-Uint8Array`))
+      checkedObjects++
+      continue
+    }
     if (data === undefined) {
       // Referenced object is absent → corrupt, never success (design constraint).
       failures.push(fail('object-missing', entry.id.slice(0, 60)))
