@@ -2,6 +2,11 @@
 
 逻辑模块：目录 + 公开 `index.ts`。不含 UI，不读时钟/随机（时间与 id 经端口注入）。
 
+## owner（负责人）
+
+W8-07。端口或派生存储键名（`jl:memory:derived:v1:<sessionId>`）改动必须同步
+`tests/unit/w8-07-feat-models-settings-memory.test.mjs` 的 A24 断言。
+
 ## 公开 API
 
 | 用例 | 入口 | 说明 |
@@ -31,6 +36,15 @@
    所以重建后**内容等价**是判定口径）。
 3. **绝不覆盖原文**：`TranscriptPort` 只读；清理只调 `DerivedMemoryStorePort.drop`，
    并且清完再数一遍原文作为证据。
+
+## 依赖白名单
+
+- **零**外部 import：本目录只用自身文件（`domain/*` / `ports/*` / `infrastructure/*` 由 `index.ts` 内部引用）。
+  原文、时间、id、键值存储**全部经端口注入**。
+
+禁止：import `services/chat/db.ts`、`store.ts`、`services/memory/**`（vendored AGPL 原型，见文末）、
+其他 feature 的深层路径、`idb`、`@capacitor/*`、`src/app/**`、`src/components/**`、
+任何 `Date.now` / `Math.random` / `setTimeout`（纯层 D02 硬约束）。
 
 ## 端口
 

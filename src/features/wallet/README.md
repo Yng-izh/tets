@@ -2,6 +2,44 @@
 
 余额 / 兑换 / 使用记录 / 领取。**没有 UI**，只有端口 + 纯 selector + 一个服务外壳。
 
+## owner（负责人）
+
+W8-08。端口增删必须同步 `tests/unit/w8-08-feat-commerce-account.test.mjs` 的账本段（B19 + 幂等/缓存用例）。
+
+## 公开 API（唯一入口 `index.ts`）
+
+| 用例 | 入口 | 说明 |
+|---|---|---|
+| 读余额 | `createWalletService(deps)` → `fetchBalance()` | 服务端响应是唯一权威；成功后**只在这里**抬 `serverBalance` |
+| 使用记录 | 同上 → `fetchUsage({limit, cursor})` | 分页上限 `WALLET_USAGE_PAGE_LIMIT`；超时按「结果未知」处理 |
+| 兑换 / 领取 | 同上 → `redeem({cardNo, requestId})` / `claim({requestId})` | 缺 `requestId` → `missingIdempotencyKey`（失败关闭，绝不替调用方编 id） |
+| 首屏恢复 | 同上 → `restoreFromCache()` | 只能产出 `authoritative: false` 的投影，且不降级已有权威值 |
+| 本地写账 | 同上 → `applyLocalBalance(points)` | **存在只为显式拒绝**：恒抛 `WalletError('localWriteForbidden')` |
+| 展示态 | `shouldShowSyncing(snapshot)` | 「同步中」是独立状态，不靠「余额为空」猜 |
+| 缓存策略（纯） | `decideBalanceFetch(input)` | 在飞 → `join`；有待确认的权威写入 / 无服务端值 / 过期 → `fetch`；否则 `hit` |
+| 投影（纯） | `emptyProjection` / `projectFromServer` / `projectFromCache` / `projectPendingCredit` | 方向单向：服务端 → 投影 →（可选）缓存 |
+| 选择器（纯） | `selectBalanceCacheKey` / `selectIsDisplayStale` / `selectProjectionAgeMs` / `selectUsageTotal` / `selectLatestUsage` | 全部纯函数 |
+| 常量/错误/类型 | `WALLET_BALANCE_MAX_AGE_MS` / `WALLET_USAGE_PAGE_LIMIT` / `WalletError` / `WalletErrorKind`；`WalletSnapshot` / `BalanceProjection` / `UsageRecord` / `UsagePage` / `RedeemInput` / `RedeemOutcome` / `ClaimOutcome` / `WalletResult` / `WalletGateway` / `WalletCallOutcome` / `BalanceProjectionStore` / `ClockPort` | `WalletCallOutcome.timeout` = **结果未知**，单独一态 |
+
+## 数据归属
+
+| 事实 | 归属 | 本模块的角色 |
+|---|---|---|
+| **账本余额 / 使用记录** | 服务端（`WalletGateway.fetchBalance` / `fetchUsage` / `redeem` / `claim`） | 唯一权威来源；本地**没有**写账通道（`setBalance` 在端口上根本不存在） |
+| **本地余额投影** | **本模块**（`BalanceProjectionStore.read`/`write`/`clear`） | 唯一所有者；只用于首屏展示，读出恒 `authoritative: false`，从不回写 `serverBalance` |
+| 兑换 / 领取结果 | 服务端响应（`RedeemOutcome` / `ClaimOutcome`） | 只读；`timeout` 时保留「未知」语义，不猜入账 |
+| 幂等键 `requestId` | 调用方 | 本层只校验非空，绝不生成 |
+| 新鲜度 TTL | 本模块 `WALLET_BALANCE_MAX_AGE_MS` | 唯一所有者（P4 收口时上移进 `services/limits.ts` 的 `LIMITS`） |
+
+## 依赖白名单
+
+- **零**外部 import：本目录只用自身文件（`types.ts` / `ports.ts` / `pure/*` 由 `index.ts` 与 `service.ts` 内部引用）。
+- 不 import `src/services/**`、不 import `purchases` / `accounts`（订单侧的余额刷新信号由装配层接），
+  不 import `idb` / `@capacitor/*` / 支付 SDK / `src/app/**`。
+
+禁止：任何「本地加积分 / 改余额」的可用路径（`applyLocalBalance` 只允许抛错）、
+`services/chat/db.ts`、`Date.now` / `Math.random`（时间由 `ClockPort` 注入，id 由调用方给）。
+
 ## 唯一权威：服务端账本
 
 落成四条禁令（每条都能在 `service.ts` 里指到行）：
@@ -32,7 +70,10 @@ P4 收口时把这两个常量上移进 `LIMITS`，并把本目录加进 `script
 本仓库**没有 TanStack Query**，也不引入。接入它属于 **P4 的可选演进**（`decideBalanceFetch` 的
 输入就是现成的 `staleTime` / `refetchOnWindowFocus` 语义）。
 
-## 用例
+## 测试映射
 
-`tests/unit/w8-08-feat-commerce-account.test.mjs`：余额不因本地恢复而回写（B19）、
-缺幂等键失败关闭、缓存决策顺序。
+`tests/unit/w8-08-feat-commerce-account.test.mjs`：
+
+- B19：余额不因本地恢复而回写（恢复只产出非权威投影，`applyLocalBalance` 被拒）；
+- 账本：缺幂等键的兑换 / 领取失败关闭，且一次请求都不发；
+- 手写缓存策略：新鲜余额命中缓存，有未确认入账时必须回读服务端。

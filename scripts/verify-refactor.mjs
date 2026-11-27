@@ -176,6 +176,9 @@ const perfBenchReady = fs.existsSync(path.join(ROOT, PERF_BENCH))
 const STEPS = [
   // ── G-ARCH：17 §11.3「新架构违规 0、循环 0」 ──
   chk('G-ARCH', ['contracts'], 'scripts/check-architecture.mjs', '03-architecture §2.2 / 17 G-ARCH'),
+  // W9-04 接入：03 §2.2 D01/D04/D07/D08 的模块边界（跨 feature 只走公开入口、依赖声明、环、
+  // D08 文档契约五段落）。此前它只在 WORK-BRIEF 的手工清单里 —— 没接进门禁就等于「跑不跑都不影响结论」。
+  chk('G-ARCH', ['contracts'], 'scripts/check-module-boundaries.mjs', '03 §2.2 D01/D04/D07/D08 模块边界与文档契约 / 17 G-ARCH'),
   chk('G-ARCH', ['contracts'], 'scripts/check-duplicate-impl.mjs', '17 G-ARCH（重复实现 = 架构违规）'),
   chk('G-ARCH', ['contracts'], 'scripts/check-test-layout.mjs', '17 G-ARCH（用例落位不得绕过层级）'),
   chk('G-ARCH', ['contracts'], 'scripts/check-test-duplication.mjs', '17 G-ARCH（用例重复实现）'),
