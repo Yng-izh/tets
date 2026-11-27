@@ -1,5 +1,6 @@
 import type { SessionSummary } from '../../../services/contracts/chat.js'
 import { groupSessionsPure, type SessionGroupLabelKey } from '../../../services/chat/pureSessions.js'
+import { localStartOfDay } from '../../../services/chat/sessionGroups.js'
 import { sortSessionSummaries } from '../domain/session.js'
 import type { SessionClock } from '../ports/clock.js'
 
@@ -22,18 +23,11 @@ export const groupSessions = (
     startOfDay?: (atMs: number) => number
   }
 ): SessionGroup[] => {
-  const startOfDay = ports.startOfDay ?? defaultStartOfDay
+  const startOfDay = ports.startOfDay ?? localStartOfDay
   return groupSessionsPure(
     sortSessionSummaries(summaries),
     ports.clock.now(),
     ports.translate,
     startOfDay
   )
-}
-
-/** 缺省日界：本机时区当日 00:00。宿主能力（时区/Date）只允许出现在应用层，不在纯层。 */
-const defaultStartOfDay = (atMs: number): number => {
-  const d = new Date(atMs)
-  d.setHours(0, 0, 0, 0)
-  return d.getTime()
 }

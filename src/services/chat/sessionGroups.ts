@@ -12,7 +12,7 @@ import type { SessionSummary } from './types.js'
  * 口径与搬家前逐字一致：`setHours(0,0,0,0)` 按本机时区与夏令时规则取当天 00:00。
  * 夏令时切换当天 00:00 不存在时，`setHours` 仍会落到当天的第一个有效时刻，这正是用户看到的「今天」。
  */
-const localStartOfDay: StartOfDayPort = (atMs) => {
+export const localStartOfDay: StartOfDayPort = (atMs) => {
   const date = new Date(atMs)
   date.setHours(0, 0, 0, 0)
   return date.getTime()

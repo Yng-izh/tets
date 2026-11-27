@@ -13,12 +13,15 @@
  * Web 端做不到安装：能力是 `degraded/notice-only`，`check()` 只回「有新版本，请去下载」，
  * `apply()` 直接抛 `blocked`。这不是失败，是不许假装能装。
  */
+import { BUILD_TYPES, type BuildType } from '../../../shared/build-types.mjs'
 import type { Capability } from './capability.js'
 
 export const APP_UPDATE_PORT = 'appUpdatePort'
 
 /** 更新渠道。`internal` 只在内部构建放行（策略里不给就装不上） */
-export type UpdateChannelName = 'stable' | 'prerelease' | 'internal'
+// 渠道 = 构建类型真源（shared/build-types.mjs）+ 只在内部构建放行的 'internal'。
+// 单独再抄一份 'stable' | 'prerelease' 会让发行纪律与构建类型各自漂移（W8 合并步修）。
+export type UpdateChannelName = BuildType | 'internal'
 
 export type InstalledAppInfo = {
   readonly version: string
@@ -112,7 +115,7 @@ export interface AppUpdatePort {
 export const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/
 
 export const DEFAULT_UPDATE_POLICY: AppUpdatePolicy = {
-  allowedChannels: ['stable', 'prerelease'],
+  allowedChannels: BUILD_TYPES,
   requiresSignature: true,
 }
 

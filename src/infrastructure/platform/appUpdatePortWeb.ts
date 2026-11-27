@@ -1,3 +1,4 @@
+import { BUILD_TYPES } from '../../../shared/build-types.mjs'
 /**
  * AppUpdatePort 的 Web 实现：桥接原生更新桥（AppUpdate 插件迁移后的 Expo Module）。
  *
@@ -130,11 +131,7 @@ export const internalUpdatePolicy = (runtimeVersion?: string): AppUpdatePolicy =
 })
 
 /** 内部构建允许的渠道（写成函数是为了让「排除了 internal」这件事只有一处） */
-export const internalChannels = (): readonly UpdateChannelName[] => [
-  'stable',
-  'prerelease',
-  'internal',
-]
+export const internalChannels = (): readonly UpdateChannelName[] => [...BUILD_TYPES, 'internal']
 
 /**
  * 构建期版本注入的读取器：`__APP_VERSION__` / `__APP_VERSION_CODE__` 由 rspack DefinePlugin 给出。
