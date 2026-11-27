@@ -366,6 +366,7 @@
         "deploy/dl-release/**": ["tests/unit/releases-manifest-buildtype.test.mjs", "tests/unit/domain10-release-gate-matrix.test.mjs"],
         "shared/build-types.*": ["tests/unit/domain10-release-gate-matrix.test.mjs", "tests/unit/domain10-gate-wiring.test.mjs", "tests/unit/releases-manifest-buildtype.test.mjs"],
         "scripts/build.mjs": ["tests/unit/legacy-bundle-target.test.mjs", "tests/unit/guard-es5-gate.test.mjs", "tests/unit/compat-baseline.test.mjs"],
+        "scripts/perf-bench.mjs": ["tests/unit/w7-perf-bench.test.mjs"],
         "rspack.config.ts": ["tests/unit/legacy-bundle-target.test.mjs", "tests/unit/guard-es5-gate.test.mjs", "tests/integration/internal-build.test.mjs"],
         ".github/workflows/release.yml": ["tests/unit/domain10-gate-wiring.test.mjs", "tests/unit/releases-manifest-buildtype.test.mjs"],
         "android/app/src/main/java/com/example/deepseekchat/AppUpdatePlugin.java": ["tests/unit/domain10-native-progress-order.test.mjs", "tests/unit/domain10-variant-matrix.test.mjs"],
