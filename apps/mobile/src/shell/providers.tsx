@@ -1,0 +1,123 @@
+/**
+ * 应用级 Provider 组合 —— 03 §2「Application Shell 负责全局错误边界、全局主题」。
+ *
+ * 三件事，按嵌套顺序（外 → 内）：错误边界 → 主题 → 阅读设置。
+ *   1. **错误边界在最外层**：主题/阅读设置的渲染炸了也要能显示一句可读的失败，否则用户看到的是白屏。
+ *   2. **主题只给语义色，不给原始色值**：页面写 `theme.color.text` 之类的语义名，换皮/暗色只改这一处
+ *      （design-tokens 包属 P4；本包先内联一份最小集合，避免页面直接写 '#111'）。
+ *   3. **阅读设置与 Web 的 reading.ts 同语义**：字号/行高/页宽是用户资产，随壳迁移不随实现变。
+ *
+ * 边界说明：本文件是**唯一**允许 import react-native 的装配文件（页面在 w8-18 才会有更多）。
+ * 它不在根 tsconfig 内、也没有安装依赖，所以**从未被类型检查、从未在真机运行**（真机 NOT_RUN）。
+ */
+import type { ReactNode } from 'react'
+import { Component, createContext, useContext, useMemo, useState } from 'react'
+import { StyleSheet, Text, View } from 'react-native'
+
+/** 语义色板（最小集合）。key 是语义名，不是颜色名——暗色/高对比只改这里。 */
+export type MobileTheme = {
+  readonly color: {
+    readonly background: string
+    readonly surface: string
+    readonly text: string
+    readonly textMuted: string
+    readonly border: string
+    readonly danger: string
+  }
+  readonly space: (step: number) => number
+  readonly radius: { readonly sm: number; readonly md: number }
+}
+
+export const MOBILE_THEME: MobileTheme = {
+  color: {
+    background: '#ffffff',
+    surface: '#f6f7f9',
+    text: '#111418',
+    textMuted: '#5b6470',
+    border: '#e3e6ea',
+    danger: '#b3261e',
+  },
+  space: (step) => step * 4,
+  radius: { sm: 6, md: 12 },
+}
+
+/**
+ * 阅读设置。`fontScale` 是倍数而不是像素：系统字号（无障碍大字号）与用户选择应当相乘叠加，
+ * 直接存 px 会在系统字号变化时把用户的选择吃掉。
+ */
+export type ReadingSettings = {
+  readonly fontScale: number
+  readonly lineHeightScale: number
+  readonly maxContentWidth: number
+}
+
+const DEFAULT_READING: ReadingSettings = { fontScale: 1, lineHeightScale: 1.5, maxContentWidth: 720 }
+
+type ReadingContextValue = {
+  readonly settings: ReadingSettings
+  readonly setSettings: (next: Partial<ReadingSettings>) => void
+}
+
+const ReadingContext = createContext<ReadingContextValue | undefined>(undefined)
+
+export const useReadingSettings = (): ReadingContextValue => {
+  const value = useContext(ReadingContext)
+  if (value === undefined) {
+    // 失败关闭：没有 Provider 就报错，而不是给一份「看起来能用」的默认值——
+    // 否则用户改的字号会被静默丢弃，而界面看起来一切正常。
+    throw new Error('useReadingSettings 必须在 MobileProviders 内使用')
+  }
+  return value
+}
+
+type ErrorBoundaryProps = { readonly children: ReactNode }
+type ErrorBoundaryState = { readonly message: string | undefined }
+
+/**
+ * 全局错误边界。React 只支持 class 组件做边界，这是唯一一处 class。
+ * 不展示 error.stack：真机上那是给诊断用的，不该出现在用户可见区域（10 §5.9 脱敏）。
+ */
+class GlobalErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  override state: ErrorBoundaryState = { message: undefined }
+
+  static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+    return { message: error instanceof Error ? error.message : 'unknown error' }
+  }
+
+  override render(): ReactNode {
+    const { message } = this.state
+    if (message === undefined) {
+      return this.props.children
+    }
+    return (
+      <View style={styles.centered}>
+        <Text style={styles.title}>界面加载失败</Text>
+        <Text style={styles.body}>{message}</Text>
+        <Text style={styles.hint}>已保存的数据没有受影响；请重启应用或从「数据保护」导出备份。</Text>
+      </View>
+    )
+  }
+}
+
+export const MobileProviders = ({ children }: { readonly children: ReactNode }): ReactNode => {
+  const [settings, setSettingsState] = useState<ReadingSettings>(DEFAULT_READING)
+  const reading = useMemo<ReadingContextValue>(
+    () => ({
+      settings,
+      setSettings: (next) => setSettingsState((current) => ({ ...current, ...next })),
+    }),
+    [settings],
+  )
+  return (
+    <GlobalErrorBoundary>
+      <ReadingContext.Provider value={reading}>{children}</ReadingContext.Provider>
+    </GlobalErrorBoundary>
+  )
+}
+
+const styles = StyleSheet.create({
+  centered: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: MOBILE_THEME.space(6) },
+  title: { fontSize: 18, fontWeight: '600', color: MOBILE_THEME.color.text, marginBottom: MOBILE_THEME.space(2) },
+  body: { fontSize: 14, color: MOBILE_THEME.color.textMuted, textAlign: 'center' },
+  hint: { fontSize: 13, color: MOBILE_THEME.color.textMuted, marginTop: MOBILE_THEME.space(4), textAlign: 'center' },
+})
