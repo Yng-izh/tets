@@ -17,6 +17,30 @@ W8-07。端口或派生存储键名（`jl:memory:derived:v1:<sessionId>`）改�
 | 清理 | `clearSession(deps, sessionId)` | 只删派生，返回「删了几条 / 原文还剩几条」 |
 | 存储实现 | `createDerivedMemoryStore(storage)` | 注入 `StorageLike` 的键值存储；键 = `jl:memory:derived:v1:<sessionId>` |
 
+### 会话记忆（按会话隔离，W13-05 / 上游 #399 #701）
+
+| 用例 / 端口 | 入口 | 说明 |
+| --- | --- | --- |
+| 写入 | `remember({store, clock}, {sessionId, key, content, capacity, maxEntryChars})` | 单条上限校验 → 覆盖同 key → 容量淘汰 → 一次 `writeAll` 落盘 |
+| 读该会话全部 | `readSession({store, clock}, sessionId)` | 只返回该会话的记忆（最早写入在前）；混进别人的记录 → 抛 `cross-session-entry` |
+| 读单条 | `readKey({store, clock}, {sessionId, key})` | 只在**同一个会话**里找；没有就是 `undefined` |
+| 清该会话 | `forgetSession({store}, sessionId)` | 返回删掉的条数；`sessionMemoryDropper(store)` 适配成 sessions 的 `SessionMemoryPort` |
+| 容量规则 | `planEviction(entries, capacity)` | 纯函数：返回 `kept` / `evicted` / `evictedCount` / `evictedKeys`（最早写入在前） |
+| 单条上限 | `assertContentWithinLimit(content, maxEntryChars)` | 超限抛 `entry-too-large`（**不截断、不静默丢**） |
+| 存储端口 | `ScopedMemoryStorePort` | `readAll` / `read` / `writeAll` / `dropSession`，**每个方法都必须指名一个会话** |
+| 端实现 | `createScopedMemoryStore({kind:'sqlite', executor} \| {kind:'idb', store})` | SQLite `session_memory` 表与旧 IDB `sessionMemory` store 统一成同一个端口（同一套行编解码与作用域断言） |
+
+作用域是**安全边界**而不是约定：
+
+1. 端口里没有 `readAll()`（不带会话的「读全部」）、没有 `listAll` / `countAll` / `clearAll` ——
+   「把 A 会话的记忆读进 B 会话」在类型层面写不出来；`sessionId` 为空串/全空白直接 `session-id-required`。
+2. 复合主键 `sessionId:key`（`scopedKey` / `parseScopedKey`）；两侧含分隔符 → `composite-key-invalid`（拆不开就别假装能拆）。
+3. 运行时兜底：读到不属于该会话的行 → `cross-session-entry`（**不过滤**，过滤会把串号 bug 藏起来）。
+
+容量与上限的两条产品承诺：超出容量要如实回报「已清理最早写入的 N 条（只影响当前会话）」
+（`RememberResult.notice.scope === 'current-session-only'`），单条太大要显式拒绝。**都不静默丢。**
+
+
 错误码：`session-id-required` / `cross-session-entry` / `transcript-cross-session` / `derived-store-corrupt` / `budget-invalid`（`MemoryError.code`）。
 
 ## 数据归属（谁拥有哪个事实）
@@ -71,6 +95,18 @@ lint / 格式化保护。因此 TS 端口 + 实现放在本模块，旧目录原
   与清理前一致。
 - 串号必须抛错：往会话 B 的派生存储里塞一条 A 的记录，`recall(B)` 抛 `cross-session-entry`。
 - 存储实现：损坏 JSON 抛 `derived-store-corrupt`（不静默当空）；`drop(B)` 不影响 A 的键。
+
+`tests/unit/w13-05-memory-scope.test.mjs`（W13-05）：
+
+- 隔离：A 写、B 读为空（读全部与读单条）；往 B 的槽写 A 的记录抛 `cross-session-entry`；
+  存储里混进别人的行时读取抛错；端口没有不带会话的方法，空 sessionId 直接拒绝。
+- 容量：容量 3 写 5 条 → 累计清掉 2 条且每次上报具体 key（`notice.scope = current-session-only`）；
+  只影响当前会话；无淘汰时 `notice` 为 `null`。
+- 单条上限：超限抛 `entry-too-large` 且一个字都不落盘；恰好等于上限可写入。
+- 删会话联动：删除成功 → 该会话记忆清空、B 不受影响；记忆清理失败 → 会话不删且 `deleteSession` 不被调用；
+  记忆已清但会话删除失败 → `session-delete-partial` 且消息里带已清理条数。
+- 存储适配：SQLite 侧按 `session_id` 参数绑定、`writeAll` 在事务里删+写、`dropSession` 返回条数；
+  同一批写入经两种形态读出完全相同的条目；旧 IDB 驼峰行也能解析；坏行抛 `derived-store-corrupt`。
 
 ## 已知边界
 

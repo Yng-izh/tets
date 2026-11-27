@@ -15,6 +15,18 @@ export type SessionFailureCode =
   | 'fork-point-not-found'
   /** 存储读 / 写抛错，操作必须阻断（失败关闭，不回退成空列表或空会话） */
   | 'session-store-failed'
+  /**
+   * 删会话前的记忆清理失败 → **会话不删**。
+   * 为什么不是「先把会话删了再说」：那一刻记忆还挂在会话 id 上，会话没了就再也没有入口
+   * 去清它（「会话没了、记忆还在、且再也清不掉」）。宁可整条删除失败让用户重试。
+   */
+  | 'session-memory-clear-failed'
+  /**
+   * 记忆已清、会话本身没删掉：**明确的部分失败**，绝不能当成功返回。
+   * 这一态的后果是「会话还在、记忆被清空」（下一轮派生会重算），可以重试删除；
+   * 但它跟「什么都没发生」不是一回事，必须让调用方看得见。
+   */
+  | 'session-delete-partial'
 
 export type SessionFailure = {
   code: SessionFailureCode
