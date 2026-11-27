@@ -11,8 +11,8 @@
  * - `api/openaiAdapter.ts` 只做协议翻译（`thinking` → `reasoning_effort` / `thinking:{type}`）；
  * - 两处都不自己判断渠道能力，能力只来自 `providers.ts` 的 `thinkingAvailable()`。
  */
-import { requestGates, type ProviderSpec } from '../api/providers.js'
-import type { CreateMessageRequest } from '../api/types.js'
+import { requestGates, type ProviderSpec } from '../../api/providers.js'
+import type { CreateMessageRequest } from '../../api/types.js'
 
 /** 所有生成请求统一携带的助手身份说明 */
 export const SYSTEM_PROMPT = '该助手为DeepSeek，由深度求索公司创造。'

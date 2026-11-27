@@ -18,13 +18,52 @@ import { fileURLToPath } from 'node:url'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const pureDir = path.join(root, 'src/services/chat/pure')
 
-/** 去掉块注释与行注释：注释里提到 window / i18n 不算依赖 */
-const stripComments = (source) =>
-  source
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .split('\n')
-    .map((line) => line.replace(/(^|[^:'"`])\/\/.*$/, '$1'))
-    .join('\n')
+/**
+ * 去掉块注释与行注释：注释里提到 window / i18n 不算依赖。
+ * 逐字符扫描并识别 ' " ` 字符串：字符串里的 `/*`、`//` 不是注释起点（旧版正则会被
+ * `const s = '/*'` 吞掉后面的代码，造成漏检）。字符串内容原样保留（import 说明符要用）。
+ * 已知局限：正则字面量里的引号、模板字符串 `${}` 里嵌套的引号按普通字符处理。
+ */
+const stripComments = (source) => {
+  let out = ''
+  let i = 0
+  let quote = ''
+  while (i < source.length) {
+    const ch = source[i]
+    const next = source[i + 1]
+    if (quote) {
+      out += ch
+      if (ch === '\\' && i + 1 < source.length) {
+        out += next
+        i += 2
+        continue
+      }
+      if (ch === quote || (ch === '\n' && quote !== '`')) quote = ''
+      i += 1
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch
+      out += ch
+      i += 1
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      const end = source.indexOf('*/', i + 2)
+      const stop = end === -1 ? source.length : end + 2
+      out += source.slice(i, stop).replace(/[^\n]/g, '')
+      i = stop
+      continue
+    }
+    if (ch === '/' && next === '/') {
+      while (i < source.length && source[i] !== '\n') i += 1
+      continue
+    }
+    out += ch
+    i += 1
+  }
+  return out
+}
 
 /** 抽出所有 import / export-from / 动态 import 的模块说明符 */
 const specifiersOf = (code) => {
@@ -61,6 +100,12 @@ const FORBIDDEN_GLOBAL = [
   { name: 'indexedDB', re: /\bindexedDB\b/ },
   { name: 'navigator.', re: /\bnavigator\./ },
   { name: 'Capacitor', re: /\bCapacitor[A-Za-z]*\b/ },
+  // 经全局对象绕过 window. / document. 的写法
+  { name: 'globalThis', re: /\bglobalThis\b/ },
+  { name: 'self.', re: /\bself\s*(?:\.|\[)/ },
+  // 说明符不是纯字面量的动态加载：静态扫描取不到说明符，一律禁止（import('@cap' + '/core') 之类）
+  { name: 'dynamic-import:non-literal', re: /\bimport\s*\(\s*(?!['"][^'"]*['"]\s*\))/ },
+  { name: 'require:non-literal', re: /\brequire\s*\(\s*(?!['"][^'"]*['"]\s*\))/ },
 ]
 
 /** 扫一段源码，返回命中的违规名（去重） */
@@ -175,6 +220,14 @@ test('[3] 负向自证：违规样本逐条被扫出，干净样本零命中', (
     ["indexedDB.open('x')", 'global:indexedDB'],
     ['const online = navigator.onLine', 'global:navigator.'],
     ['const ok = Capacitor.isNativePlatform()', 'global:Capacitor'],
+    // 评审指出的 3 个漏检写法
+    ["const s = '/*'\nconst w = window.innerWidth\nconst e = '*/'", 'global:window.'],
+    ["const s = '//'\nconst d = document.title", 'global:document.'],
+    ['const w = globalThis.window', 'global:globalThis'],
+    ['const d = self.document', 'global:self.'],
+    ["const m = await import('@capacitor' + '/core')", 'global:dynamic-import:non-literal'],
+    ['const m = await import(name)', 'global:dynamic-import:non-literal'],
+    ["const r = require('@cap' + 'acitor/core')", 'global:require:non-literal'],
   ]
   for (const [source, expected] of dirty) {
     assert.ok(scanSource(source).includes(expected), `扫描器没报出 ${expected}：${source}`)
@@ -184,6 +237,9 @@ test('[3] 负向自证：违规样本逐条被扫出，干净样本零命中', (
     "import { LIMITS } from '../../limits.js'\nexport const a = LIMITS.contextBudget",
     "// 注释里提到 window.kept 与 i18n 不算\n/* document.body 也不算 */\nexport const b = 1",
     "export const c = { type: 'document' }",
+    // 字面量动态 import、字符串里含 // 或 /* 但不含违规，均不误报
+    "const u = 'http://example.com/*'\nexport const d = () => import('./other.js')",
+    "export const s = 'self-contained'\nexport const t = 'myself.'",
   ]
   for (const source of clean) {
     assert.deepEqual(scanSource(source), [], `干净样本被误报：${source}`)

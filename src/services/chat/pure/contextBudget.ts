@@ -20,7 +20,7 @@
  *    角色扮演等场景的排版不会被压平（一次真实事故：服务端空白归一让输出风格跟着漂）。
  */
 
-import { LIMITS } from '../limits.js'
+import { LIMITS } from '../../limits.js'
 
 /** 请求侧上下文预算：token 估算上限 + 轮次上限双闸 */
 export type ContextBudget = {
