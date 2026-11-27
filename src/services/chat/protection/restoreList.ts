@@ -3,7 +3,7 @@
  */
 import { verifySnapshot } from './verifySnapshot.js'
 import type { GenerationInfo, SnapshotCatalog, SnapshotInfo } from './restoreTypes.js'
-import type { HashFn } from './types.js'
+import { snapshotOperationLabel, type HashFn } from './types.js'
 
 export type ListDeps = { catalog: Pick<SnapshotCatalog, 'listGenerations' | 'readObject'>; hash: HashFn }
 
@@ -11,7 +11,8 @@ const invalidInfo = (g: GenerationInfo, reasons: string[]): SnapshotInfo => ({
   snapshotId: g.backupId,
   generation: g.generation,
   createdAt: g.manifest?.createdAt ?? g.createdAt,
-  operation: g.operation ?? 'unknown',
+  // 旧代记录（DP-2 时期）没有 operation 字段：回落成可读值，不再显示成 unknown（P3-i / 白名单批 2）。
+  operation: snapshotOperationLabel(g.operation),
   state: g.state,
   protected: g.protected === true,
   sessions: g.manifest?.recordCounts.sessions ?? 0,

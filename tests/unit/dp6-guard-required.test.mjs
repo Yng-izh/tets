@@ -68,6 +68,6 @@ test('静态：store.ts 中 importHistoryInto 的 guard 形参无 ? 且无默认
   assert.doesNotMatch(sig, /guardOverwrite\?|guardOverwrite\s*=[^>]/)
   const backup = readFileSync(new URL('../../src/services/chat/backup.ts', import.meta.url), 'utf8')
   assert.equal((backup.match(/importHistoryInto\(/g) ?? []).length, 2)
-  assert.match(backup, /createHistoryCommitGuard\('clear-history'\)/)
-  assert.match(backup, /createHistoryCommitGuard\('import-overwrite'\)/)
+  assert.match(backup, /createHistoryCommitGuard\('clear-history',\s*\{\s*open:/)
+  assert.match(backup, /createHistoryCommitGuard\('import-overwrite',\s*\{\s*open:/)
 })

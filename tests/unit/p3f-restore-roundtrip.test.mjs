@@ -84,12 +84,12 @@ test('listSnapshots：元信息（时间/操作名/会话数/对象数/missing �
   assert.deepEqual((await dumpProtection()).gens.length, 1)
 })
 
-test('旧 guard 产生的快照没有操作名：显示 unknown，可事后标注，不伪造', async () => {
+test('旧 guard 产生的快照没有操作名：显示回落值 guard-snapshot，可事后标注，不伪造', async () => {
   await reset()
   await seedLive()
   await takeLegacySnapshot('import-overwrite')
   const [snap] = await list()
-  assert.equal(snap.operation, 'unknown')
+  assert.equal(snap.operation, 'guard-snapshot')
   await withDeps((d) => d.catalog.setOperation(snap.snapshotId, 'import-overwrite'))
   assert.equal((await list())[0].operation, 'import-overwrite')
 })

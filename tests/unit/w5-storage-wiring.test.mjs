@@ -405,6 +405,18 @@ test('[5] 装配处拒收恒等 / 缺失的 RedactorPort；纯实现层只校验
   assert.equal(typeof sink.defaultDiagnosticsRedactor().redact, 'function')
 })
 
+test('[5] 装配入口只在 diagnostics 门面导出：src 里没有任何构造点（开机采集属产品决策，不是接线缺陷）', () => {
+  const read = (path) => readFileSync(new URL(`../../src/${path}`, import.meta.url), 'utf8')
+  assert.match(read('services/diagnostics/memorySink.ts'), /export const createDiagnosticsMemorySink = \(/)
+  assert.match(
+    read('services/diagnostics/index.ts'),
+    /export \{ createDiagnosticsMemorySink \} from '\.\/memorySink\.js'/
+  )
+  // 启动路径不许顺手构造：门面只导出，主入口连名字都不出现（开机采集是产品决策）。
+  assert.doesNotMatch(read('main.tsx'), /createDiagnosticsMemorySink/)
+  assert.match(read('services/diagnostics/index.ts'), /不属接线范围/)
+})
+
 // ───────────────────────────────────────── [6] reply.ts 的副作用收成端口
 
 const userMessage = (id, content) => ({ id, role: 'user', content, createdAt: 1, files: [] })
