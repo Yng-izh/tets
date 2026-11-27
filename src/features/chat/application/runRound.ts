@@ -1,3 +1,4 @@
+// mod-deps: features/messages
 import type { RoundPlan } from '../../../services/chat/pure/chatPlans.js'
 import type { AssistantMessage, Session } from '../../../services/contracts/chat.js'
 import { applyEvent, replaceMessage, settleReply, type SettledStatus } from '../../messages/index.js'

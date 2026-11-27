@@ -112,8 +112,9 @@ test('基础设施只是搬进用例层，不是被删掉（组件 → 用例 �
 
 test('allowlist 删掉这 6 条并下调 ALLOW_MAX，整仓仍然 PASS', () => {
   const uiEntries = ALLOWLIST.filter((entry) => entry.rule === UI_RULE)
-  assert.equal(uiEntries.length, 3, '剩下的应是 3 条不属于本包的存量豁免')
-  assert.equal(ALLOW_MAX[UI_RULE], 3, 'ALLOW_MAX 必须与条目数同步下调（只能减不能增）')
+  // W8-03 同时删掉另外 3 条平台/DB 豁免，合并后一条不剩（上限只能减不能增）。
+  assert.equal(uiEntries.length, 0, '合并 W8-03 后 UI 豁免必须归零')
+  assert.equal(ALLOW_MAX[UI_RULE], 0, 'ALLOW_MAX 必须与条目数同步（只能减不能增）')
   for (const entry of uiEntries) {
     assert.ok(!COMPONENTS.includes(entry.file), `allowlist 里还留着本包文件 ${entry.file}`)
   }

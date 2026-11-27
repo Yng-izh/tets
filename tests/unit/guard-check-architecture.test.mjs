@@ -227,10 +227,11 @@ test('[13] 真实仓库：check:architecture exit 0，且 allowlist 数量与上
   assert.match(r.out, /规则 10 条/)
   // 条目额度：每条必须写明 max（正整数），且各规则条目数正好用满上限（9/9，只减不增；
   // W8-01 删掉了 pureSessions.ts 的 ARCH-PURE-NONDET 条目，日界改为注入，故 10 → 9）
-  assert.equal(arch.ALLOWLIST.length, 9)
-  for (const e of arch.ALLOWLIST) assert.ok(Number.isInteger(e.max) && e.max >= 1, `${e.file} 缺少命中次数 max`)
-  assert.equal(arch.ALLOWLIST.reduce((n, e) => n + e.max, 0), 9, '现有 9 条条目每条各放行 1 处，合计 9')
-  assert.deepEqual(arch.ALLOW_MAX, { 'ARCH-UI-NO-INFRA': 9 })
+  // W8-01 删 ARCH-PURE-NONDET、W8-02/W8-03 删掉全部 9 条 ARCH-UI-NO-INFRA：存量豁免 10 → 0。
+  // 上限只能减不能增，所以钉死 0：新增违规不得靠加条目放行。
+  assert.equal(arch.ALLOWLIST.length, 0, '存量豁免必须清零')
+  assert.equal(arch.ALLOWLIST.reduce((n, e) => n + e.max, 0), 0)
+  assert.deepEqual(arch.ALLOW_MAX, { 'ARCH-UI-NO-INFRA': 0 })
 })
 
 // ───────────── C6-fix：纯度守卫（非确定性 / 平台全局 / 显式纯文件清单）─────────────

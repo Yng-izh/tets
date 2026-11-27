@@ -80,16 +80,17 @@ test('[2] allowlist：ARCH-PURE-NONDET 条目已删，ALLOW_MAX 收紧到只剩 
     'pureSessions.ts 的 Date 豁免应随「日界改注入」一起删掉'
   )
   assert.equal(ALLOW_MAX['ARCH-PURE-NONDET'], undefined, '条目删了，上限也必须消失（不留空额度）')
-  assert.deepEqual(ALLOW_MAX, { 'ARCH-UI-NO-INFRA': 9 })
+  // 合并后 W8-02/W8-03 又删掉全部 9 条 UI 豁免，上限随之归 0（只减不增）。
+  assert.deepEqual(ALLOW_MAX, { 'ARCH-UI-NO-INFRA': 0 })
   // 条目数必须真的降下来：9 条、合计 9 处（只减不增口径）
-  assert.equal(ALLOWLIST.length, 9)
+  assert.equal(ALLOWLIST.length, 0)
   assert.equal(
     ALLOWLIST.reduce((sum, entry) => sum + entry.max, 0),
-    9
+    0
   )
   const real = runCheck([])
   assert.equal(real.code, 0, real.out)
-  assert.match(real.out, /allowlist 放行 9 处/)
+  assert.match(real.out, /allowlist 放行 0 处/)
   assert.match(real.out, /check:architecture PASS/)
 })
 

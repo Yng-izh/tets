@@ -1,3 +1,4 @@
+// mod-deps: features/attachments
 /**
  * F09 commitImport：在**一个事务**里原子落库，且必须由保护点授权（A10 / B05 / C05）。
  *
@@ -13,7 +14,7 @@
 
 import { isHistoryError, HistoryError, historyFail } from './errors.js'
 import { mergeSessions } from './merge.js'
-import type { AttachmentMeta } from '../attachments/types.js'
+import type { AttachmentMeta } from '../attachments/index.js'
 import type {
   ArchiveAttachment,
   ArchiveDocument,

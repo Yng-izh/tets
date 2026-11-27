@@ -1,3 +1,4 @@
+// mod-deps: features/attachments
 /**
  * F09 history：归档格式、导入计划、原子提交与导出（DTO + 端口）。
  *
@@ -11,7 +12,7 @@
  */
 
 import type { HashFn } from '../../services/chat/protection/types.js'
-import type { AttachmentMeta } from '../attachments/types.js'
+import type { AttachmentMeta } from '../attachments/index.js'
 
 /** JSON 对象：未知字段的搬运容器（不含函数、不含二进制）。 */
 export type JsonObject = Record<string, unknown>
