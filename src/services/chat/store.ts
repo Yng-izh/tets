@@ -20,6 +20,7 @@
  * 所有工厂都只是「建闭包」，真正干活发生在调用时，所以这里不存在初始化顺序的时序问题。
  */
 import { create } from 'zustand'
+import type { ChecksumFn, OutboxStore, TransactionRunner } from '../../infrastructure/storage/outboxJournal.js'
 import {
   captureStateSnapshot,
   errorMeta,
@@ -37,9 +38,19 @@ import { createHistoryImportCoordinator, PartialHistoryImportError } from './orc
 import {
   createStreamOrchestrator,
   type StreamFirstTokenReporter,
+  type StreamCheckpointPort,
   type StreamWaitPorts,
 } from './orchestrators/streamOrchestrator.js'
 import { LIMITS } from '../limits.js'
+import { settleReply } from './reply.js'
+import { utf8, webCryptoSha256 } from './protection/canonical.js'
+import {
+  RECOVERED_REPLY_STATUS,
+  StreamCheckpointFailure,
+  createStreamCheckpointWiring,
+  type StreamCheckpointClock,
+  type StreamCheckpointWiring,
+} from './protection/streamCheckpointWiring.js'
 import { createDraftSlice } from './slices/draftSlice.js'
 import { createMessagesSlice } from './slices/messagesSlice.js'
 import { createChatRuntime } from './slices/runtime.js'
@@ -48,6 +59,7 @@ import { settingsSlice } from './slices/settingsSlice.js'
 import type { ChatDiagnostics, HistoryImportSummary, ChatState } from './slices/types.js'
 import { createWaitHints, roundFiles } from './slices/waitHints.js'
 import type { SessionRepositoryWithFiles } from './storage/sessionRepository.js'
+import type { AssistantMessage, ReplyBlock, Session } from './types.js'
 import { needsUpload } from './waitStage.js'
 
 /**
@@ -197,6 +209,169 @@ const sessions = createSessionsSlice({
 const messages = createMessagesSlice({ runtime })
 const drafts = createDraftSlice({ runtime })
 
+// ── L2 流式检查点的接线（W10-03 / 09 §5.4 / A19 / B02）────────────────────────────────
+//
+// 最后一跳：把 W9-02 的接线模块真正装进组合根（此前它只在测试里被调用，生产一律「不落检查点」）。
+// 装配面只有这里一处，编排器只认一个端口；判定（1 秒 / 4 KiB）与 journal（序号 / 校验和 / 重放）
+// 都在各自模块里，本文件不重复实现其中任何一条。
+//
+// 依赖全部注入（`configureStreamCheckpoint` 可整体换掉）：时钟、outbox 文本存储、校验和、
+// 可选的**真**事务。组合根只提供一处生产默认：Web Storage 单键文本存储（`setItem` 是原子替换 /
+// 整键覆盖，与 `db.ts` 里迁移 journal 的 `migrationTextStore` 同一口径）+ SHA-256 + `Date.now`。
+//
+// **事务边界说清楚，不许冒充**：主记录在 IDB（`sessions`），outbox 正文在文本存储里，两者没有
+// 共同的提交边界，所以这里给的不是原子回滚，而是「写前意图 + 严格顺序 + 恢复侧失败关闭」：
+//   ① 提交前先把一条意图（哪条消息、什么时候）原子写进 outbox 存储；
+//   ② 再跑真正的提交（`journal.commitWith` 保证「先主记录、后清检查点」）；
+//   ③ 提交成功才清意图。中途崩了意图还在 —— 下次启动的 `recoverInterruptedCheckpoints()`
+//      看到它就**跳过该消息、拒绝声称「已保存 N 字」**（那一刻主记录可能已经写成 done，
+//      再按中断态覆盖回去就是把已完成说成半截）。
+// 装配处若提供了真事务（例如后续把 outbox 挪进 IDB 后的单库事务），会被原样套在里面执行。
+// 绝不写 `async (run) => run()`：那种 runner 只是把「没有事务」写成「有事务」。
+
+/** 检查点正文在存储里的键前缀（journal 自己的键是 `stream-outbox/<messageId>.jsonl`） */
+const CHECKPOINT_KEY_PREFIX = 'chat-demo:l2:'
+const CHECKPOINT_JOURNAL_PREFIX = 'stream-outbox/'
+const CHECKPOINT_JOURNAL_SUFFIX = '.jsonl'
+const CHECKPOINT_INTENT_PREFIX = 'stream-outbox-intent/'
+const CHECKPOINT_INTENT_SUFFIX = '.json'
+
+/**
+ * 检查点装配依赖：时钟 / 存储 / 校验和必填，`transaction` 可省（省 = 用下面的提交守卫，
+ * 依旧不是 `run => run()`）。`listPendingMessageIds` 只给启动恢复用，缺省 = 扫 Web Storage 的
+ * journal 键；注入别的存储时必须一并注入它，否则恢复按失败关闭处理（`recovery.read` 抛错）。
+ */
+export type StreamCheckpointDeps = {
+  readonly clock: StreamCheckpointClock
+  readonly store: OutboxStore
+  readonly checksum: ChecksumFn
+  readonly transaction?: TransactionRunner
+  readonly listPendingMessageIds?: () => Promise<readonly string[]>
+}
+
+/** 生产默认的 outbox 文本存储：单键覆盖，写成功即整份生效（不允许半截文件） */
+const webStorageOutbox: OutboxStore = {
+  read: async (key) => {
+    const value = globalThis.localStorage.getItem(CHECKPOINT_KEY_PREFIX + key)
+    return value === null ? undefined : value
+  },
+  write: async (key, text) => {
+    globalThis.localStorage.setItem(CHECKPOINT_KEY_PREFIX + key, text)
+  },
+}
+
+/**
+ * 生产默认校验和：`sha256:<hex>`，与 `db.ts` 的迁移 journal 同一算法来源（`canonical.ts`）。
+ *
+ * 取不到 WebCrypto 时**抛错**而不是退化成本地弱哈希：写与核验必须是同一个实现，
+ * 换算法的后果是「旧检查点一律判成损坏」（恢复报错）或「坏行判成好行」（少报正文）。
+ * 亮红灯比悄悄换算法好 —— 这一条与 `03 §2.2` 的失败关闭同源。
+ */
+const checkpointChecksum: ChecksumFn = async (text) => `sha256:${await webCryptoSha256(utf8(text))}`
+
+const checkpointIntentKey = (messageId: string): string =>
+  `${CHECKPOINT_INTENT_PREFIX}${messageId}${CHECKPOINT_INTENT_SUFFIX}`
+
+/**
+ * 提交守卫（生产默认的事务 runner）。合同与 `TransactionRunner` 一致，但**保证的只是它真能保证的东西**：
+ * 意图先落盘 → 跑提交 → 清意图。`run` 抛错时意图故意留着（恢复侧据此拒绝声称已保存）。
+ */
+const guardedTransaction =
+  (deps: StreamCheckpointDeps, messageId: string): TransactionRunner =>
+  async (run) => {
+    const key = checkpointIntentKey(messageId)
+    await deps.store.write(key, JSON.stringify({ messageId, at: deps.clock.now() }))
+    const result = deps.transaction === undefined ? await run() : await deps.transaction(run)
+    // 提交走完了才清意图：清不掉就抛（说不清提交是否完成，不许当成功）
+    await deps.store.write(key, '')
+    return result
+  }
+
+/** 盘上有没有「上一次提交没走完」的意图：只有空串 / 读不到才算没有 */
+const hasCommitIntent = async (deps: StreamCheckpointDeps, messageId: string): Promise<boolean> => {
+  const raw = await deps.store.read(checkpointIntentKey(messageId))
+  return typeof raw === 'string' && raw !== ''
+}
+
+/** 生产默认的「可能有未提交检查点」枚举：扫文本存储里本应用前缀下的 journal 键 */
+const webStorageJournalMessageIds = async (): Promise<readonly string[]> => {
+  const storage = globalThis.localStorage
+  const prefix = CHECKPOINT_KEY_PREFIX + CHECKPOINT_JOURNAL_PREFIX
+  const ids: string[] = []
+  for (let index = 0; index < storage.length; index += 1) {
+    const key = storage.key(index)
+    if (
+      typeof key !== 'string' ||
+      !key.startsWith(prefix) ||
+      !key.endsWith(CHECKPOINT_JOURNAL_SUFFIX)
+    ) {
+      continue
+    }
+    const id = key.slice(prefix.length, key.length - CHECKPOINT_JOURNAL_SUFFIX.length)
+    if (id !== '') {
+      ids.push(id)
+    }
+  }
+  // 排序只为让恢复顺序确定（同一个启动跑两次结果一致），不代表优先级
+  return ids.sort()
+}
+
+const productionCheckpointDeps: StreamCheckpointDeps = {
+  clock: { now: () => Date.now() },
+  store: webStorageOutbox,
+  checksum: checkpointChecksum,
+  listPendingMessageIds: webStorageJournalMessageIds,
+}
+
+/**
+ * 当前生效的检查点装配依赖。默认就是上面那份生产实现；`configureStreamCheckpoint(null)`
+ * 表示**整条链路不接**（不落盘、不声称已保存），`open` 会返回 null 让编排器走「没有检查点」那条路。
+ */
+let checkpointDeps: StreamCheckpointDeps | null = productionCheckpointDeps
+
+/** 换掉检查点装配依赖（测试 / 后续 outbox 进 IDB 时用）；传 null = 整条链路关掉 */
+export const configureStreamCheckpoint = (next: StreamCheckpointDeps | null): void => {
+  checkpointDeps = next
+}
+
+/** 当前生效的检查点装配依赖（只读视图，便于自检与诊断） */
+export const getStreamCheckpointDeps = (): StreamCheckpointDeps | null => checkpointDeps
+
+const requireCheckpointDeps = (): StreamCheckpointDeps => {
+  if (checkpointDeps === null) {
+    throw new StreamCheckpointFailure('检查点未接线：装配处已关闭检查点')
+  }
+  return checkpointDeps
+}
+
+/** 一轮 / 一次恢复的接线实例：事务按消息绑定（意图键要能落到具体那条消息上） */
+const checkpointWiringFor = (messageId: string): StreamCheckpointWiring => {
+  const deps = requireCheckpointDeps()
+  return createStreamCheckpointWiring({
+    clock: deps.clock,
+    store: deps.store,
+    checksum: deps.checksum,
+    transaction: guardedTransaction(deps, messageId),
+    ...(deps.listPendingMessageIds === undefined
+      ? {}
+      : { listPendingMessageIds: deps.listPendingMessageIds }),
+  })
+}
+
+/** 恢复的读路径不需要事务：真有人从这条接线走到 `commitWith` 就红，不许拿「没有事务」冒充已提交 */
+const noTransaction: TransactionRunner = async () => {
+  throw new StreamCheckpointFailure('恢复读路径不接受提交：缺少真实事务边界')
+}
+
+/**
+ * 编排器拿的端口：一轮一个句柄。装配处关掉检查点时返回 null（编排器据此整轮不做检查点），
+ * 这是「不落盘也不声称已保存」的唯一开关。
+ */
+const checkpointPorts: StreamCheckpointPort = {
+  open: ({ messageId }) =>
+    checkpointDeps === null ? null : checkpointWiringFor(messageId).ports.open({ messageId }),
+}
+
 const stream = createStreamOrchestrator({
   get,
   set,
@@ -209,10 +384,133 @@ const stream = createStreamOrchestrator({
   diagnostics,
   firstToken: reportFirstToken,
   retry: { limit: STREAM_RETRY_LIMIT, baseDelayMs: LIMITS.retryBaseDelayMs },
+  // L2 流式检查点（W10-03）：上面那块装配出来的端口，一轮一个句柄
+  checkpoint: checkpointPorts,
 })
 
 /** 重试判定（上限与可重试分类已注入；`tests/unit/chat-retry-retryable.test.mjs` 直接驱动它） */
 export const decideStreamRetry = stream.decideStreamRetry
+
+/**
+ * 启动恢复读到的一条：`replyStatus` 恒为 `stopped`（A19：恢复出来的正文一律是中断态），
+ * `savedChars` 只认盘上那条检查点的字数（不认内存、不补估）。
+ */
+export type RecoveredCheckpoint = {
+  readonly messageId: string
+  readonly sessionId: string
+  readonly replyStatus: typeof RECOVERED_REPLY_STATUS
+  readonly savedChars: number
+  readonly savedSeq: number
+  readonly savedAt: number
+}
+
+/** 消息 id → 它所在的会话（恢复要写回主记录，而检查点里只存了消息 id） */
+const locateSessionOfMessage = async (
+  messageId: string
+): Promise<{ readonly sessionId: string; readonly session: Session } | undefined> => {
+  const summaries = await repositoryPort().loadSessionSummaries()
+  for (const summary of summaries) {
+    const session = await repositoryPort().loadSession(summary.id)
+    if (session?.messages.some((message) => message.id === messageId)) {
+      return { sessionId: summary.id, session }
+    }
+  }
+  return undefined
+}
+
+/**
+ * 启动恢复（W10-03，09 §5.4）：读未提交的 outbox 检查点，把消息恢复成中断态并写回主记录。
+ *
+ * 供 bootstrap 在 `initChat()` 之前/之后调用（调用点不在本 WP 的写入范围）。四条口径：
+ *   ① `replyStatus` 恒为 `stopped` —— 恢复出来的正文没有终态，A19 的违约形态就是把这里写成 done；
+ *   ② 字数**只认盘上那条**（`savedChars` 来自 `recovery.read()` 的 notice），一个字都不补估；
+ *   ③ 写主记录与清检查点走同一个提交守卫：主记录写不进去，检查点就保留，下一轮启动还能再说一次；
+ *   ④ 恢复不出来的（提交意图没走完 / 消息已不在 / 盘上一个字都没有）**跳过并如实记 error 诊断**，
+ *      不进返回值 —— 不伪造终态、不声称「已保存」。
+ */
+export const recoverInterruptedCheckpoints = async (): Promise<readonly RecoveredCheckpoint[]> => {
+  if (checkpointDeps === null) {
+    // 整条链路没接：本进程不可能留下检查点，如实返回空，不声称任何「已保存」
+    return []
+  }
+  const deps = checkpointDeps
+  const pending = await createStreamCheckpointWiring({
+    clock: deps.clock,
+    store: deps.store,
+    checksum: deps.checksum,
+    transaction: noTransaction,
+    ...(deps.listPendingMessageIds === undefined
+      ? {}
+      : { listPendingMessageIds: deps.listPendingMessageIds }),
+  }).recovery.read()
+  const restored: RecoveredCheckpoint[] = []
+  for (const item of pending) {
+    if (await hasCommitIntent(deps, item.messageId)) {
+      // 上一次「写主记录 + 清检查点」没有走完：那时主记录可能已经是 done，按中断态覆盖回去就是说谎
+      record('chat_send', 'error', 'stream checkpoint recovery skipped', {
+        reason: 'commit-intent-unfinished',
+        'checkpoint.messageId': item.messageId,
+        'checkpoint.savedChars': item.savedChars,
+      })
+      continue
+    }
+    if (item.savedChars <= 0) {
+      // 盘上没有一个可展示的字：没有可恢复的内容，也就不声称「已保存 0 字」
+      continue
+    }
+    const located = await locateSessionOfMessage(item.messageId)
+    const message = located?.session.messages.find((entry) => entry.id === item.messageId)
+    if (!located || message === undefined || message.role !== 'assistant') {
+      record('chat_send', 'error', 'stream checkpoint recovery skipped', {
+        reason: located === undefined ? 'message-not-found' : 'message-not-assistant',
+        'checkpoint.messageId': item.messageId,
+        'checkpoint.savedChars': item.savedChars,
+      })
+      continue
+    }
+    // 思考块原样保留（它们从来没进检查点，删掉只会丢得更多），正文换成盘上那条
+    const blocks: ReplyBlock[] = [
+      ...message.blocks.filter((block) => block.type !== 'text'),
+      { type: 'text', text: item.text },
+    ]
+    const recovered: AssistantMessage = settleReply(
+      { ...message, blocks },
+      'stopped',
+      item.savedAt
+    )
+    const next: Session = {
+      ...located.session,
+      messages: located.session.messages.map((entry) =>
+        entry.id === recovered.id ? recovered : entry
+      ),
+    }
+    await createStreamCheckpointWiring({
+      clock: deps.clock,
+      store: deps.store,
+      checksum: deps.checksum,
+      transaction: guardedTransaction(deps, item.messageId),
+    }).recovery.clear(item.messageId, async () => {
+      await repositoryPort().saveSession(next, runtime.pendingFiles.get(located.sessionId))
+    })
+    // 已加载进缓存的会话也要跟着变成中断态，否则界面继续显示「流式中」
+    runtime.updateReply(located.sessionId, recovered)
+    record('chat_send', 'info', 'stream checkpoint recovered', {
+      'checkpoint.status': item.status,
+      'checkpoint.replyStatus': item.replyStatus,
+      'checkpoint.savedChars': item.savedChars,
+      'checkpoint.seq': item.savedSeq,
+    })
+    restored.push({
+      messageId: item.messageId,
+      sessionId: located.sessionId,
+      replyStatus: item.replyStatus,
+      savedChars: item.savedChars,
+      savedSeq: item.savedSeq,
+      savedAt: item.savedAt,
+    })
+  }
+  return restored
+}
 
 const history = createHistoryImportCoordinator({
   get,
