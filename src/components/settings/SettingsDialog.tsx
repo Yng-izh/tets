@@ -728,7 +728,15 @@ const ErrorNotice = ({ text }: { text: string }) => {
           <button
             type="button"
             className={styles.errorAction}
-            onClick={() => void copyText(text).then((ok) => !ok && showToast(t('copyFailed')))}
+            onClick={async () => {
+              // W10-05：拒绝即抛。旧的 `.then((ok) => !ok && showToast(...))` 两层都失效了 ——
+              // 失败不再回 false（失败分支是死代码），抛出的 rejection 也没人接（未处理拒绝）。
+              try {
+                await copyText(text)
+              } catch {
+                showToast(t('copyFailed'))
+              }
+            }}
           >
             {t('copy')}
           </button>
@@ -863,8 +871,10 @@ const ImportTraceDetails = ({ entries }: { entries: ImportTraceEntry[] }) => {
     const body = entries
       .map((entry) => `${traceTime(entry.at)}  ${traceLine(t, entry)}`)
       .join('\n')
-    const ok = await copyText(redactTraceText(`DeepSeek import details\n${body}`))
-    if (!ok) {
+    try {
+      await copyText(redactTraceText(`DeepSeek import details\n${body}`))
+    } catch {
+      // W10-05：拒绝即抛，失败只剩这一条路径（旧的 `if (!ok)` 永远不成立）
       showToast(t('copyFailed'))
     }
   }
@@ -984,8 +994,15 @@ const SettingCell = ({
 const DouyinSetting = () => {
   const t = useTranslate()
   const copy = async () => {
-    const copied = await copyText(DOUYIN_ACCOUNT_ID)
-    showToast(douyinCopyToast(copied))
+    try {
+      await copyText(DOUYIN_ACCOUNT_ID)
+    } catch {
+      // W10-05：拒绝即抛。`douyinCopyToast(false)` 本来就是「复制失败」文案（`copyFailed`），
+      // 现在由 catch 分支触发，而不是一个永不出现的 `copied === false`。
+      showToast(douyinCopyToast(false))
+      return
+    }
+    showToast(douyinCopyToast(true))
   }
   return (
     <SettingCell

@@ -67,6 +67,7 @@ import {
 import { copyText } from '../../utils/clipboard.js'
 import { Button } from '../base/Button.js'
 import { Modal } from '../base/Modal.js'
+import { showToast } from '../base/toastState.js'
 import { closeSettings, setOursServicesOpen, useSettingsDialog } from './settingsDialogState.js'
 import styles from './OursServices.module.css'
 
@@ -724,11 +725,21 @@ const OursServicesDialog = ({ onClose }: { onClose: () => void }) => {
   }
 
   const copy = async (target: 'device' | 'invite', value: string) => {
-    const done = await copyText(value)
+    try {
+      await copyText(value)
+    } catch {
+      // W10-05：拒绝即抛。这里原本只把按钮文案打回「复制」—— 剪贴板被拒时用户会以为已经复制好了，
+      // 所以补一条轻提示（这个弹层此前没有 toast 出口，用 `base/toastState` 的全局轻提示）。
+      if (alive.current) {
+        setCopied(null)
+        showToast({ key: 'copyFailed', type: 'error' })
+      }
+      return
+    }
     if (!alive.current) {
       return
     }
-    setCopied(done ? target : null)
+    setCopied(target)
   }
 
   // ---------------------------------------------------------------- 更换 / 重置 Key（#90 #357）

@@ -95,8 +95,15 @@ const ErrorScreen = ({
       stage: 'ErrorBoundary',
       facts: readFacts(),
     })
-    const ok = await copyText(report)
-    setCopyState(ok ? 'done' : 'failed')
+    try {
+      await copyText(report)
+    } catch {
+      // W10-05：剪贴板被拒就抛。错误页上不能再崩一次（rejection 会走 window.onerror），
+      // 只把按钮文案切到「复制失败」让用户改用手动选择。
+      setCopyState('failed')
+      return
+    }
+    setCopyState('done')
   }
 
   return (

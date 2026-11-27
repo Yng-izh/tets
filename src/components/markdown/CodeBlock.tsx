@@ -54,7 +54,10 @@ const CodeInfoRow = ({
         type="button"
         className={styles.button}
         onClick={async () => {
-          if (!(await copyText(code))) {
+          try {
+            await copyText(code)
+          } catch {
+            // W10-05：拒绝即抛 —— 把返回值当布尔判断的旧写法里，失败分支已经是死代码
             showToast({ key: 'copyFailed' })
             return
           }
