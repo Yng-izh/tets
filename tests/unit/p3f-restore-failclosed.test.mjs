@@ -171,3 +171,20 @@ test('对照：corruptLive 之后的失败场景同样不触碰现场（破坏�
   ctx.prot = await dumpProtection()
   await expectFailClosed(ctx, {}, { phase: 'preview', code: 'object-missing' })
 })
+
+test('阶段二 sha：预览之后附件第二次读取被改（长度不变）→ stage/hash-mismatch，回滚点已留', async () => {
+  const ctx = await setup()
+  const wrap = { catalog: (c) => { const reads = new Map(); return { ...c, readObject: async (id, oid) => {
+    const n = (reads.get(oid) ?? 0) + 1; reads.set(oid, n)
+    const b = await c.readObject(id, oid)
+    if (oid === 'file:f1' && n >= 2) { const x = new Uint8Array(b); x[3] ^= 0x55; return x }
+    return b
+  } } } }
+  await expectFailClosed(ctx, { wrap }, { phase: 'stage', code: 'hash-mismatch' }, { rollbackPoint: true })
+})
+
+test('伪造缺失对象：暂存里多出缺图 fx 的字节 → verify-staged 拒绝（缺图只能保持缺图）', async () => {
+  const ctx = await setup()
+  const wrap = { target: (t) => ({ ...t, stageFile: async (id, b, m) => { await t.stageFile(id, b, m); if (id === 'f1') { await t.stageFile('fx', new Uint8Array([1]), '') } } }) }
+  await expectFailClosed(ctx, { wrap }, { phase: 'verify-staged' }, { rollbackPoint: true })
+})
