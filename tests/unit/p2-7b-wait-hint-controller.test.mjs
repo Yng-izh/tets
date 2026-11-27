@@ -8,6 +8,8 @@
 //   [A] 真实 store + 假时钟：定时器按点发送时刻挂（5s 前无、5s/30s/60s 到点才升档）
 //   [B] 真实 store：重试期 retry 不归零 startedAt，重试后回到 connecting 仍同一 startedAt
 //   [C] 真实 store：收到正文后 waitHints 不留空壳键，之后再快进也不会复活提示
+//   [D-G] 控制器 + 假 ports：剩余时间挂表/不双挂/clear/阶段不归零/重试可见
+//   [H] applyWaitHint 与 hintSignature：同签名不换引用、清掉删键
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { installChatEnv } from '../helpers/dom-env.mjs'
@@ -226,4 +228,119 @@ test('[C] clear 后不留空壳键，之后再快进也不会复活提示；不�
   held.close()
   await r.settled()
   assert.equal(r.hasKey(), false)
+})
+
+// ---------------------------------------------------------------------------
+// 控制器本体（假 ports，不依赖 store / DOM）
+// ---------------------------------------------------------------------------
+const { createWaitHintController } = await import('../../src/services/chat/waitHintController.ts')
+const { applyWaitHint, hintSignature } =
+  await import('../../src/services/chat/pure/hintSignature.ts')
+
+const fakePorts = (startNow = 1_000_000) => {
+  let now = startNow
+  let nextId = 1
+  const timers = new Map()
+  const published = []
+  const ports = {
+    now: () => now,
+    setTimer: (fn, ms) => {
+      const id = nextId++
+      timers.set(id, { fn, at: now + ms, ms })
+      return id
+    },
+    clearTimer: (id) => timers.delete(id),
+    publish: (sessionId, hint) => published.push({ sessionId, hint }),
+  }
+  const advance = (ms) => {
+    const target = now + ms
+    for (;;) {
+      const due = [...timers.entries()]
+        .filter(([, t]) => t.at <= target)
+        .sort((a, b) => a[1].at - b[1].at)[0]
+      if (!due) break
+      timers.delete(due[0])
+      now = Math.max(now, due[1].at)
+      due[1].fn()
+    }
+    now = target
+  }
+  return { ports, timers, published, advance, now: () => now }
+}
+
+test('[D] 控制器：arm 按「离 startedAt 还剩多久」挂定时器（已过去的时间要扣掉）', () => {
+  const f = fakePorts()
+  const c = createWaitHintController(f.ports)
+  c.arm('s1', f.now() - 2_000)
+  assert.deepEqual(
+    [...f.timers.values()].map((t) => t.ms),
+    [3_000, 28_000, 58_000],
+    '点发送已过去 2s：剩 3s / 28s / 58s'
+  )
+  c.arm('s2', f.now() - 70_000)
+  const s2 = [...f.timers.values()].slice(-3).map((t) => t.ms)
+  assert.deepEqual(s2, [0, 0, 0], '已超过全部档位：延时钳到 0，不出现负数')
+})
+
+test('[E] 控制器：重复 arm 同一会话先清旧表不双挂；clear 清空定时器并撤下提示', () => {
+  const f = fakePorts()
+  const c = createWaitHintController(f.ports)
+  c.arm('s1', f.now())
+  c.arm('s1', f.now())
+  assert.equal(f.timers.size, 3, '只剩一套三个定时器')
+  c.clear('s1')
+  assert.equal(f.timers.size, 0)
+  assert.deepEqual(f.published.at(-1), { sessionId: 's1', hint: undefined }, 'clear 发布撤下')
+  const before = f.published.length
+  f.advance(120_000)
+  assert.equal(f.published.length, before, 'clear 之后定时器不会再发布')
+})
+
+test('[F] 控制器：阶段切换不归零 startedAt；未 arm 时 setStage 是 no-op；重试立刻可见', () => {
+  const f = fakePorts()
+  const c = createWaitHintController(f.ports)
+  c.setStage('ghost', 'connecting')
+  assert.equal(f.published.length, 0, '未 arm 不发布、不造提示')
+  const startedAt = f.now()
+  c.arm('s1', startedAt)
+  f.advance(6_000)
+  assert.equal(f.published.at(-1).hint.startedAt, startedAt)
+  c.setStage('s1', 'retrying', { attempt: 1, limit: 2 })
+  let hint = f.published.at(-1).hint
+  assert.equal(hint.stage, 'retrying')
+  assert.deepEqual(hint.params, { attempt: 1, limit: 2 })
+  assert.equal(hint.startedAt, startedAt, '重试不归零')
+  c.setStage('s1', 'connecting')
+  hint = f.published.at(-1).hint
+  assert.equal(hint.stage, 'connecting')
+  assert.equal(hint.startedAt, startedAt)
+  assert.equal(hint.params, undefined, '离开重试后 retry 信息被清掉')
+})
+
+test('[G] 控制器：不足 5s 的阶段切换发布 undefined（由发布端口决定不造空壳）', () => {
+  const f = fakePorts()
+  const c = createWaitHintController(f.ports)
+  c.arm('s1', f.now())
+  c.setStage('s1', 'connecting')
+  assert.deepEqual(f.published.at(-1), { sessionId: 's1', hint: undefined })
+})
+
+test('[H] applyWaitHint：同签名不换引用；清掉删键；无此键不变；换档换引用', () => {
+  const mk = (afterMs, stage = 'connecting', params) => ({
+    key: 'waitStageConnecting',
+    params,
+    stage,
+    startedAt: 1,
+    tier: { afterMs, key: 'replyWaitingFirstToken', actions: false },
+    actions: false,
+  })
+  const base = { a: mk(5_000) }
+  assert.equal(applyWaitHint(base, 'a', mk(5_000)), base, '同签名返回同一对象')
+  assert.equal(applyWaitHint(base, 'b', undefined), base, '无此键清除不变')
+  assert.notEqual(applyWaitHint(base, 'a', mk(30_000)), base, '换档要换引用')
+  assert.notEqual(applyWaitHint(base, 'a', mk(5_000, 'thinking')), base, '换阶段要换引用')
+  assert.notEqual(hintSignature(mk(5_000, 'retrying', { attempt: 1 })), hintSignature(mk(5_000, 'retrying', { attempt: 2 })))
+  const cleared = applyWaitHint({ a: mk(5_000), b: mk(5_000) }, 'a', undefined)
+  assert.deepEqual(Object.keys(cleared), ['b'])
+  assert.equal(Object.hasOwn(cleared, 'a'), false, '不留 undefined 空壳')
 })
