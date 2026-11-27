@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
 import { installTsResolve } from '../helpers/dom-env.mjs'
+import { createSnapshotCryptoFixture } from '../helpers/snapshot-crypto-fixture.mjs'
 
 installTsResolve()
 
@@ -82,6 +83,7 @@ const skip = false
 
 const { openDB } = await import('idb')
 const backends = await import('../../src/services/chat/protection/idbBackends.ts')
+const seal = await import('../../src/services/chat/protection/snapshotCrypto.ts')
 
 const seedLive = async ({ sessions, files, withFilesStore = true }) => {
   const db = await openDB(backends.LIVE_DB_NAME, 12, {
@@ -109,9 +111,12 @@ test('IDB 后端：真实 guard 走 fake IDB，快照提交、对象可读、保
     sessions: [sess('s1', ['f1']), sess('s2')],
     files: [{ id: 'f1', blob: new Blob(['hello']) }, { id: 'f2', blob: new Blob(['orphan']) }],
   })
+  // W7-1 之后生产默认守卫会先「开机」（密钥落宿主 localStorage）；Node 里没有宿主存储 ⇒ 失败关闭。
+  // 本用例断的全是与信封无关的语义（代次数 / 对象数 / state / parentBackupId），所以注入测试密钥端口。
+  const keys = await createSnapshotCryptoFixture()
   const ran = []
   for (let i = 0; i < 3; i += 1) {
-    await createHistoryCommitGuard('clear-history')(async () => { ran.push(i) })
+    await createHistoryCommitGuard('clear-history', { crypto: keys.options })(async () => { ran.push(i) })
   }
   assert.deepEqual(ran, [0, 1, 2])
   const { gens, objectKeys } = await dumpProtection()
@@ -120,13 +125,22 @@ test('IDB 后端：真实 guard 走 fake IDB，快照提交、对象可读、保
   assert.deepEqual(gens.map((g) => g.generation).sort(), [2, 3])
   assert.equal(objectKeys.length, 2 * 4, '每代 2 会话 + 2 文件；被剪枝代的对象已删')
   assert.equal(gens.find((g) => g.generation === 3).manifest.parentBackupId, gens.find((g) => g.generation === 2).backupId)
+  // 负向对照：注入的密钥端口真的生效 —— 落盘对象必须是 JLENCSNP 信封。
+  // 少了这条，将来「注入了端口但端口没被用上」会让上面所有断言在明文语义下静默成立。
+  const db = await openDB(backends.PROTECTION_DB_NAME)
+  const sampleKey = (await db.getAllKeys('objects'))[0]
+  const storedObject = await db.get('objects', sampleKey)
+  db.close()
+  assert.ok(seal.isSealedSnapshot(storedObject), '注入密钥端口后落盘对象必须是信封（否则断言是在明文语义下成立的）')
 })
 
 test('IDB 后端：现场缺 files 存储 → 失败关闭，run 不执行', { skip }, async () => {
   await new Promise((resolve) => { const r = indexedDB.deleteDatabase(backends.LIVE_DB_NAME); r.onsuccess = resolve; r.onerror = resolve })
   await seedLive({ sessions: [sess('s1')], files: [], withFilesStore: false })
+  // 注入密钥端口，让「拒绝」只能来自现场缺 files 存储，而不是来自缺宿主 localStorage（两者都失败关闭，原因不同）。
+  const keys = await createSnapshotCryptoFixture()
   let ran = false
-  await assert.rejects(createHistoryCommitGuard('clear-history')(async () => { ran = true }))
+  await assert.rejects(createHistoryCommitGuard('clear-history', { crypto: keys.options })(async () => { ran = true }), /files/)
   assert.equal(ran, false)
 })
 

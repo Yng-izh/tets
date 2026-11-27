@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { installTsResolve } from '../helpers/dom-env.mjs'
+import { createSnapshotCryptoFixture, isSnapshotAuthFailure } from '../helpers/snapshot-crypto-fixture.mjs'
 
 installTsResolve()
 await import('fake-indexeddb/auto') // 缺依赖 → 抛错 → 本文件失败（不静默 skip）
@@ -15,7 +16,15 @@ const backends = await import('../../src/services/chat/protection/idbBackends.ts
 const { createHistoryCommitGuard } = await import('../../src/services/chat/protection/guard.ts')
 const { createIdbSnapshotPort, readLiveCountsFrom } = await import('../../src/services/chat/protection/idbAdapter.ts')
 const { webCryptoSha256 } = await import('../../src/services/chat/protection/canonical.ts')
+const { snapshotEncryptionDeclaration } = await import('../../src/services/chat/protection/snapshotKeyManager.ts')
 const restoreIdb = await import('../../src/services/chat/protection/restoreIdb.ts')
+
+/**
+ * 一份测试密钥端口（全文件共用：同一次运行里所有 store / catalog / guard 必须看到同一把密钥，
+ * 否则封得开不得）。W7-1 之后生产默认会开机（密钥落宿主 localStorage），Node 里没有宿主存储 ⇒ 失败关闭，
+ * 所以这里显式注入 —— 本文件断的是与信封无关的语义（代次数 / state / 保留策略 / 受保护点）。
+ */
+const KEYS = await createSnapshotCryptoFixture()
 
 const wipe = (name) => new Promise((resolve) => {
   const r = indexedDB.deleteDatabase(name)
@@ -46,7 +55,7 @@ const dump = async () => {
 }
 const reset = async () => { await wipe(backends.LIVE_DB_NAME); await wipe(backends.PROTECTION_DB_NAME) }
 const goodData = () => ({ sessions: [sess('s1', ['f1']), sess('s2')], files: [{ id: 'f1', blob: new Blob(['hello']) }] })
-const guardClear = () => createHistoryCommitGuard('clear-history')(async () => {})
+const guardClear = () => createHistoryCommitGuard('clear-history', { crypto: KEYS.options })(async () => {})
 
 test('F2 清空后连续清空：最后一个非空有效点不被空快照挤掉', async () => {
   await reset()
@@ -87,9 +96,10 @@ test('F2 常规情形不变：最近 2 代都非空时只保留 2 代，旧对�
 // ───────── F3：验证 / 提交 / 配额失败时，旧有效点绝不被提前淘汰（杀「剪枝提前到 begin」的变异） ─────────
 const openWith = (wrap, liveOver = {}) => async () => {
   const live = await backends.openIdbLiveSource()
-  const store = wrap(await backends.openIdbSnapshotStore())
+  // 与 guardClear 同一把测试密钥：注入后落盘对象是信封，读回经认证（篡改 ⇒ 认证失败）。
+  const store = wrap(await backends.openIdbSnapshotStore(KEYS.options))
   return {
-    port: createIdbSnapshotPort({ live, store, hash: webCryptoSha256 }),
+    port: createIdbSnapshotPort({ live, store, hash: webCryptoSha256, encryption: snapshotEncryptionDeclaration(KEYS.options) }),
     readLiveCounts: async () => ({ ...(await readLiveCountsFrom(live)), ...liveOver }),
     close: () => { live.close(); store.close() },
   }
@@ -118,7 +128,9 @@ test('F3 验证失败（对象被篡改）：旧两代原样，未被提前淘�
     if (v && o === 'session:s1') { const c = new Uint8Array(v); c[0] ^= 1; return c }
     return v
   } })
-  await expectBlockedKeepsOld('tamper', openWith(tamper), before, /hash-mismatch/)
+  // 期望值口径与加密无关：篡改在明文期是 hash-mismatch / length-mismatch，在信封期是认证失败
+  // （SnapshotCryptoError）。这里要的是「必须失败、且旧点原样」，不是某个具体 reason 前缀。
+  await expectBlockedKeepsOld('tamper', openWith(tamper), before, isSnapshotAuthFailure)
 })
 
 test('F3 验证失败（现场计数对不上）：旧两代原样', async () => {
@@ -157,7 +169,7 @@ const retentionOpen = (opts = {}, failCommitOn) => {
   let calls = 0
   return async () => {
     calls += 1
-    const b = await restoreIdb.openRetentionGuardBackends(opts)
+    const b = await restoreIdb.openRetentionGuardBackends({ crypto: KEYS.options, ...opts })
     return calls === failCommitOn
       ? { ...b, port: { ...b.port, commit: async () => { throw new Error('injected commit failure (N3)') } } }
       : b
@@ -166,7 +178,7 @@ const retentionOpen = (opts = {}, failCommitOn) => {
 const genBytes = (g) => g.manifest.objects.reduce((n, o) => n + o.byteLength, 0)
 const retentionGuard = (opts, failCommitOn) => createHistoryCommitGuard('clear-history', { open: retentionOpen(opts, failCommitOn) })
 const markProtected = async (backupId) => {
-  const catalog = await restoreIdb.openIdbSnapshotCatalog()
+  const catalog = await restoreIdb.openIdbSnapshotCatalog(KEYS.options)
   try { await catalog.setProtected(backupId, true) } finally { catalog.close() }
 }
 
@@ -205,7 +217,7 @@ test('低② 现场库不存在：失败关闭，且不创建空 chat-demo', asy
   await assert.rejects(backends.openIdbLiveSource(), /does not exist/)
   assert.ok(!(await dbNames()).includes(backends.LIVE_DB_NAME), 'openIdbLiveSource 不得创建 chat-demo')
   let ran = false
-  await assert.rejects(createHistoryCommitGuard('clear-history')(async () => { ran = true }))
+  await assert.rejects(createHistoryCommitGuard('clear-history', { crypto: KEYS.options })(async () => { ran = true }), /does not exist/)
   assert.equal(ran, false)
   await assert.rejects(backends.openIdbMergePreview(), /does not exist/)
   assert.ok(!(await dbNames()).includes(backends.LIVE_DB_NAME), 'openIdbMergePreview 不得创建 chat-demo')
