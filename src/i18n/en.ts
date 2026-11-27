@@ -1077,4 +1077,84 @@ export const en = {
   emailBindSuccess: 'Email bound',
   emailBindUnbindSuccess: 'Email unbound',
   emailBindFailed: 'Binding failed, try again later',
+
+  // Local snapshot restore (closing out the W6-B entry): every string goes through the catalog like the rest of the UI.
+  // Failure copy is produced as a translation key by `components/settings/restoreEntry.ts` (same shape as
+  // `BackupError`); `detail` only rides along as a placeholder holding the raw error text.
+  snapshotRestoreTitle: 'Local snapshots',
+  snapshotRestoreHint:
+    'A snapshot generation is kept on this device before every overwrite import, history clear and restore. Restoring swaps sessions and attachments back to one generation, and first leaves another rollback point for the current state.',
+  snapshotRestoreLocked:
+    'An import or history delete is running, so the restore entry is locked for now: those two paths rewrite the whole local history and must not run at the same time.',
+  snapshotRestoreLoad: 'Load local snapshots',
+  snapshotRestoreLoading: 'Opening…',
+  snapshotRestoreRefresh: 'Refresh snapshot list',
+  snapshotRestorePreviewAction: 'Preview selected generation',
+  snapshotRestoreRestoreAction: 'Restore this generation (needs a second confirmation)',
+  snapshotRestoreConfirmAction: 'Confirm restore (runs after manual confirmation)',
+  snapshotRestoreSelect: 'Select this generation',
+  snapshotRestoreSelected: 'Selected',
+  snapshotRestoreProtect: 'Mark as protected',
+  snapshotRestoreUnprotect: 'Remove protection',
+  snapshotRestoreIdle: 'Local snapshots have not been read yet.',
+  snapshotRestoreReading: 'Reading local snapshots…',
+  snapshotRestoreEmpty: 'There are no snapshots on this device yet.',
+  snapshotRestoreOpenFailed: 'Could not open the local snapshot store: {detail}. No data was changed.',
+  snapshotRestoreConfirmHint:
+    'The snapshots of this generation will replace all local sessions and attachments: records that exist only here will disappear. This step runs only after you confirm it, and the app must stay open while it runs.',
+  snapshotRestoreRowSummary:
+    'Generation {generation} · {time} · {operation} · {protection} · sessions {sessions} · attachments {files} · objects {objects} · {bytes}',
+  snapshotRestoreRowInvalid: ' (verification failed: {reasons}; cannot be used to restore)',
+  snapshotRestoreRowInvalidReasonUnknown: 'unknown reason',
+  snapshotRestoreProtected: 'protected',
+  snapshotRestoreUnprotected: 'not protected',
+  snapshotRestoreTimeUnknown: 'Time unknown',
+  snapshotRestoreOperationImportOverwrite: 'Before overwrite import',
+  snapshotRestoreOperationImportMerge: 'Before merge import',
+  snapshotRestoreOperationClearHistory: 'Before clearing history',
+  snapshotRestoreOperationPreRestore: 'Rollback point before restore',
+  snapshotRestorePreviewSummary:
+    'This generation can be restored: {sessions} sessions, {files} attachments, {messages} messages.',
+  snapshotRestorePreviewMissing:
+    ' {missing} of those attachments are already missing inside the snapshot and stay missing after restoring (they are not filled with fake bytes).',
+  snapshotRestorePreviewNoDiff: ' (Not compared with the current state.)',
+  snapshotRestorePreviewCompared: ' Compared with the current state — {diff}',
+  snapshotRestoreDiffSessions:
+    'sessions: {added} extra in the snapshot, {changed} differ in content, {removed} exist only here (they disappear after restoring), {same} identical; ',
+  snapshotRestoreDiffFiles:
+    'attachments: {added} extra in the snapshot, {changed} differ in content, {removed} exist only here (they disappear after restoring), {same} identical.',
+  snapshotRestoreResult:
+    'Restored: {sessions} sessions and {files} attachments{missing}. A rollback point was kept for the previous state: {rollbackPoints} (never deleted automatically). Reopen the session list to see the current data.',
+  snapshotRestoreResultMissing:
+    ' ({missing} of those attachments are already missing inside the snapshot and stay missing after restoring)',
+  snapshotRestoreRollbackNone: 'none',
+  snapshotRestoreProtectMarked: 'Marked as a protection point: {snapshotId}.',
+  snapshotRestoreProtectCleared: 'Protection removed: {snapshotId}.',
+  snapshotRestoreFailureList:
+    'Reading the local snapshots failed: {detail}. This step only reads the list and changed no data.',
+  snapshotRestoreFailureProtect:
+    'Marking the protection point failed: {detail}. The snapshot content was not changed.',
+  snapshotRestoreFailurePreview:
+    'This generation cannot be previewed, so it cannot be confirmed as restorable: {detail}. Previewing is read-only; no local data was changed.',
+  snapshotRestoreFailurePreviewInvalid:
+    'This generation cannot be previewed, so it cannot be confirmed as restorable: it failed verification ({detail}). Previewing is read-only; no local data was changed.',
+  snapshotRestoreFailurePreviewMissing:
+    'The selected generation is no longer in the list ({detail}); refresh the snapshot list and try again. Previewing is read-only; no local data was changed.',
+  snapshotRestoreFailureRestoreUnchanged:
+    'Restore failed{phase}: {detail}. No local data was changed.{rollback}',
+  snapshotRestoreFailureRestoreChanged:
+    'The restore was committed, but the check after committing failed{phase}: {detail}. Compare the current data with the snapshot list by hand; rollback points on disk: {rollbackPoints} (never deleted automatically).',
+  snapshotRestoreFailureRestoreUnknown:
+    'The restore raised an error{phase}: {detail}. Whether local data was changed cannot be confirmed; compare the current data with the snapshot list by hand.',
+  snapshotRestoreFailurePhase: ' (stopped at phase {phase})',
+  snapshotRestoreFailureRollbackKept: ' A rollback point was kept for the previous state: {rollbackPoints}.',
+
+  // Archive passphrase field (W6-B `ArchivePassphraseField` call sites): the component holds no copy
+  // of its own; label and hint are injected by the caller through t().
+  historyArchivePassphraseImportLabel: 'This archive is encrypted; enter the passphrase used when exporting it',
+  historyArchivePassphraseImportHint:
+    'The passphrase is used only to unlock this archive and is never stored. A wrong passphrase fails the import closed; no local data is changed.',
+  historyArchivePassphraseExportLabel: 'Export passphrase (optional)',
+  historyArchivePassphraseExportHint:
+    'Fill it in to export an encrypted archive (file name ends with .enc): opening it needs the same passphrase, and a lost passphrase cannot be recovered. Leave it empty to export a plain ZIP exactly as before.',
 } satisfies Record<keyof typeof zh, string>

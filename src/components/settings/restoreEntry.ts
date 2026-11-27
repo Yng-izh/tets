@@ -12,7 +12,13 @@
  *   3. 执行失败要说清现场状态：`failure.dataState` 只在这几种情况下是 `unchanged`
  *      （preview / guard / stage / verify-staged / commit 各阶段失败，以及纯粹的只读操作失败）；
  *      `post-commit` 记为 `changed`，**无法证明**的（端口抛错）记为 `unknown` —— 绝不写成「未改动」。
+ *
+ * 失败文案的契约（W7-5 收口）：`RestoreFailure` 直接给出翻译 key（`textKey` + `params`），
+ * 与 `services/chat/history/errors.ts` 的 `BackupError(key, params)` 同一口径 —— 谁能判定失败原因，
+ * 谁就交出 key；UI 侧只做 `t(textKey, params)`，不再自己拼句子（也就不会把自由文本塞进只认 key 的
+ * `Status`）。`detail` 因此只作为占位符 `{detail}` 的参数携带端口原始错误原文，它本身不是用户文案。
  */
+import type { TranslationKey, TranslationParams } from '../../i18n/index.js'
 import type {
   RestoreOutcome,
   RestorePort,
@@ -34,10 +40,15 @@ export type RestoreFailure = {
   /** 恢复流程停在哪个阶段（restoreSnapshot 的 RestoreError.phase）；非恢复步骤为 null。 */
   phase: string | null
   code: string
+  /** 端口原始错误原文。只作 `{detail}` 占位符参数，**不是**给用户看的最终文案。 */
   detail: string
   dataState: RestoreDataState
   /** 已落盘的回滚点（post-commit 之后也保留，用户可据此再恢复一次）。 */
   rollbackPointIds: readonly string[]
+  /** 失败文案的翻译 key（`keyof typeof zh`，写错由 tsc 挡住）。UI 侧只 `t(textKey, params)`。 */
+  textKey: TranslationKey
+  /** `textKey` 的占位符参数：`detail` / `rollbackPoints` / `rollback`。`phase` 后缀由 UI 排版。 */
+  params: TranslationParams
 }
 
 /** 阶段：`confirming` 就是「已经看过预览、等用户二次确认」的那一格。 */
@@ -94,20 +105,64 @@ export const dataStateOfRestorePhase = (phase: string): RestoreDataState => {
   return UNTOUCHED_PHASES.has(phase) ? 'unchanged' : 'unknown'
 }
 
+/** 回滚点列表在文案里的写法：`rollbackPoints` 是占位符值，分隔符不进任何一句话。 */
+const rollbackPointsText = (ids: readonly string[]): string => ids.join(', ')
+
+/**
+ * 执行失败（端口返回 `!ok`）：按与 `dataStateOfRestorePhase` **同一份判定**选文案 key，
+ * 不另写一套「哪些阶段算没改动」的规则（两套判定迟早会分叉）。
+ */
+const restoreFailureOf = (
+  phase: string,
+  outcome: { code: string; detail: string; rollbackPointIds: readonly string[] }
+): RestoreFailure => {
+  const dataState = dataStateOfRestorePhase(phase)
+  return {
+    step: 'restore',
+    phase,
+    code: outcome.code,
+    detail: outcome.detail,
+    dataState,
+    rollbackPointIds: outcome.rollbackPointIds,
+    textKey:
+      dataState === 'unchanged'
+        ? 'snapshotRestoreFailureRestoreUnchanged'
+        : dataState === 'changed'
+          ? 'snapshotRestoreFailureRestoreChanged'
+          : 'snapshotRestoreFailureRestoreUnknown',
+    params: { detail: outcome.detail, rollbackPoints: rollbackPointsText(outcome.rollbackPointIds) },
+  }
+}
+
 const BUSY_STAGES: ReadonlySet<RestoreEntryStage> = new Set(['listing', 'previewing', 'restoring'])
 
 const detailOf = (error: unknown): string =>
   (error instanceof Error ? error.message : String(error)).slice(0, 400)
 
+/**
+ * 只读操作的失败文案 key：列举 / 预览 / 标记各自一格。
+ * 写成字面量是为了让 i18n 门禁（R4）能静态看到引用，也让 `TranslationKey` 在编译期校验。
+ */
+const READ_FAILURE_KEYS = {
+  list: 'snapshotRestoreFailureList',
+  preview: 'snapshotRestoreFailurePreview',
+  protect: 'snapshotRestoreFailureProtect',
+} as const satisfies Record<'list' | 'preview' | 'protect', TranslationKey>
+
 /** 只读操作（列举 / 预览 / 标记）失败：数据对象一个字节都没动，所以是 unchanged。 */
-const readFailure = (step: RestoreFailureStep, error: unknown): RestoreFailure => ({
-  step,
-  phase: null,
-  code: error instanceof Error ? error.name : 'unknown',
-  detail: detailOf(error),
-  dataState: 'unchanged',
-  rollbackPointIds: [],
-})
+const readFailure = (step: keyof typeof READ_FAILURE_KEYS, error: unknown): RestoreFailure => {
+  const detail = detailOf(error)
+  return {
+    step,
+    phase: null,
+    code: error instanceof Error ? error.name : 'unknown',
+    detail,
+    dataState: 'unchanged',
+    rollbackPointIds: [],
+    textKey: READ_FAILURE_KEYS[step],
+    params: { detail },
+  }
+}
 
 const initialState = (): RestoreEntryState => ({
   stage: 'idle',
@@ -171,12 +226,15 @@ export const createRestoreEntry = (ports: RestorePort): RestoreEntry => {
           detail: snapshotId,
           dataState: 'unchanged',
           rollbackPointIds: [],
+          textKey: 'snapshotRestoreFailurePreviewMissing',
+          params: { detail: snapshotId },
         },
       })
       return
     }
     if (!row.valid) {
       // 校验没过的一代连预览都不给：先把原因摆出来，而不是让用户点进一个「能恢复」的假象。
+      const reasons = row.invalidReasons.join('; ') || 'verify-failed'
       set({
         selectedId: null,
         preview: null,
@@ -184,9 +242,11 @@ export const createRestoreEntry = (ports: RestorePort): RestoreEntry => {
           step: 'preview',
           phase: null,
           code: 'snapshot-invalid',
-          detail: row.invalidReasons.join('; ') || 'verify-failed',
+          detail: reasons,
           dataState: 'unchanged',
           rollbackPointIds: [],
+          textKey: 'snapshotRestoreFailurePreviewInvalid',
+          params: { detail: reasons },
         },
       })
       return
@@ -233,6 +293,7 @@ export const createRestoreEntry = (ports: RestorePort): RestoreEntry => {
       outcome = await ports.restore(current.snapshotId)
     } catch (error) {
       // 端口自己抛错（不是返回 !ok）：没有任何证据说明现场没变，按 unknown 报。
+      const detail = detailOf(error)
       set({
         stage: 'idle',
         preview: null,
@@ -240,9 +301,11 @@ export const createRestoreEntry = (ports: RestorePort): RestoreEntry => {
           step: 'restore',
           phase: null,
           code: 'restore-threw',
-          detail: detailOf(error),
+          detail,
           dataState: 'unknown',
           rollbackPointIds: [],
+          textKey: 'snapshotRestoreFailureRestoreUnknown',
+          params: { detail },
         },
       })
       return
@@ -253,14 +316,11 @@ export const createRestoreEntry = (ports: RestorePort): RestoreEntry => {
         stage: 'idle',
         preview: null,
         result: null,
-        failure: {
-          step: 'restore',
-          phase: outcome.phase,
+        failure: restoreFailureOf(outcome.phase, {
           code: outcome.code,
           detail: outcome.detail,
-          dataState: dataStateOfRestorePhase(outcome.phase),
           rollbackPointIds: outcome.rollbackPointIds,
-        },
+        }),
       })
       return
     }
