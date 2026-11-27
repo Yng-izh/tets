@@ -1,8 +1,8 @@
 // [layer: unit | 依赖: fake-indexeddb | 耗时: <10s]
 // P3-h：演进兼容矩阵 · 导入侧（E02/E07/E09/E10）。真实 importArchive + 真实 db.ts(IDB, fake-indexeddb)。
 // 规范：E10「原始数据完整保存或拒绝不安全编辑；不崩溃、不静默丢失、现有文本可读」。
-// 现状：导入按 schema 白名单重建对象，未知内容被静默丢弃（KD-H1~H4）。这些用例断言「现状」，
-//   修好（未知内容被保留）后会变红，提醒把 known-defect 转成正式断言。
+// W4-A 已修：未知会话 / 消息 / 片段 / 附件字段与未知片段类型**全部原样保留**（KD-H1~H4 由
+//   「断言现状：丢弃」改成「断言保留」），未知片段落在不透明块 `{type:'opaque'}` 上占位。
 //   node --import ./tests/helpers/injected.mjs tests/unit/p3h-import-matrix.test.mjs
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
@@ -27,28 +27,35 @@ test('基线：已知字段无损（未知内容之外的正文/树/思考时长
   assert.equal(local.messages[0].selectedChildId, '2')
 })
 
-test('KD-H1 未知会话顶层字段：导入后丢失，且 skipped 为空（静默）', async () => {
+test('KD-H1 未知会话顶层字段：导入后原样保留在 archiveExtras，skipped 仍为空', async () => {
   const { result, local } = await importOne(unknownRichSession())
-  assert.ok(!dump(local).includes('future_session_field'))
-  assert.ok(!dump(local).includes('futureSessionField'))
+  assert.deepEqual(local.archiveExtras, { future_session_field: { nested: ['k', null] } })
   assert.deepEqual(result.skipped, [])
+  // 保留但不冒充已知字段：顶层结构必须还是那六个字段
+  assert.deepEqual(Object.keys(local).sort(), ['archiveExtras', 'createdAt', 'id', 'messages', 'rootMessageId', 'title', 'updatedAt'])
 })
 
-test('KD-H2 未知消息字段 / 已知片段上的未知字段：导入后丢失（静默）', async () => {
+test('KD-H2 未知消息字段 / 已知片段上的未知字段：导入后原样保留在各自的 archiveExtras 上', async () => {
   const { local } = await importOne(unknownRichSession())
-  for (const needle of ['future_msg_field', 'future_think_field', 'future_resp_field', 'futureMsgField']) {
-    assert.ok(!dump(local).includes(needle), `${needle} 现状应已丢失`)
-  }
+  assert.deepEqual(local.messages[0].archiveExtras, { future_msg_field: { a: [1, 2] } })
+  const [think, opaque, response] = local.messages[1].blocks
+  assert.deepEqual(think.archiveExtras, { future_think_field: 'x' }, '已知片段（THINK）上的未知字段')
+  assert.deepEqual(response.archiveExtras, { future_resp_field: true }, '已知片段（RESPONSE）上的未知字段')
+  assert.equal(opaque.type, 'opaque', '未知片段自己占一格，不与相邻片段混在一起')
 })
 
-test('KD-H3 未知 fragment 类型（FUTURE_AUDIO）：整个片段被静默丢弃，不进 skipped', async () => {
+test('KD-H3 未知 fragment 类型（FUTURE_AUDIO）：整段保留为不透明块，位置不变，不进 skipped', async () => {
   const { result, local } = await importOne(unknownRichSession())
-  assert.ok(!dump(local).includes('FUTURE_AUDIO') && !dump(local).includes('blob:audio-1'))
-  assert.deepEqual(result.skipped, [])
-  assert.equal(local.messages[1].blocks.length, 2, '只剩 thinking + text，现有文本仍可读')
+  const blocks = local.messages[1].blocks
+  assert.equal(blocks.length, 3, 'thinking + 不透明块 + text，已知块一个不少')
+  assert.deepEqual(blocks[1], {
+    type: 'opaque',
+    payload: { type: 'FUTURE_AUDIO', url: 'blob:audio-1', duration_ms: 1200 },
+  })
+  assert.deepEqual(result.skipped, [], '保留就不是「跳过」，skipped 必须仍为空')
 })
 
-test('KD-H4 未知附件字段（kind / 采样率等）：FILE 条目上的未知字段丢失；已知元数据保留', async () => {
+test('KD-H4 未知附件字段（kind / 采样率等）：FILE 条目上的未知字段原样保留；已知元数据照旧', async () => {
   const file = unknownRichSession('unk-file')
   file.messages[0].fragments = [
     { type: 'FILE', files: [{
@@ -60,7 +67,7 @@ test('KD-H4 未知附件字段（kind / 采样率等）：FILE 条目上的未�
   const { local } = await importOne(file)
   const att = local.messages[0].files[0]
   assert.deepEqual({ id: att.id, name: att.name, size: att.size, isImage: att.isImage }, { id: 'af1', name: 'a.ogg', size: 9, isImage: false })
-  assert.ok(!dump(att).includes('audio') && !dump(att).includes('44100'))
+  assert.deepEqual(att.archiveExtras, { kind: 'audio', sample_rate: 44100 }, '未知附件字段原样保留')
 })
 
 test('未来 formatVersion（4）：结构化拒绝 backupNewerVersion，正式库与暂存均不被污染', async () => {
@@ -110,7 +117,9 @@ test('E10 现有文本可读：未知 fragment 不影响同消息里的已知文
   })
   const { local } = await importOne(file)
   assert.deepEqual(local.messages.map((m) => m.id), ['1', '2', '3', '4'])
-  assert.equal(local.messages[1].blocks[0].text, 'A')
+  const blocks = local.messages[1].blocks
+  assert.equal(blocks[0].type, 'opaque', '未知片段占位在前')
+  assert.equal(blocks.find((block) => block.type === 'text')?.text, 'A', '现有文本仍可读')
 })
 
 test('E09 不伪造来源：无来源/作者字段的归档导入后本地数据没有任何 lineage/author/owner 字段', async () => {
@@ -118,9 +127,10 @@ test('E09 不伪造来源：无来源/作者字段的归档导入后本地数据
   assert.ok(!/origin|lineage|author|owner|parentWork|forkOf/i.test(dump(local)))
 })
 
-test('E09 未来来源关系字段（origin / author）：现状丢失但不被改写成别的字段（KD-H1 同源）', async () => {
+test('E09 未来来源关系字段（origin / author）：原样保留在 archiveExtras，且不被改写成别的字段（KD-H1 同源）', async () => {
   const file = { ...unknownRichSession('lin'), origin: { work_id: 'w1', version: 7 }, author: 'someone-else' }
   const { local } = await importOne(file)
-  assert.ok(!dump(local).includes('w1') && !dump(local).includes('someone-else'))
-  assert.ok(!/author|owner/i.test(dump(local)))
+  assert.deepEqual(local.archiveExtras?.origin, { work_id: 'w1', version: 7 })
+  assert.equal(local.archiveExtras?.author, 'someone-else')
+  assert.deepEqual(Object.keys(local).sort(), ['archiveExtras', 'createdAt', 'id', 'messages', 'rootMessageId', 'title', 'updatedAt'])
 })

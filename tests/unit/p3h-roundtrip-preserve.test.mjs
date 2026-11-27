@@ -1,7 +1,8 @@
 // [layer: unit | 依赖: fake-indexeddb | 耗时: <15s]
 // P3-h：演进兼容矩阵 · 存储往返 / 导出 / 加密外壳（E02/E07/E09/E10）。
 // 已保留（回归保护）：存储层对未知字段逐字保留；导出不改字节；加密外壳逐字节还原；拒绝不污染。
-// 现状缺陷（断言现状）：KD-H5 导出丢弃本地会话上的未知字段 / 未知块类型 / 未知附件字段。
+// W4-A 已修：KD-H5 由「断言现状：导出丢弃未知内容」改成「断言保留」—— 导出一趟再导出，
+//   未知会话 / 消息 / 块 / 附件字段与未知片段类型逐字节写回，与原始归档完全一致。
 //   node --import ./tests/helpers/injected.mjs tests/unit/p3h-roundtrip-preserve.test.mjs
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
@@ -55,15 +56,37 @@ test('存储往返后再 save→load（二次往返）仍深度相等，且重�
   assert.equal((await env.db.loadSessionSummaries()).length, 1)
 })
 
-test('KD-H5 导出：本地会话上的未知字段 / 未知块类型 / 未知附件字段不进归档（静默丢弃，不崩溃）', async () => {
-  const entries = await unpack(env, await env.exportArchive([unknownLocalSession('ev-exp')]))
+test('KD-H5 导出：导入收下的未知会话/消息/块/附件字段与未知片段类型，再导出时逐字节写回', async () => {
+  await env.resetStores()
+  // 原始归档 → 导入 → 再导出：导出包里的会话 JSON 必须与原始归档完全一致（含全部未知内容）
+  const original = await unpack(env, archiveOf([unknownRichSession('ev-exp')]))
+  const { skipped } = await importInto(env, archiveOf([unknownRichSession('ev-exp')]))
+  assert.deepEqual(skipped, [], '保留 = 没有任何东西被跳过')
+  const again = await unpack(env, await env.exportArchive([await env.db.loadSession('ev-exp')]))
+  assert.equal(again['chat_sessions/ev-exp.json'], original['chat_sessions/ev-exp.json'])
+  const file = again['chat_sessions/ev-exp.json']
+  for (const marker of ['future_session_field', 'future_msg_field', 'FUTURE_AUDIO', 'blob:audio-1', 'future_think_field', 'future_resp_field']) {
+    assert.ok(file.includes(marker), `${marker} 必须原样写回导出`)
+  }
+})
+
+test('KD-H5 负控：把本地会话上的 archiveExtras 抹掉，同一「写回」断言必须变红', async () => {
+  const drop = ({ archiveExtras, ...rest }) => rest
+  const stripped = unknownLocalSession('ev-strip')
+  const broken = {
+    ...drop(stripped),
+    messages: stripped.messages.map((message) => ({
+      ...drop(message),
+      ...(message.blocks
+        ? { blocks: message.blocks.filter((block) => block.type !== 'opaque').map(drop) }
+        : {}),
+    })),
+  }
+  const entries = await unpack(env, await env.exportArchive([broken]))
   const text = Object.values(entries).join('\n')
   for (const marker of UNKNOWN_MARKERS) {
-    assert.ok(!text.includes(marker), `${marker} 现状不应出现在导出里`)
+    assert.ok(!text.includes(marker), `负控：抹掉旁路槽后 ${marker} 必然不在导出里`)
   }
-  const file = JSON.parse(entries['chat_sessions/ev-exp.json'])
-  assert.equal(file.messages.length, 2)
-  assert.ok(file.messages[1].fragments.some((f) => f.type === 'RESPONSE' && f.content === '答案'), '现有文本仍可读')
 })
 
 test('E07 导出范围：只含所选会话；本地会话夹带的密钥/诊断类未知字段不外泄', async () => {
