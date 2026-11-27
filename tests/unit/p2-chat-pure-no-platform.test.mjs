@@ -74,7 +74,7 @@ const stripComments = (source) => {
  *   - 行内 `import { type X }` 不在豁免内（保守处理）。
  * 豁免语句在扫描与闭包遍历之前整句剔除，所以闭包也不会顺着它走进 i18n 的传递依赖图。
  */
-const I18N_TYPE_IMPORT = /\bimport\s+type\s+[^'"`;]*?\bfrom\s*['"](?:[^'"]*\/)?i18n(?:\/[^'"]*)?['"]/g
+const I18N_TYPE_IMPORT = /\bimport\s+type\s*\{[^{}'"`;]*\}\s*from\s*['"](?:[^'"]*\/)?i18n(?:\/[^'"]*)?['"]/g
 const stripI18nTypeImports = (code) => code.replace(I18N_TYPE_IMPORT, '')
 
 /** 抽出所有 import / export-from / 动态 import 的模块说明符 */
@@ -229,6 +229,10 @@ test('[3] 负向自证：违规样本逐条被扫出，干净样本零命中', (
     ["import { translate } from '../../i18n/index.js'", 'import:i18n'],
     ["import { type TranslationKey, translate } from '../../i18n/index.js'", 'import:i18n'],
     ["import type { Locale } from 'react'", 'import:react'],
+    // 评审 review-p2-8 的绕过样本：`type` 在这里是默认导入的绑定名，是运行时值导入，必须仍被抓
+    ["import type, { translate } from '../../../i18n/index.js'", 'import:i18n'],
+    ["import type from '../../../i18n/index.js'", 'import:i18n'],
+    ["import type\n, * as ns from '../../../i18n/index.js'", 'import:i18n'],
     ["import type { X } from '@capacitor/core'", 'import:@capacitor'],
     ["export * from '../../polyfills/legacy.js'", 'import:polyfills'],
     ["const m = await import('@capacitor/browser')", 'import:@capacitor'],
