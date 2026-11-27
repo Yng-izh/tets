@@ -7,10 +7,10 @@ import { fail } from './history/errors.js'
 import { formatImportBytes, maxImportMegabytes, resolveMaxImportBytes } from './history/importLimit.js'
 import { parseSessionPath } from './history/paths.js'
 import { listArchivePaths } from './history/zipReader.js'
+import { createHistoryCommitGuard } from './protection/guard.js'
 import type { ImportMode } from './history/mergeSessions.js'
 import {
   importHistoryInto,
-  replaceHistory,
   useChatStore,
   type HistoryImportSummary,
 } from './store.js'
@@ -193,7 +193,9 @@ export const importHistory = (
             totalSessions,
             onProgress: options.onProgress,
           }),
-        mode
+        mode,
+        // 覆盖导入会清空本地会话与附件：提交前必须先过快照守卫（DP-2）；merge/skip 不清空，不走守卫。
+        mode === 'overwrite' ? createHistoryCommitGuard('import-overwrite') : undefined
       )
       recordAction('import_done', 'import-history', {
         count: summary.count,
@@ -236,5 +238,6 @@ export const importHistory = (
 /** 确认删除后调用：以空历史原子替换全部本地会话与附件，保留 API Key 和其他设置。 */
 export const clearHistory = (): Promise<void> =>
   enqueueBackup(async () => {
-    await replaceHistory(async () => {})
+    // 清空历史：与覆盖导入同一条提交路径（空暂存替换），提交前先过快照守卫（DP-2）。
+    await importHistoryInto(async () => {}, 'overwrite', createHistoryCommitGuard('clear-history'))
   })

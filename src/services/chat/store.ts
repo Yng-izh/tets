@@ -663,7 +663,9 @@ export const replaceHistory = async (write: () => Promise<unknown>): Promise<num
 export const importHistoryInto = async (
   // 允许返回 skipped 清单；返回 void / 数字的旧调用方照旧可用（返回类型统一按 unknown 收）
   write: () => Promise<unknown>,
-  mode: ImportMode = 'overwrite'
+  mode: ImportMode = 'overwrite',
+  // 覆盖提交前的快照守卫（DP-2）：守卫抛错则不提交，走既有失败路径清暂存、旧数据不动。
+  guardOverwrite?: <T>(run: () => Promise<T>) => Promise<T>
 ): Promise<HistoryImportSummary> => {
   if (get().importingHistory) {
     throw new Error('History replacement is already in progress')
@@ -684,7 +686,7 @@ export const importHistoryInto = async (
     /** 提交暂存：整包覆盖是「清空 + 整体搬入」，增量模式是「按冲突口径合并」。 */
     const commit = async (): Promise<Committed> => {
       if (mode === 'overwrite') {
-        return { summaries: await db.commitStaging(), plan: null }
+        return { summaries: await (guardOverwrite ? guardOverwrite(db.commitStaging) : db.commitStaging()), plan: null }
       }
       const plan = await db.mergeStaging(mode)
       // 合并后本地会话是「原有的 + 新增的」，与包内会话数无关，必须重新读一遍列表。
