@@ -44,7 +44,7 @@
 //     （补 flag 要改 ci.yml，不在本单范围）—— 这一条登记在 N6 的「缺口」里，别当成已覆盖。
 
 import assert from 'node:assert/strict'
-import { cpSync, existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
 
@@ -57,6 +57,34 @@ import {
   run,
   scratch,
 } from '../gates/lib/gate-negative-harness.mjs'
+
+/**
+ * 递归拷贝 —— **故意不用 `fs.cpSync`**（W4-C）。
+ *
+ * Node 22 的 `cpSync(src, dest, { recursive: true })` 在**路径含非 ASCII 字符**时会直接
+ * 硬崩：进程以 `0xC0000409`（STATUS_STACK_BUFFER_OVERRUN）退出，没有任何 JS 栈，`node:test`
+ * 一条 TAP 都来不及 flush —— 症状就是「单跑这个文件无输出 + 弃子退出码」，看起来像用例逻辑
+ * 崩了，实际跟断言毫无关系。本仓库根目录叫 `05-工作仓库`，必中。
+ *
+ * 最小复现（与本仓库无关，纯 stdlib）：
+ *   mkdir -p cpzh/中文目录 && echo hi > cpzh/中文目录/x.txt
+ *   node -e "require('fs').cpSync('cpzh/中文目录','cpzh/out1',{recursive:true})"   → EXIT=-1073740791
+ * 同一条命令把源目录换成纯 ASCII 名字就 `OK`。定位过程见
+ * 02-交付台账/refactor-deliverables/evidence/w4-c-report.md。
+ *
+ * 下面这版只用 readdir / stat / copyFile / mkdir，语义与 `cpSync` 的 recursive 一致
+ * （自动建父目录），本文件两个注入点 + 一个临时副本都够用。**别换回 cpSync**：
+ * 换回去不会「报错」，会直接把这个文件打成静默硬崩。
+ */
+const copyTree = (from, to) => {
+  if (statSync(from).isDirectory()) {
+    mkdirSync(to, { recursive: true })
+    for (const entry of readdirSync(from)) copyTree(path.join(from, entry), path.join(to, entry))
+    return
+  }
+  mkdirSync(path.dirname(to), { recursive: true })
+  copyFileSync(from, to)
+}
 
 const PROBE_TYPE = 'src/__gate-neg-type-probe.ts'
 const PROBE_LINT = 'src/__gate-neg-lint-probe.ts'
@@ -124,11 +152,11 @@ const ROWS = [
     artifact: `${PROBE_LAYOUT_DIR}/probe.test.mjs + ${PROBE_LAYOUT_WHITELIST_DIR}/probe.test.mjs`,
     inject: () => {
       const dir = path.join(ROOT, PROBE_LAYOUT_DIR)
-      cpSync(path.join(FIXTURES, 'layout/unreachable-probe'), dir, { recursive: true })
+      copyTree(path.join(FIXTURES, 'layout/unreachable-probe'), dir)
       // #415：白名单目录（deploy/dl-release/test，由 run-layer 的 server 层枚举）**也不是免检区**：
       // 里面建子目录同样跑不到（run-layer 用非递归 readdir），必须照样报落位 + 孤儿。
       const whitelistDir = path.join(ROOT, PROBE_LAYOUT_WHITELIST_DIR)
-      cpSync(path.join(FIXTURES, 'layout/unreachable-probe'), whitelistDir, { recursive: true })
+      copyTree(path.join(FIXTURES, 'layout/unreachable-probe'), whitelistDir)
       return () => {
         rmSync(dir, { recursive: true, force: true })
         rmSync(whitelistDir, { recursive: true, force: true })
@@ -158,7 +186,7 @@ const ROWS = [
         `${DUP_SOURCE} 只有 ${lines} 行非空内容，撑不起 ${DUP_WINDOW} 行的逐字重复窗口 —— ` +
           '换一份更长的用例当复制源（或调小 DUP_WINDOW，但要重新确认存量在该窗口下是 0 组）'
       )
-      cpSync(path.join(ROOT, DUP_SOURCE), path.join(ROOT, PROBE_DUP_COPY))
+      copyTree(path.join(ROOT, DUP_SOURCE), path.join(ROOT, PROBE_DUP_COPY))
       return () => rmSync(path.join(ROOT, PROBE_DUP_COPY), { force: true })
     },
     // R1 那一段的组行在前、合计行在后，所以按「组名 → 合计 1 组」的顺序断言：
@@ -251,7 +279,7 @@ test('N3 build（rspack）：往仓库临时副本注入语法错模块 → 构�
   const dir = scratch('build')
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   for (const entry of ['src', 'shared', 'config', 'scripts', 'LICENSE', 'package.json', 'rspack.config.ts', 'tsconfig.json']) {
-    cpSync(path.join(ROOT, entry), path.join(dir, entry), { recursive: true })
+    copyTree(path.join(ROOT, entry), path.join(dir, entry))
   }
   symlinkSync(path.join(ROOT, 'node_modules'), path.join(dir, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir')
 
@@ -271,7 +299,7 @@ test('N3 build（rspack）：往仓库临时副本注入语法错模块 → 构�
   // ② 注入：语法错模块 + 让 entry 真的 import 它。
   //    只丢文件到 src/ 是不够的 —— rspack 只编译进图的模块，孤立文件连解析都不会做。
   try {
-    cpSync(path.join(FIXTURES, 'rspack/syntax-error.ts.txt'), path.join(dir, `src/${probeName}.ts`))
+    copyTree(path.join(FIXTURES, 'rspack/syntax-error.ts.txt'), path.join(dir, `src/${probeName}.ts`))
     writeFileSync(entryFile, `${originalEntry}\nimport './${probeName}'\n`)
     for (const [cmd, label] of [[internal, 'build:internal'], [standard, 'build（标准包）']]) {
       const red = run(cmd, { cwd: dir, timeoutMs: 600_000 })
