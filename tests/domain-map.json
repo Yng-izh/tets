@@ -92,11 +92,13 @@
         "src/services/chat/latestReminder.ts": ["tests/unit/latest-reminder-fields.test.mjs", "tests/unit/chat-context-budget-long-session.test.mjs"],
         "src/services/chat/replyErrorReport.ts": ["tests/unit/official-error-classify.test.mjs", "tests/integration/domain02-reply-error-ui.test.mjs"],
         "src/services/chat/contextBudget.ts": ["tests/unit/context-budget.test.mjs", "tests/unit/chat-context-budget-long-session.test.mjs", "tests/unit/chat-context-limit-error.test.mjs"],
+        "src/services/chat/pure/contextBudget.ts": ["tests/unit/context-budget.test.mjs", "tests/unit/chat-context-budget-long-session.test.mjs", "tests/unit/chat-context-limit-error.test.mjs", "tests/unit/p2-chat-pure-no-platform.test.mjs"],
         "src/services/chat/branches.ts": ["tests/unit/session-repair.test.mjs", "tests/unit/chat-context-budget-long-session.test.mjs", "tests/integration/domain02-stop-regenerate.test.mjs"],
         "src/services/chat/describe.ts": ["tests/unit/model-invalid-copy.test.mjs", "tests/unit/official-error-classify.test.mjs", "tests/unit/chat-context-limit-error.test.mjs"],
         "src/services/chat/drafts.ts": ["tests/unit/attachment-endpoint-303.test.mjs", "tests/unit/chat-context-budget-long-session.test.mjs", "tests/integration/feedback-draft.test.mjs"],
         "src/services/chat/autoTitle*.ts": ["tests/unit/auto-title-*.test.mjs", "tests/integration/auto-title.test.mjs"],
         "src/services/chat/requestBody.ts": ["tests/unit/thinking-*.test.mjs", "tests/integration/request-body.test.mjs", "tests/integration/provider-channels.test.mjs"],
+        "src/services/chat/pure/requestBody.ts": ["tests/unit/thinking-*.test.mjs", "tests/integration/request-body.test.mjs", "tests/integration/provider-channels.test.mjs", "tests/unit/p2-chat-pure-no-platform.test.mjs"],
         "src/components/messages/**": [
           "tests/unit/message-list-virtual.test.mjs",
           "tests/unit/thinking-display.test.mjs",

@@ -43,7 +43,7 @@ const WATCHED = [
     allow: [{ value: 1000, count: 1, reason: '毫秒 → 秒换算（超时文案的 {seconds}）' }],
   },
   {
-    file: 'src/services/chat/contextBudget.ts',
+    file: 'src/services/chat/pure/contextBudget.ts',
     allow: [{ value: 1500, count: 1, reason: 'FILE_BLOCK_CHARS：附件块的字符成本估算，不是时间/体积阈值' }],
   },
   { file: 'src/services/chat/store.ts', allow: [] },

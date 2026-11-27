@@ -160,7 +160,8 @@ test('[1b] chat 这一侧仍然正常依赖 limits（方向只剩 chat → limit
   const graph = loadRealGraph()
   const consumers = [
     'src/services/chat/store.ts',
-    'src/services/chat/contextBudget.ts',
+    // P2-6 把 contextBudget.ts 搬到 pure/，原位只剩 re-export；真实依赖边在 pure/ 下（集成时同步）
+    'src/services/chat/pure/contextBudget.ts',
     'src/services/chat/autoTitle.ts',
     'src/services/chat/autoTitleQueue.ts',
     'src/services/chat/history/urlImport.ts',
