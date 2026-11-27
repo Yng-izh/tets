@@ -111,6 +111,8 @@ globalThis.__INTERNAL_BUILD__ ??= true
 
 const { planMerge, resolveConflict } = await import('../../src/services/chat/history/mergeSessions.ts')
 const { importHistoryInto, useChatStore } = await import('../../src/services/chat/store.ts')
+// D6：guard 已必填；本文件不测快照，统一用显式 passthrough。
+const noopGuard = (run) => run()
 const { importArchive } = await import('../../src/services/chat/history/importArchive.ts')
 const db = globalThis.__mergeDB
 const archiveStaging = globalThis.__archiveStaging
@@ -207,7 +209,7 @@ test('merge 模式：调 mergeStaging（不清空本地），摘要与 state 都
     written: ['new-1', 'local-1'],
   })
 
-  const summary = await importHistoryInto(async () => ({ skipped: [] }), 'merge')
+  const summary = await importHistoryInto(async () => ({ skipped: [] }), 'merge', noopGuard)
 
   assert.ok(db.calls.includes('mergeStaging:merge'), `增量导入必须走 mergeStaging：${db.calls.join(' → ')}`)
   assert.ok(!db.calls.includes('commitStaging'), '增量导入不能用整包替换的 commitStaging')
@@ -241,7 +243,7 @@ test('skip 模式：透传 skip 策略，全部冲突时 count 为 0 但本地�
   db.liveSummaries.push({ id: 'local-1', title: '本地原有', createdAt: 1, updatedAt: 1 })
   db.setMergeResult({ added: 0, overwritten: 0, skipped: 1, skippedTitles: ['本地原有'], written: [] })
 
-  const summary = await importHistoryInto(async () => ({}), 'skip')
+  const summary = await importHistoryInto(async () => ({}), 'skip', noopGuard)
 
   assert.ok(db.calls.includes('mergeStaging:skip'), `skip 模式必须把策略透传给 db：${db.calls.join(' → ')}`)
   assert.equal(summary.count, 0, '全部被跳过时写入条数为 0')
@@ -257,7 +259,7 @@ test('overwrite 模式：仍然走整包替换，行为与改动前一致', asyn
   reset()
   db.liveSummaries.push({ id: 'from-archive', title: '包里的', createdAt: 3, updatedAt: 3 })
 
-  const summary = await importHistoryInto(async () => ({}), 'overwrite')
+  const summary = await importHistoryInto(async () => ({}), 'overwrite', noopGuard)
 
   assert.ok(db.calls.includes('commitStaging'), `整包覆盖必须仍走 commitStaging：${db.calls.join(' → ')}`)
   assert.ok(!db.calls.some((call) => call.startsWith('mergeStaging')), '整包覆盖不经过冲突判定')

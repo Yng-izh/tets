@@ -15,6 +15,7 @@ const { snapshotBeforeDestructive, SnapshotGuardError } = await import(
   '../../src/services/chat/protection/snapshotBeforeDestructive.ts'
 )
 const { verifySnapshot } = await import('../../src/services/chat/protection/verifySnapshot.ts')
+const { canonicalBytes } = await import('../../src/services/chat/protection/canonical.ts')
 
 const sha = async (data) => createHash('sha256').update(data).digest('hex')
 const bytes = (text) => new TextEncoder().encode(text)
@@ -70,6 +71,7 @@ const makeStore = () => {
       store.gens.get(id).objects.set(objectId, data)
     },
     putManifest: async (id, manifest) => { store.gens.get(id).manifest = manifest },
+    getManifest: async (id) => store.gens.get(id)?.manifest ?? undefined, // D6/F5
     getObject: async (id, objectId) => {
       const out = store.gens.get(id)?.objects.get(objectId)
       if (out && store.faults.tamper) { const c = new Uint8Array(out); c[0] ^= 1; return c }
@@ -103,7 +105,7 @@ test('capture 产出的 manifest 可独立对账；commit 前不算可用快照'
   const store = makeStore()
   const { port } = build(live, store)
   const manifest = await port.capture({ operation: 'clear-history' })
-  assert.deepEqual(manifest.recordCounts, { sessions: 2, messages: 4, files: 2, assets: 0 })
+  assert.deepEqual(manifest.recordCounts, { sessions: 2, messages: 4, files: 2, assets: 0, missingFiles: 0 })
   assert.equal(manifest.schemaVersion, 12)
   assert.deepEqual(manifest.objects.find((o) => o.id === 'session:s1').dependsOn, ['file:f1'])
   assert.deepEqual(store.committedIds(), [], '未 commit 不可被当作快照')
@@ -126,14 +128,26 @@ test('guard + 适配器：成功时先 commit 再放行；第二次快照 parent
   assert.equal(seen[1].generation, 2)
 })
 
-test('B04 悬空引用：会话引用的文件在现场缺失 → 拦截，destructive 未执行，暂存被丢弃', async () => {
+test('B04 悬空引用（缺图只显示文件名，合法状态）：登记为 missing 并放行；抹掉登记的伪造仍拦截（D6/F1 口径变更）', async () => {
   const live = makeLive({ sessions: [session('s1', ['f9'])], files: { f1: 'A' } })
   const store = makeStore()
   const { deps } = build(live, store)
   let ran = false
-  await assert.rejects(guardRun(deps, async () => { ran = true }), (e) => blocked(e) && /dangling-reference/.test(e.message))
+  await guardRun(deps, async () => { ran = true })
+  assert.equal(ran, true)
+  assert.deepEqual(store.gens.get('bk-1').manifest.missingObjects, [{ id: 'file:f9', referencedBy: ['session:s1'] }])
+
+  const store2 = makeStore()
+  const { deps: deps2 } = build(live, store2)
+  const stripped = { ...deps2.port, capture: async (r) => {
+    const m = await deps2.port.capture(r)
+    const u = { ...m, missingObjects: [], recordCounts: { ...m.recordCounts, missingFiles: 0 }, manifestSha256: '' }
+    return { ...u, manifestSha256: await sha(canonicalBytes(u)) }
+  } }
+  ran = false
+  await assert.rejects(guardRun({ ...deps2, port: stripped }, async () => { ran = true }), (e) => blocked(e) && /dangling-reference/.test(e.message))
   assert.equal(ran, false)
-  assert.equal(store.gens.size, 0)
+  assert.equal(store2.gens.size, 0)
 })
 
 test('B04 捕获期间并发新增会话 → 现场计数不符，拦截', async () => {

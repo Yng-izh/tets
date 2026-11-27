@@ -92,6 +92,7 @@ const makeFakePort = (manifest, store, overrides = {}) => {
       if (overrides.capture) return overrides.capture()
       return manifest
     },
+    readManifest: async () => manifest, // D6/F5：落盘 manifest 读回
     readObject: async (backupId, objectId) => {
       calls.push(`read:${objectId}`)
       return store.get(objectId)
