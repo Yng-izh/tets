@@ -16,6 +16,7 @@ import { installChatEnv } from '../helpers/dom-env.mjs'
 installChatEnv()
 
 const { getAreaTitle } = await import('../../src/services/chat/view.ts')
+const { translate } = await import('../../src/i18n/index.ts')
 
 // 最小合成 ReplyView：answer=null 表示思考期
 const makeView = (overrides = {}) => ({
@@ -31,6 +32,8 @@ test('[1] 不传 t：getAreaTitle 不抛错（默认 translate 在调用时绑�
   const result = getAreaTitle(view, true, 0)
   assert.equal(typeof result, 'string', '返回值必须是字符串')
   assert.ok(result.length > 0, '返回值不得为空')
+  // N2：默认值必须就是真实 translate('messageThinking')，而不只是“某个非空字符串”
+  assert.equal(result, translate('messageThinking'))
 })
 
 test('[2] 传入自定义 t：返回值来自自定义实现', () => {
