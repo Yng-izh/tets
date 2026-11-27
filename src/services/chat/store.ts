@@ -26,8 +26,6 @@ import { LIMITS } from '../limits.js'
 import { useSettings } from '../settings.js'
 import { generateSessionTitle } from './autoTitle.js'
 import {
-  appendBranch,
-  getVisibleMessages,
   normalizeSession,
   selectVersion,
   type SessionDamageReporter,
@@ -41,6 +39,16 @@ import {
   prepareDraftMessage,
 } from './drafts.js'
 import { createLatestReminder } from './latestReminder.js'
+import {
+  planContinue,
+  planEdit,
+  planRegenerate,
+  planRetryUpload,
+  planSend,
+  type ContinuePorts,
+  type PlanPorts,
+  type RoundPlan,
+} from './pure/chatPlans.js'
 import {
   applyEvent,
   canContinueReply,
@@ -358,23 +366,16 @@ export const bindChatPersistence = () => {
 }
 
 /**
- * 按当前开关创建回复：快速/专家模式（settings.chatMode）对应 thinking，
- * 智能搜索控制 deepseek_web_search。模式一并写进回复快照，请求体由 streamReply 组装。
+ * 用例计划函数（pure/chatPlans）的注入口：时间、id、设置、默认模型都在 plan 内需要时才读，
+ * 读取顺序由 plan 函数决定（createReply：先设置，再 id、时间、模型）。
  */
-const createReply = (): AssistantMessage => {
-  const { thinking, search } = useSettings.getState()
-  return {
-    id: createId(),
-    role: 'assistant',
-    createdAt: Date.now(),
-    model: getModel(),
-    thinking,
-    search,
-    prefix: true,
-    status: 'pending',
-    blocks: [],
-  }
+const planPorts: PlanPorts = {
+  clock: { now: () => Date.now() },
+  ids: { next: () => createId() },
+  settings: { read: () => useSettings.getState() },
+  model: { current: () => getModel() },
 }
+const continuePorts: ContinuePorts = { ...planPorts, canContinue: canContinueReply }
 
 /** 仍在生成中的回复（页面关闭或导出时未结束）按「已停止」处理 */
 const settleInterrupted = (session: Session): Session => {
@@ -833,6 +834,29 @@ const removeSessionData = async (id: string): Promise<boolean> => {
   }
 }
 
+/**
+ * 本会话能否开始新一轮（重新生成 / 编辑 / 继续 / 补传重试 / 切版本 / 向已有会话发送共用的入口守卫）：
+ * 不在导入历史、不在删除中、会话存在且没有进行中的流。可以则返回会话，否则 undefined。
+ */
+const canStartRound = (sessionId: string): Session | undefined => {
+  if (get().importingHistory || deletingSessions.has(sessionId)) {
+    return undefined
+  }
+  const session = getSession(sessionId)
+  return session && !getStreamController(sessionId) ? session : undefined
+}
+
+/** 一轮请求的收尾：写入计划算出的新会话 → 落盘 → 开始流式请求 */
+const commitRound = (sessionId: string, plan: RoundPlan) => {
+  updateSession(sessionId, () => plan.session)
+  persist(sessionId)
+  void streamReply(sessionId, plan.reply, {
+    history: plan.history,
+    question: plan.question,
+    prefix: plan.prefix,
+  })
+}
+
 export const stopReply = (sessionId: string) => getStreamController(sessionId)?.abort()
 
 /**
@@ -863,55 +887,22 @@ export const sendMessage = (targetSessionId: string | null) => {
     model: getModel(),
   })
   void captureStateSnapshot('after-chat-send')
-  const now = Date.now()
-  let sessionId = targetSessionId
-  if (
-    sessionId !== null &&
-    (deletingSessions.has(sessionId) || getStreamController(sessionId) || !getSession(sessionId))
-  ) {
+  const existing = targetSessionId === null ? null : (canStartRound(targetSessionId) ?? null)
+  if (targetSessionId !== null && !existing) {
     return false
   }
-  if (sessionId === null) {
-    const session: Session = {
-      id: createId(),
-      title: '',
-      createdAt: now,
-      updatedAt: now,
-      messages: [],
-      rootMessageId: null,
-    }
-    sessionId = session.id
-    touchSession(session.id)
+  const plan = planSend({ session: existing, text, files }, planPorts)
+  const sessionId = plan.session.id
+  const created = plan.created
+  if (created) {
+    touchSession(created.id)
     set((state) => ({
-      sessions: [toSessionSummary(session), ...state.sessions],
-      sessionCache: { ...state.sessionCache, [session.id]: session },
-      activeId: session.id,
+      sessions: [toSessionSummary(created), ...state.sessions],
+      sessionCache: { ...state.sessionCache, [created.id]: created },
+      activeId: created.id,
     }))
   }
-  const current = getSession(sessionId)
-  if (!current) {
-    return false
-  }
-  const history = getVisibleMessages(current)
-  const question: UserMessage = {
-    id: createId(),
-    role: 'user',
-    content: text,
-    files: files.map(({ id, serverId, name, size, isImage, mimeType }) => ({
-      id,
-      serverId,
-      name,
-      size,
-      isImage,
-      mimeType,
-    })),
-    createdAt: now,
-  }
-  const reply = createReply()
-  updateSession(sessionId, (session) => ({
-    ...appendBranch(session, history.at(-1)?.id ?? null, [question, reply]),
-    updatedAt: now,
-  }))
+  updateSession(sessionId, () => plan.session)
   if (files.length > 0) {
     pendingFiles.set(sessionId, [
       ...(pendingFiles.get(sessionId) ?? []),
@@ -920,74 +911,32 @@ export const sendMessage = (targetSessionId: string | null) => {
   }
   persist(sessionId)
   clearSentDraft(targetSessionId)
-  void streamReply(sessionId, reply, { history, question })
+  void streamReply(sessionId, plan.reply, { history: plan.history, question: plan.question })
   return true
 }
 
 /** 重新生成当前路径上的回答：在原问题下新增版本，不覆盖旧回答和后续对话。 */
 export const regenerateReply = (sessionId: string, messageId?: string) => {
-  if (get().importingHistory || deletingSessions.has(sessionId)) {
-    return
+  const session = canStartRound(sessionId)
+  const plan = session && planRegenerate(session, messageId, planPorts)
+  if (plan) {
+    commitRound(sessionId, plan)
   }
-  const session = getSession(sessionId)
-  if (!session || getStreamController(sessionId)) {
-    return
-  }
-  const path = getVisibleMessages(session)
-  const index =
-    messageId === undefined ? path.length - 1 : path.findIndex((m) => m.id === messageId)
-  const question = path[index - 1]
-  if (question?.role !== 'user' || path[index]?.role !== 'assistant') {
-    return
-  }
-  const history = path.slice(0, index - 1)
-  const reply = createReply()
-  updateSession(sessionId, (s) => ({
-    ...appendBranch(s, question.id, [reply]),
-    updatedAt: Date.now(),
-  }))
-  persist(sessionId)
-  void streamReply(sessionId, reply, { history, question })
 }
 
 /** 编辑提问后新增同父版本，保留原文件；旧问题的所有回答与后续对话仍可切回。 */
 export const editMessage = (sessionId: string, messageId: string, content: string): boolean => {
-  if (get().importingHistory || deletingSessions.has(sessionId)) {
+  const session = canStartRound(sessionId)
+  const plan = session && planEdit(session, messageId, content, planPorts)
+  if (!plan) {
     return false
   }
-  const session = getSession(sessionId)
-  if (!session || getStreamController(sessionId)) {
-    return false
-  }
-  const path = getVisibleMessages(session)
-  const index = path.findIndex((message) => message.id === messageId)
-  const previous = path[index]
-  const text = content.trim()
-  if (previous?.role !== 'user' || (!text && previous.files.length === 0)) {
-    return false
-  }
-  const question: UserMessage = {
-    id: createId(),
-    role: 'user',
-    content: text,
-    files: previous.files,
-    createdAt: Date.now(),
-  }
-  const reply = createReply()
-  updateSession(sessionId, (s) => ({
-    ...appendBranch(s, path[index - 1]?.id ?? null, [question, reply]),
-    updatedAt: Date.now(),
-  }))
-  persist(sessionId)
-  void streamReply(sessionId, reply, { history: path.slice(0, index), question })
+  commitRound(sessionId, plan)
   return true
 }
 
 export const selectMessageVersion = (sessionId: string, messageId: string) => {
-  if (get().importingHistory || deletingSessions.has(sessionId)) {
-    return
-  }
-  if (getStreamController(sessionId)) {
+  if (!canStartRound(sessionId)) {
     return
   }
   updateSession(sessionId, (session) => selectVersion(session, messageId))
@@ -996,66 +945,20 @@ export const selectMessageVersion = (sessionId: string, messageId: string) => {
 
 /** 继续最后一条未完成的回答：保留原消息与开关，仅将新流的内容追加到原块之后。 */
 export const continueReply = (sessionId: string, messageId: string) => {
-  if (get().importingHistory || deletingSessions.has(sessionId)) {
-    return
+  const session = canStartRound(sessionId)
+  const plan = session && planContinue(session, messageId, continuePorts)
+  if (plan) {
+    commitRound(sessionId, plan)
   }
-  const session = getSession(sessionId)
-  if (!session || getStreamController(sessionId)) {
-    return
-  }
-  const path = getVisibleMessages(session)
-  const question = path.at(-2)
-  const previous = path.at(-1)
-  if (
-    question?.role !== 'user' ||
-    previous?.role !== 'assistant' ||
-    previous.id !== messageId ||
-    !canContinueReply(previous)
-  ) {
-    return
-  }
-  const { thinking, search } = useSettings.getState()
-  const reply: AssistantMessage = {
-    ...previous,
-    // 未记录请求配置的回复，续写时使用默认模型和当前开关。
-    model: previous.model ?? getModel(),
-    thinking: previous.thinking ?? thinking,
-    search: previous.search ?? search,
-    status: 'pending',
-    stopReason: undefined,
-    stopDetails: undefined,
-    error: undefined,
-  }
-  updateReply(sessionId, reply)
-  updateSession(sessionId, (s) => ({ ...s, updatedAt: Date.now() }))
-  persist(sessionId)
-  void streamReply(sessionId, reply, { history: path.slice(0, -2), question, prefix: previous })
 }
 
 /** 附件补传失败后重试：保留原回答位置，重新补传并请求 */
 export const retryUpload = (sessionId: string, messageId: string) => {
-  if (get().importingHistory || deletingSessions.has(sessionId)) {
-    return
+  const session = canStartRound(sessionId)
+  const plan = session && planRetryUpload(session, messageId)
+  if (plan) {
+    commitRound(sessionId, plan)
   }
-  const session = getSession(sessionId)
-  if (!session || getStreamController(sessionId)) {
-    return
-  }
-  const path = getVisibleMessages(session)
-  const index = path.findIndex((message) => message.id === messageId)
-  const question = path[index - 1]
-  const previous = path[index]
-  if (
-    question?.role !== 'user' ||
-    previous?.role !== 'assistant' ||
-    previous.error?.kind !== 'upload'
-  ) {
-    return
-  }
-  const reply: AssistantMessage = { ...previous, status: 'pending', error: undefined }
-  updateReply(sessionId, reply)
-  persist(sessionId)
-  void streamReply(sessionId, reply, { history: path.slice(0, index - 1), question })
 }
 
 type Request = { history: Message[]; question: UserMessage; prefix?: AssistantMessage }
