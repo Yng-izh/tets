@@ -11,8 +11,10 @@ import {
   IconUploadOutline14,
 } from '../base/icons.js'
 import {
+  archiveNeedsPassphrase,
   BackupError,
   clearHistory,
+  createArchiveCryptoPort,
   exportHistory,
   importHistory,
   type ExportProgress,
@@ -69,6 +71,8 @@ import {
 import { PaymentRecordsDialog } from './PaymentRecordsDialog.js'
 import { PurchaseRecordsDialog } from './PurchaseRecordsDialog.js'
 import { PaymentTrailDialog } from './PaymentTrailDialog.js'
+import { ArchivePassphraseField } from './ArchivePassphraseField.js'
+import { RestoreSnapshots } from './RestoreSnapshots.js'
 import { MOTION_EXIT, usePresence } from '../../utils/usePresence.js'
 import styles from './Settings.module.css'
 
@@ -170,6 +174,9 @@ const SettingsContent = ({ visible }: { visible: boolean }) => {
               <ChatBackgroundField />
               <ImportHistory historyImport={historyImport} disabled={historyBusy} />
               <ExportHistory disabled={historyBusy} />
+              {/* 本机快照（W6-B）：恢复链路的入口。列表 / 预览 / 二次确认 / 执行全在这里，
+                  失败关闭的语义由 './restoreEntry.ts' 保证（裸 Node 单测覆盖）。 */}
+              <RestoreSnapshots />
               {/* 付款记录（#115）/ 我的购买（#158）/ 支付记录时间线（#189）：只读历史，刷新不产生新订单。
                   三格都只在自有渠道下有意义（#166）：判定与上面 <OursServicesRow /> 是同一份
                   （apiConfig.useIsOursChannel），第三方 / 自定义地址下整块不渲染，别在这里再写一份。 */}
@@ -471,7 +478,14 @@ const ImportConfirm = ({
   const overwrite = historyImport.mode === 'overwrite'
   // 整包覆盖：本地确实有会话时必须显式勾选，勾选前主按钮不可点（二次确认）。
   const needsAcknowledgement = overwrite && localSessions > 0
-  const canConfirm = progress === null && (!needsAcknowledgement || historyImport.acknowledged)
+  // W6-B：加密包必须先把口令填上（判定中也不许点，避免「文件头还没判定完就确认」）。
+  const missingPassphrase =
+    historyImport.needsPassphrase && historyImport.passphrase.trim() === ''
+  const canConfirm =
+    progress === null &&
+    !historyImport.probing &&
+    !missingPassphrase &&
+    (!needsAcknowledgement || historyImport.acknowledged)
   return (
     <Modal
       title={t('historyImportConfirmTitle')}
@@ -503,6 +517,19 @@ const ImportConfirm = ({
         {progress === null ? (
           <>
             <div className={styles.description}>{t('historyImportConfirmDescription')}</div>
+            {historyImport.probing ? (
+              <div className={styles.description}>正在判断这个文件是不是加密包…</div>
+            ) : null}
+            {historyImport.needsPassphrase ? (
+              // 加密包：口令只用于这一次解封，不写盘、不进日志。
+              <ArchivePassphraseField
+                label="这个包是加密的，请填写导出时设置的口令"
+                hint="口令只用于本次解封，不会被保存。填错时导入会失败关闭，本机数据不会被改动。"
+                value={historyImport.passphrase}
+                testId="import-passphrase"
+                onChange={historyImport.setPassphrase}
+              />
+            ) : null}
             <div
               role="radiogroup"
               aria-label={t('historyImportModeLabel')}
@@ -1016,6 +1043,13 @@ const useHistoryImport = () => {
   // #390：这一次导入的结果摘要（模式 + 新增/覆盖/跳过 + 被跳过的会话标题），用于结果明细。
   const [summary, setSummary] = useState<HistoryImportSummary | null>(null)
   const [url, setUrl] = useState('')
+  // W6-B：加密包（JLENCARC）必须先问口令。`needsPassphrase` 由文件头判定，不靠后缀；
+  // `probing` 期间主按钮不可点，避免「还没判定完就被点掉」。
+  const [passphrase, setPassphrase] = useState('')
+  const [needsPassphrase, setNeedsPassphrase] = useState(false)
+  const [probing, setProbing] = useState(false)
+  // 加密包口令错 / 文件损坏：这是用户能自己解决的原因，用原文提示而不是笼统的「导入失败」。
+  const [failureText, setFailureText] = useState<string | null>(null)
   const importing = useRef(false)
   // 取消后仍可能有已发出的下载在跑：用自增的 run 标记作废旧结果，不影响新的一轮导入。
   const run = useRef(0)
@@ -1060,13 +1094,26 @@ const useHistoryImport = () => {
 
   const importFile = async (file: File, mode: ImportMode) => {
     try {
-      const result = await importHistory(file, { mode })
+      // 加密包走同一条导入链路（解封装在解析之前，见 backup.ts 的 openArchiveInput）：
+      // 只有判定为加密包时才把口令与真实 CryptoPort 交进去，普通 ZIP 的调用形状与以前完全一样。
+      const result = needsPassphrase
+        ? await importHistory(file, {
+            mode,
+            passphrase: passphrase.trim(),
+            crypto: await createArchiveCryptoPort(),
+          })
+        : await importHistory(file, { mode })
       // 条数与明细都取自 store：importArchive 把跳过条目交回 store.importSkipped，这里只负责显示。
       const dropped = useChatStore.getState().importSkipped
       setSkipped(dropped)
       setSummary(result)
       setStatus({ target: 'file', message: importedMessage(result, dropped.length) })
-    } catch {
+    } catch (error) {
+      // 口令错 / 包被改过：错误类别不区分（防止成为判别口令的预言机），提示照同一口径写。
+      if (error instanceof Error && error.name === 'EncryptedArchiveError') {
+        setFailureText('这是加密包，但口令不正确或文件已损坏。换一个口令再试；本机数据没有被改动。')
+        return
+      }
       setStatus({ target: 'file', message: { key: 'historyImportFailed', error: true } })
     }
   }
@@ -1113,6 +1160,7 @@ const useHistoryImport = () => {
     setStatus(null)
     setSkipped([])
     setSummary(null)
+    setFailureText(null)
     try {
       if (source.kind === 'file') {
         setSource(null)
@@ -1126,11 +1174,30 @@ const useHistoryImport = () => {
     }
   }
 
-  /** 换一个来源就回到默认方式：上一次勾的「整包覆盖」不该带到下一次导入上。 */
+  /** 文件头判定加密包：只读前 8 个字节，不改任何数据；判定期间主按钮不可点。 */
+  const probeEncryption = async (file: File) => {
+    setProbing(true)
+    try {
+      setNeedsPassphrase(await archiveNeedsPassphrase(file))
+    } catch {
+      // 读不到文件头就按普通包处理：真正的判定在 importHistory 里还会再做一次（失败关闭在那里）。
+      setNeedsPassphrase(false)
+    } finally {
+      setProbing(false)
+    }
+  }
+
+  /** 换一个来源就回到默认方式：上一次勾的「整包覆盖」与上一次的口令都不该带到下一次导入上。 */
   const chooseSource = (next: ImportSource) => {
     setMode('merge')
     setAcknowledged(false)
+    setPassphrase('')
+    setNeedsPassphrase(false)
+    setFailureText(null)
     setSource(next)
+    if (next.kind === 'file') {
+      void probeEncryption(next.file)
+    }
   }
 
   /** 取消：关闭弹窗并丢弃结果（CapacitorHttp 不能 abort，只能不发新块、不再采用它的返回值）。 */
@@ -1143,6 +1210,9 @@ const useHistoryImport = () => {
     setBusy(false)
     setSource(null)
     setAcknowledged(false)
+    // 口令不留在内存里的状态上：取消后就丢掉，下次导入重新输入。
+    setPassphrase('')
+    setNeedsPassphrase(false)
   }
 
   /** 重试：从当前链接重新走一遍完整流程（下载 → 解析 → 导入）。 */
@@ -1168,6 +1238,12 @@ const useHistoryImport = () => {
     setMode,
     acknowledged,
     setAcknowledged,
+    // W6-B：加密包的入口状态（判定中 / 需要口令 / 口令本身 / 口令错或包损坏的原文提示）
+    passphrase,
+    setPassphrase,
+    needsPassphrase,
+    probing,
+    failureText,
     selectFile: (file: File) => chooseSource({ kind: 'file', file }),
     selectUrl: () => chooseSource({ kind: 'url', url }),
     cancel,
@@ -1247,6 +1323,14 @@ const ImportHistory = ({
             <div className={styles.importConflictSkipped}>
               {t('historyImportConflictSkippedTitle')}：{historyImport.summary.skippedTitles.join('、')}
             </div>
+          </div>
+        </div>
+      ) : null}
+      {historyImport.failureText !== null ? (
+        // 加密包口令错 / 包损坏：原因单独一行给全文（口令类失败没有可用的翻译键，也不该合并成「导入失败」）。
+        <div className={clsx(styles.cell, styles.row)}>
+          <div className={styles.text}>
+            <ErrorNotice text={historyImport.failureText} />
           </div>
         </div>
       ) : null}
@@ -1354,6 +1438,8 @@ const ExportHistory = ({ disabled }: { disabled: boolean }) => {
   // 导出中 = 有进度对象；用它代替原来的 busy 布尔，省掉两个状态可能打架的一格。
   const [progress, setProgress] = useState<ExportProgress | null>(null)
   const [status, setStatus] = useState<Status>(null)
+  // W6-B：可选口令。填了就导出加密包（.zip.enc），留空则走原来的明文 ZIP（行为不变）。
+  const [passphrase, setPassphrase] = useState('')
   // 进度节流：打包回调是每条会话一次，500 条会话就 500 次 setState，没必要。
   const lastPaint = useRef(0)
   const onProgress = (next: ExportProgress) => {
@@ -1370,8 +1456,16 @@ const ExportHistory = ({ disabled }: { disabled: boolean }) => {
     lastPaint.current = 0
     // 先立起 0/N：按钮立刻变成「导出中…」，而不是等第一条会话打完才有反馈。
     setProgress({ exported: 0, total })
+    const secret = passphrase.trim()
     try {
-      const { name, blob } = await exportHistory({ onProgress })
+      const { name, blob } =
+        secret === ''
+          ? await exportHistory({ onProgress })
+          : await exportHistory({
+              onProgress,
+              passphrase: secret,
+              crypto: await createArchiveCryptoPort(),
+            })
       downloadBlob(blob, name)
     } catch (error) {
       setStatus(errorStatus('historyExportFailed', error))
@@ -1381,45 +1475,58 @@ const ExportHistory = ({ disabled }: { disabled: boolean }) => {
   }
 
   return (
-    <SettingCell
-      label={t('exportAllLabel')}
-      description={t('historyExportDescription')}
-      status={progress ? null : (status ?? (empty ? emptyExportStatus : null))}
-      extra={
-        progress ? (
-          <div className={styles.progressBlock}>
-            <div className={styles.progressLabel}>
-              {t('historyExportProgress', {
-                exported: progress.exported,
-                total: progress.total,
-              })}
+    <>
+      <SettingCell
+        label={t('exportAllLabel')}
+        description={t('historyExportDescription')}
+        status={progress ? null : (status ?? (empty ? emptyExportStatus : null))}
+        extra={
+          progress ? (
+            <div className={styles.progressBlock}>
+              <div className={styles.progressLabel}>
+                {t('historyExportProgress', {
+                  exported: progress.exported,
+                  total: progress.total,
+                })}
+              </div>
+              <div className={styles.progressTrack}>
+                <div
+                  className={styles.progressFill}
+                  style={{
+                    transform: `scaleX(${
+                      progress.total > 0 ? Math.min(1, progress.exported / progress.total) : 0
+                    })`,
+                  }}
+                />
+              </div>
             </div>
-            <div className={styles.progressTrack}>
-              <div
-                className={styles.progressFill}
-                style={{
-                  transform: `scaleX(${
-                    progress.total > 0 ? Math.min(1, progress.exported / progress.total) : 0
-                  })`,
-                }}
-              />
-            </div>
-          </div>
-        ) : null
-      }
-      action={
-        <Button
-          variant="outlined"
-          size="m"
-          className={styles.cellButton}
-          disabled={disabled || progress !== null || empty}
-          onClick={() => void onExport()}
-        >
-          <IconDownloadOutline16 />
-          {t(progress ? 'historyExporting' : 'exportAllDownload')}
-        </Button>
-      }
-    />
+          ) : null
+        }
+        action={
+          <Button
+            variant="outlined"
+            size="m"
+            className={styles.cellButton}
+            disabled={disabled || progress !== null || empty}
+            onClick={() => void onExport()}
+          >
+            <IconDownloadOutline16 />
+            {t(progress ? 'historyExporting' : 'exportAllDownload')}
+          </Button>
+        }
+      />
+      {/* 口令写在导出按钮下面：先看到「导出全部对话」，需要加密时再填一格。 */}
+      <div className={clsx(styles.cell, styles.row)}>
+        <ArchivePassphraseField
+          label="导出加密口令（可选）"
+          hint="填了就导出加密包（文件名带 .enc）：打开它需要同一个口令，口令丢了无法找回。留空则导出普通 ZIP，与以前完全一样。"
+          value={passphrase}
+          disabled={disabled || progress !== null}
+          testId="export-passphrase"
+          onChange={setPassphrase}
+        />
+      </div>
+    </>
   )
 }
 /**

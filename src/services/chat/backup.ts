@@ -10,14 +10,22 @@ import { listArchivePaths } from './history/zipReader.js'
 import type { CryptoPort } from './history/encryptedArchive.js'
 import { createHistoryCommitGuard, type HistoryCommitGuard } from './protection/guard.js'
 import { createMergeCommitGuard } from './protection/mergeGuard.js'
-import { openRetentionGuardBackends } from './protection/restoreIdb.js'
-import { DEFAULT_SNAPSHOT_LIMITS } from './protection/types.js'
-import type { ImportMode } from './history/mergeSessions.js'
+import { openIdbLiveSource, type LiveSourceHandle } from './protection/idbBackends.js'
+import { listSnapshots } from './protection/restoreList.js'
+import { previewRestore, type RestorePreview } from './protection/restorePreview.js'
 import {
-  importHistoryInto,
-  useChatStore,
-  type HistoryImportSummary,
-} from './store.js'
+  openIdbRestoreTarget,
+  openIdbSnapshotCatalog,
+  openRetentionGuardBackends,
+  type TargetHandle,
+} from './protection/restoreIdb.js'
+import { restoreSnapshot } from './protection/restoreSnapshot.js'
+import type { SnapshotInfo } from './protection/restoreTypes.js'
+import { DEFAULT_SNAPSHOT_LIMITS } from './protection/types.js'
+import { webCryptoSha256 } from './protection/canonical.js'
+import type { ImportMode } from './history/mergeSessions.js'
+import * as chatStore from './store.js'
+import type { SessionRepositoryWithFiles } from './storage/sessionRepository.js'
 import type { Session } from './types.js'
 
 export { BackupError } from './history/errors.js'
@@ -32,6 +40,26 @@ const enqueueBackup = <T>(run: () => Promise<T>): Promise<T> => {
 }
 
 const backupFileName = (date: Date) => `deepseek_data-${formatDate(date)}.zip`
+
+// ─────────────────────────────────────────────── 会话存储端口（P3-i 尾巴，W6-B 收口）
+
+/**
+ * 导出时读「未缓存的会话」走的是 store 的会话存储端口，不再直接 `db.loadSession`。
+ *
+ * 为什么：`store.ts` 已把全部会话读写收敛到 `configureSessionRepository` / `getSessionRepository`
+ * （P3-i）。导出单独绕开端口的话，换 SQLite 适配器或测试替身接管后，导出仍然去 IndexedDB 读，
+ * 于是「界面上看得见的会话」与「导出包里的会话」可能来自两套存储。
+ *
+ * 回退口径与 `store.ts` 的 `let repository = db` 一致：端口默认实现就是 `db.ts` 模块本身。
+ * 旧用例里 `./store.js` 可能被换成一个只实现了 `useChatStore` / `importHistoryInto` 的替身
+ * （没有这个访问器），那种情况下退回 `db`，行为与接线前完全一样 —— 这里用命名空间取值而不是
+ * 具名 import，就是为了让「替身没这个导出」退化成 undefined，而不是 ESM 链接期报错。
+ */
+const sessionRepository = (): SessionRepositoryWithFiles => {
+  const accessor = (chatStore as { getSessionRepository?: () => SessionRepositoryWithFiles })
+    .getSessionRepository
+  return typeof accessor === 'function' ? accessor() : db
+}
 
 // ───────────────────────────────────────────────────────────── 快照守卫装配（P3-i / B07）
 
@@ -104,6 +132,29 @@ const requireCrypto = (port: CryptoPort | undefined, what: string): CryptoPort =
   return port
 }
 
+/**
+ * 界面取密码学端口的**唯一**入口（W6-B）：返回真实的 `createWebCryptoPort()`。
+ * 界面层不自己实现密码学，也不直接 import 那个适配器（只在真要加密 / 解封时才把它拉进来）。
+ */
+export const createArchiveCryptoPort = async (): Promise<CryptoPort> => {
+  const { createWebCryptoPort } = await import('./history/encryptedArchiveWebCrypto.js')
+  return createWebCryptoPort()
+}
+
+/**
+ * 判定用户挑的文件是不是加密包（只看 `JLENCARC` 魔数，不看后缀）。
+ * 导入入口用它决定「要不要先问口令」——与 `importHistory` 内部 `openArchiveInput` 同一口径。
+ */
+export const archiveNeedsPassphrase = async (file: File): Promise<boolean> => {
+  // 拿不到 Blob 切片能力（个别调用方传的是轻量文件替身）时按「不是加密包」处理，与导入路径同口径。
+  if (typeof (file as Blob).slice !== 'function') {
+    return false
+  }
+  const head = new Uint8Array(await file.slice(0, ENCRYPTED_MAGIC_LENGTH).arrayBuffer())
+  const { isEncryptedArchive } = await import('./history/encryptedArchive.js')
+  return isEncryptedArchive(head)
+}
+
 
 /** 导出进度：已打包会话数 / 会话总数（#336 §1）。 */
 export type ExportProgress = { exported: number; total: number }
@@ -144,7 +195,7 @@ export const exportHistory = (
 ): Promise<ExportHistoryResult> =>
   enqueueBackup(async () => {
     // 列表和已加载内容保留导出开始时的快照；未打开的会话逐条读取，不填满详情缓存。
-    const { sessions, sessionCache } = useChatStore.getState()
+    const { sessions, sessionCache } = chatStore.useChatStore.getState()
     const sessionIds = options.sessionIds
     const selected = sessionIds === undefined ? undefined : new Set(sessionIds)
     // 空选择（一条都没勾）与「勾了的会话刚好都被删了」都要明确报错，不能静默导出空包。
@@ -154,10 +205,12 @@ export const exportHistory = (
       fail('historyExportEmptySelection')
     }
     async function* readSessions(): AsyncGenerator<Session> {
+      // 端口只取一次：同一个导出包里的所有会话必须来自同一个存储实现，不中途换源。
+      const repository = sessionRepository()
       for (const summary of exportable) {
         const session = Object.hasOwn(sessionCache, summary.id)
           ? sessionCache[summary.id]
-          : await db.loadSession(summary.id)
+          : await repository.loadSession(summary.id)
         if (!session) {
           throw new Error(`History session disappeared during export: ${summary.id}`)
         }
@@ -272,7 +325,7 @@ const countSessions = async (file: File): Promise<number | undefined> => {
 export const importHistory = (
   file: File,
   options: ImportHistoryOptions = {}
-): Promise<HistoryImportSummary> =>
+): Promise<chatStore.HistoryImportSummary> =>
   enqueueBackup(async () => {
     const mode = options.mode ?? 'merge'
     const startedAt = Date.now()
@@ -322,7 +375,7 @@ export const importHistory = (
           bytes: file.size,
         }),
       })
-      const summary = await importHistoryInto(
+      const summary = await chatStore.importHistoryInto(
         () =>
           importArchive(archive, {
             signal: options.signal,
@@ -378,5 +431,96 @@ export const importHistory = (
 export const clearHistory = (): Promise<void> =>
   enqueueBackup(async () => {
     // 清空历史：与覆盖导入同一条提交路径（空暂存替换），提交前先过快照守卫（DP-2）。
-    await importHistoryInto(async () => {}, 'overwrite', createClearHistorySnapshotGuard())
+    await chatStore.importHistoryInto(async () => {}, 'overwrite', createClearHistorySnapshotGuard())
   })
+
+// ───────────────────────────────────────────── 快照恢复入口（W6-B / T2：真实可用的端口装配）
+
+/**
+ * 恢复入口的对外类型（界面只读这几项，不碰 protection/ 的内部结构）：
+ *   · `SnapshotRow`  = 快照列表行（代数 / 时间 / 操作名 / 是否受保护 / 对象数 / 字节 / 校验结论）
+ *   · `RestorePreviewRow` = 预览（将恢复多少会话与附件；与现场逐对象比对的差异）
+ *   · `RestoreOutcome` = 恢复结果（成功带回滚点；失败带停在哪一步，由界面说明现场有没有变）
+ */
+export type SnapshotRow = SnapshotInfo
+
+export type RestorePreviewRow = Pick<RestorePreview, 'snapshotId' | 'counts' | 'diff'>
+
+export type RestoreOutcome =
+  | { ok: true; rollbackPointIds: readonly string[]; restored: { sessions: number; files: number; missingFiles: number } }
+  | { ok: false; phase: string; code: string; detail: string; rollbackPointIds: readonly string[] }
+
+/** 界面注入的恢复端口（编排逻辑在 components/settings/restoreEntry.ts，测试用假替身即可覆盖）。 */
+export type RestorePort = {
+  list(): Promise<SnapshotRow[]>
+  preview(snapshotId: string): Promise<RestorePreviewRow>
+  setProtected(snapshotId: string, value: boolean): Promise<void>
+  restore(snapshotId: string): Promise<RestoreOutcome>
+}
+
+export type RestoreRuntime = RestorePort & { close(): void }
+
+/**
+ * 失败原因原样带出：`phase` 是恢复流程停在哪一步（restoreSnapshot 的保证：除 post-commit 外
+ * 正式数据原样未动），`rollbackPointIds` 是已落盘的 pre-restore 回滚点。不在这里改写语义。
+ */
+const describeRestoreError = (
+  error: unknown
+): { phase: string; code: string; detail: string; rollbackPointIds: readonly string[] } => {
+  const read = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
+  const shaped = error as { phase?: unknown; code?: unknown; message?: unknown; rollbackPointIds?: unknown }
+  const ids = Array.isArray(shaped.rollbackPointIds) ? shaped.rollbackPointIds : []
+  return {
+    phase: read(shaped.phase) ?? 'unknown',
+    code: read(shaped.code) ?? (error instanceof Error ? error.name : 'unknown'),
+    detail: (error instanceof Error ? error.message : String(error)).slice(0, 400),
+    rollbackPointIds: ids.filter((id): id is string => typeof id === 'string'),
+  }
+}
+
+/**
+ * 装配真实恢复端口：快照目录（只读）+ 现场写入目标（staging → 原子提交）+ 现场只读视图（预览差异 / 提交后对账）
+ * + `pre-restore` 回滚点守卫（B07：受保护点存活、按配额淘汰）。
+ *
+ * 打开失败一律抛出（界面显示「读不到本机快照」并保持只读态），**不**降级成「没有快照」。
+ * 调用方必须 `close()`；三个连接受同一生命周期约束，谁打开失败就关掉已打开的。
+ */
+export const openRestoreRuntime = async (options: SnapshotGuardOptions = {}): Promise<RestoreRuntime> => {
+  const catalog = await openIdbSnapshotCatalog()
+  let live: LiveSourceHandle
+  try {
+    live = await openIdbLiveSource()
+  } catch (error) {
+    catalog.close()
+    throw error
+  }
+  let target: TargetHandle
+  try {
+    target = await openIdbRestoreTarget()
+  } catch (error) {
+    live.close()
+    catalog.close()
+    throw error
+  }
+  const hash = webCryptoSha256
+  const guard = createPreRestoreSnapshotGuard(options)
+  const close = (): void => {
+    target.close()
+    live.close()
+    catalog.close()
+  }
+  return {
+    list: () => listSnapshots({ catalog, hash }),
+    preview: (snapshotId) => previewRestore(snapshotId, { catalog, hash, live }),
+    setProtected: (snapshotId, value) => catalog.setProtected(snapshotId, value),
+    restore: async (snapshotId) => {
+      try {
+        const result = await restoreSnapshot(snapshotId, { catalog, target, hash, guard, live })
+        return { ok: true, rollbackPointIds: result.rollbackPointIds, restored: result.restored }
+      } catch (error) {
+        return { ok: false, ...describeRestoreError(error) }
+      }
+    },
+    close,
+  }
+}

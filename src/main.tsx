@@ -1,9 +1,11 @@
 // 低内核 WebView 运行时补齐（issue #13）：必须是**第一个** import —— ESM 按声明顺序求值，
 // 放在最前面才能保证下面所有模块（以及 React）拿到的是补齐后的 Object.hasOwn / at / structuredClone。
 import './polyfills/legacy.js'
+import { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { App } from './app/App.js'
 import { ErrorBoundary } from './app/ErrorBoundary.js'
+import { RestoreSnapshots } from './components/settings/RestoreSnapshots.js'
 import { setupTheme } from './app/theme.js'
 import { setupReading } from './app/reading.js'
 import { readDiagnosticsFacts } from './app/diagnosticsContext.js'
@@ -106,7 +108,7 @@ setCustomerIdProvider(async () => {
  */
 const RECOVERY_OPTION_TEXT: Readonly<Record<RecoveryOption, string>> = {
   'read-only-mode': '只读模式：应用没有打开会话库，也没有写入、删除或重置任何数据。',
-  'restore-verified-snapshot': '从已验证的快照恢复：需要人工执行，本次启动不会自动回滚。',
+  'restore-verified-snapshot': '从已验证的快照恢复：需要人工确认后执行（点下面的「本机快照」，不会自动回滚）。',
   'retry-migration': '重试迁移：需要人工确认后执行，本次启动不会自动重试。',
   'export-and-contact-support': '导出日志并联系支持：设置 → 意见反馈里可以附上下面这行判定码。',
 }
@@ -114,31 +116,56 @@ const RECOVERY_OPTION_TEXT: Readonly<Record<RecoveryOption, string>> = {
 /**
  * 只读恢复入口：判成 `state-unknown` / `migration-failed` 时**唯一**渲染的东西。
  * 刻意不渲染 <App />：应用一挂载就会读写会话库，那等于把「拒启动」变成「先启动再说」。
+ *
+ * W6-B 起这里多一个**手动的**恢复入口：用户自己点开「本机快照」、自己选代、自己二次确认。
+ * 仍然没有任何自动动作（10 §5.9 DS05/DS10：没有已验证快照就不许画「可恢复」的饼），
+ * 失败时页面停在只读态并把原因写出来 —— 这条路径不会去打开 <App />。
  */
-const RecoveryEntry = ({ decision }: { decision: LaunchDecision }) => (
-  <main role="alert" style={{ fontFamily: 'inherit', lineHeight: 1.6, padding: '24px' }}>
-    <h1 style={{ fontSize: '18px', margin: '0 0 12px' }}>需要人工确认后才能启动</h1>
-    <p style={{ margin: '0 0 12px' }}>
-      应用没有打开会话库，也没有删除、重置或迁移任何数据。下面是这次判定的结果码与可变通的人工路径。
-    </p>
-    <p style={{ fontFamily: 'monospace', margin: '0 0 12px', wordBreak: 'break-all' }}>
-      {describeLaunchDecision(decision)}
-    </p>
-    <ul style={{ margin: '0 0 16px', paddingLeft: '20px' }}>
-      {decision.recovery.options.map((option) => (
-        <li key={option}>{RECOVERY_OPTION_TEXT[option]}</li>
-      ))}
-    </ul>
-    <button
-      type="button"
-      onClick={() => {
-        window.location.reload()
-      }}
-    >
-      重新检查一次
-    </button>
-  </main>
-)
+const RecoveryEntry = ({ decision }: { decision: LaunchDecision }) => {
+  const [restoreOpen, setRestoreOpen] = useState(false)
+  return (
+    <main role="alert" style={{ fontFamily: 'inherit', lineHeight: 1.6, padding: '24px' }}>
+      <h1 style={{ fontSize: '18px', margin: '0 0 12px' }}>需要人工确认后才能启动</h1>
+      <p style={{ margin: '0 0 12px' }}>
+        应用没有打开会话库，也没有删除、重置或迁移任何数据。下面是这次判定的结果码与可变通的人工路径。
+      </p>
+      <p style={{ fontFamily: 'monospace', margin: '0 0 12px', wordBreak: 'break-all' }}>
+        {describeLaunchDecision(decision)}
+      </p>
+      <ul style={{ margin: '0 0 16px', paddingLeft: '20px' }}>
+        {decision.recovery.options.map((option) => (
+          <li key={option}>{RECOVERY_OPTION_TEXT[option]}</li>
+        ))}
+      </ul>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', margin: '0 0 16px' }}>
+        <button
+          type="button"
+          onClick={() => {
+            window.location.reload()
+          }}
+        >
+          重新检查一次
+        </button>
+        <button
+          type="button"
+          data-testid="recovery-open-snapshots"
+          onClick={() => setRestoreOpen((value) => !value)}
+        >
+          {restoreOpen ? '收起本机快照' : '从已验证的快照恢复（需人工确认后执行）'}
+        </button>
+      </div>
+      {restoreOpen ? (
+        <RestoreSnapshots
+          heading="本机快照（需人工确认后执行）"
+          hint="这里只列出本机已有的快照，不会自动回滚。选中一代 → 预览 → 二次确认后才会写入；任何一步失败都停在这一页，数据保持原样（失败原因会写在下面）。"
+          onRestored={() => {
+            window.location.reload()
+          }}
+        />
+      ) : null}
+    </main>
+  )
+}
 
 const root = createRoot(document.getElementById('root') as HTMLElement)
 
