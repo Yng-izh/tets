@@ -36,9 +36,9 @@
  *
  * 与 package.json 的关系（W7-8 起）
  *   §11.2 点名的命令名已写进 `package.json` → `scripts`：`verify:refactor` / `test:contracts` /
- *   `test:migration` / `test:backup` / `test:recovery` / `test:compatibility`。每一条都指向仓库里
- *   **真实存在**的文件，或 `node tests/run-layer.mjs <层> --only <前缀>`（逐个前缀都实跑过、匹配数 ≥1）；
- *   没有一条是空壳命令。§11.2 里本仓库**还没有真实实现**的（`test:perf` / `test:disaster-recovery` /
+ *   `test:migration` / `test:backup` / `test:recovery` / `test:compatibility` / `test:perf`。每一条都指向
+ *   仓库里**真实存在**的文件，或 `node tests/run-layer.mjs <层> --only <前缀>`（逐个前缀都实跑过、匹配数 ≥1）；
+ *   没有一条是空壳命令。§11.2 里本仓库**还没有真实实现**的（`test:disaster-recovery` /
  *   `test:mobile:unit` / `test:mobile:e2e:*` / `build:mobile:*`）一律不写 —— 造一个跑不出证据的命令
  *   比缺命令更糟。
  *   门禁步骤本身仍只用 `node <path>` 直接调用（不经过 pnpm/npm）：这个脚本要在没有 pnpm 的环境里
@@ -163,11 +163,12 @@ const probeApk = () => {
 }
 
 /**
- * G-PERF：17 §11.2 `test:perf` 的实现是 `scripts/perf-bench.mjs`（由 W7-6 落地，本 WP 只做接入，不实现）。
- * 兼容分支：文件在 → 接上去真跑（`--json`，机器可读）；文件不在 → 保持 NOT_RUN 并保留原因文案。
+ * G-PERF：17 §11.2 `test:perf` 的实现是 `scripts/perf-bench.mjs`（W7-6 交付，分支 wp/w7-6@98262745，
+ * 本 WP 只做接入、不实现）。兼容分支（两边的仓库状态都要能跑）：
+ *   文件在 → `node scripts/perf-bench.mjs --json` 真跑，退出码按脚本自身语义走
+ *            （0 通过 / 1 断言失败 / 2 判不出）；**非 0 绝不记 PASS**。
+ *   文件不在（例如本 worktree 还没合入 wp/w7-6） → 保持 NOT_RUN，并写清是「入口未合入」而不是「本仓库没有」。
  * 存在性在**运行时**判一次，既不是「永远 NOT_RUN」，也不是「假装跑过」。
- * 注意：本 WP 的写集不含 perf-bench.mjs，也不含 package.json 的 test:perf ——
- * 后者要等该文件真的落地再加（空壳命令比缺命令更糟）。
  */
 const PERF_BENCH = 'scripts/perf-bench.mjs'
 const perfBenchReady = fs.existsSync(path.join(ROOT, PERF_BENCH))
@@ -306,13 +307,18 @@ const STEPS = [
     precheck: 'android-device',
   },
 
-  // ── G-PERF：scripts/perf-bench.mjs（W7-6）在就接上真跑，不在就如实记 NOT_RUN ──
+  // ── G-PERF：L0 数据面基准（scripts/perf-bench.mjs，W7-6）+ 真机性能证据（仍缺，如实 NOT_RUN）──
+  // 为什么拆两步：这是两件不同的证据。
+  //   ① L0 基准：文件在就真跑（--json），退出码按脚本语义映射；不在就 NOT_RUN「入口未合入」。
+  //   ② 真机 UI 帧率 / IO / 低端机 PBKDF2：W7-6 明确没有用 L0 数字顶替真机项，本仓库也没有真机
+  //      实测样本 —— 这条**永远** NOT_RUN。G-PERF 的门禁状态因此不会因为「L0 跑绿」变成 PASS
+  //      （NOT_RUN 在 GATE_STATUS_PRIORITY 里高于 PASS）。
   perfBenchReady
     ? {
         gate: 'G-PERF',
         groups: ['perf'],
         id: `node ${PERF_BENCH} --json`,
-        spec: '16 §10 / 17 §11.2 test:perf：（基准夹具 → JSON 对比报告）',
+        spec: '16 §10 / 17 §11.2 test:perf：L0 数据面基准（固定 benchmark fixture → JSON 对比报告）',
         args: [PERF_BENCH, '--json'],
         timeoutMs: 900000,
       }
@@ -320,9 +326,20 @@ const STEPS = [
         gate: 'G-PERF',
         groups: ['perf'],
         id: `node ${PERF_BENCH} --json（17 §11.2 test:perf）`,
-        spec: '16 §10 / 17 G-PERF：真实 release 设备原始指标与 P50/P95',
-        notRunReason: `${PERF_BENCH} 不存在：本仓库还没有 test:perf / 基准夹具入口（package.json 无该脚本，scripts/ 下无实现）；16 §10 的 P50/P95 门槛无实测样本，性能证据等级见 performance.json（EMU / NOT_RUN 混合）`,
+        spec: '16 §10 / 17 §11.2 test:perf：L0 数据面基准（固定 benchmark fixture → JSON 对比报告）',
+        notRunReason: `${PERF_BENCH} 不存在：W7-6 的实现（wp/w7-6@98262745）尚未合入本 worktree / integration-p3 基线，L0 基准本次没有执行（package.json 已按 §11.2 声明 test:perf，本 worktree 直接跑它会模块找不到）；这不是「本仓库没有实现」`,
       },
+  {
+    gate: 'G-PERF',
+    groups: ['perf'],
+    id: '真机性能证据（16 §10：UI 帧率 / IO / 低端机 PBKDF2）',
+    spec: '16 §10 / 17 G-PERF：真实 release 设备原始指标与 P50/P95',
+    notRunReason: `${
+      perfBenchReady
+        ? 'L0 数据面基准已实现并执行'
+        : `${PERF_BENCH} 尚未在本 worktree 落地（W7-6 分支未合入），L0 数据面基准未执行`
+    }；真机 UI 帧率 / IO / 低端机 PBKDF2 仍 NOT_RUN —— W7-6 没有把任何真机项用 L0 数字顶替，本仓库也没有真机实测样本，性能证据等级见 performance.json`,
+  },
 
   // ── G-COMPAT：C01–C16、历史 fixture、最低/主流系统矩阵 ──
   chk('G-COMPAT', ['compatibility'], 'scripts/check-compat-baseline.mjs', '04-stack-compatibility / 17 G-COMPAT（兼容下限单一来源）'),

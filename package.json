@@ -65,6 +65,7 @@
     "test:backup": "node tests/run-layer.mjs unit --only dp1-snapshot && node tests/run-layer.mjs unit --only dp2- && node tests/run-layer.mjs unit --only dp6- && node tests/run-layer.mjs unit --only p3g- && node tests/run-layer.mjs unit --only p3h- && node tests/run-layer.mjs unit --only import- && node tests/run-layer.mjs unit --only domain05-",
     "test:recovery": "node tests/run-layer.mjs unit --only p3f- && node tests/run-layer.mjs unit --only t4-restore-chain && node tests/run-layer.mjs unit --only w5-snapshot-crypto",
     "test:compatibility": "node scripts/check-compat-baseline.mjs && node scripts/compat/check-matrix-config.mjs && node scripts/compat/matrix-scan.mjs && node scripts/check-manifest-fixtures.mjs && node tests/run-layer.mjs unit --only compat && node tests/run-layer.mjs unit --only p3g-format-compat && node tests/run-layer.mjs unit --only legacy-webview-compat",
+    "test:perf": "node scripts/perf-bench.mjs --json",
     "gen:gap": "node scripts/gen-flex-gap-fallback.mjs",
     "check:gap": "node scripts/check-css-gap-fallback.mjs",
     "check:focus": "node scripts/check-focus-visible-fallback.mjs",
