@@ -88,11 +88,19 @@ $ cd /root/deepseek-app/dist && grep -ro "https://api.deepseek.com" . | sort | u
 
 ### 2.1 拼接点
 
-| 派生常量 | 定义位置 | 值 | 使用位置 |
+> **W8-19 订正（写这份调研时的事实已过期）**：`API_ORIGIN` / `ANTHROPIC_BASE_URL` / `TOOLS_BASE_URL`
+> 这三个模块级常量**已经不存在**了 —— 本调研的结论（「改成每次请求取值」）后来落地了，
+> 现在地址一律由 `src/services/api/apiConfig.ts` 的 `getBaseUrl()`（`apiConfig.ts:381`）+
+> `getMessagesUrl()`（`apiConfig.ts:467`）/ `getModelsUrl()`（`apiConfig.ts:465`）/
+> `getToolsBaseUrl()`（`apiConfig.ts:469`）在**请求时**拼，`client.ts` 只管发请求。
+> 因此下表的常量名保留作历史对照，但「定义位置 / 使用位置」两列已按当前代码校正；
+> §2.2 的「代码位置」列是写作时的行号快照，只作当时证据用，别再照着它找代码。
+
+| 派生常量（历史名） | 现在的定义位置 | 值 | 现在谁在用 |
 | --- | --- | --- | --- |
-| `API_ORIGIN` | `client.ts:13` | `__API_ORIGIN__` | `client.ts:94`、`speech.ts:9`（经 import） |
-| `ANTHROPIC_BASE_URL` | `client.ts:15` | `${API_ORIGIN}/anthropic/v1` | `client.ts:116`、`client.ts:127`、`client.ts:149` |
-| `TOOLS_BASE_URL` | `speech.ts:9` | `${API_ORIGIN}/v1/tools` | `speech.ts:24`、`speech.ts:55` |
+| `API_ORIGIN` | 常量已删；取值点 = `apiConfig.ts:381` 的 `getBaseUrl()`（读当前服务配置，`__API_ORIGIN__` 只用于新建配置的预填） | 当前生效服务的 baseUrl | `client.ts`、`apiConfig.ts:465`、`apiConfig.ts:467`、`apiConfig.ts:469` |
+| `ANTHROPIC_BASE_URL` | 常量已删；= `getBaseUrl()` + 当前 spec 的 `paths.messages` | `${getBaseUrl()}${paths.messages}` | `apiConfig.ts:467`（`getMessagesUrl()`） |
+| `TOOLS_BASE_URL` | 常量已删；`speech.ts:9` 现在是注释，不再定义它 | `${getBaseUrl()}${paths.tools}` | `apiConfig.ts:469`（`getToolsBaseUrl()`）→ `speech.ts:26`（`transcribe()`）、`speech.ts:57`（`synthesize()`） |
 
 ### 2.2 每种能力的完整 URL（以 `ORIGIN=https://api.deepseek.com` 为例）
 
