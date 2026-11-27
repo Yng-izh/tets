@@ -133,3 +133,22 @@ test('F3 变异杀手：验证失败（现场计数不符）时旧有效点不�
   await assert.rejects(quotaGuard(undefined, { sessions: 99 })(async () => {}))
   assert.deepEqual(await dumpProtection(), before)
 })
+
+test('有效引用计数：无效点的引用不计入（变异杀手）', () => {
+  assert.deepEqual(refCounts([g(1), g(2, { valid: false, dependsOn: ['g1'] })]), { g1: 0, g2: 0 })
+  assert.deepEqual(refCounts([g(1), g(2, { dependsOn: ['g1', 'g1', 'gX'] })]), { g1: 1, g2: 0 }, '重复引用只算一次，悬空引用忽略')
+})
+
+test('IDB 提交事务原子：剪枝中途失败 → 整个提交（含 committed 标记与已做的剪枝）回滚', async () => {
+  await reset()
+  await seedLive()
+  await clearGuard(); await clearGuard()
+  const before = await dumpProtection()
+  const proto = IDBObjectStore.prototype
+  const orig = proto.delete
+  proto.delete = function (...a) { if (this.name === 'objects') { throw new Error('prune boom') } return orig.apply(this, a) }
+  try { await assert.rejects(clearGuard()) } finally { proto.delete = orig }
+  const after = await dumpProtection()
+  assert.deepEqual(after.gens.filter((x) => x.state === 'committed'), before.gens, '旧代记录原样（未被剪枝，未多出 committed 新代）')
+  for (const k of Object.keys(before.objects)) { assert.equal(after.objects[k], before.objects[k], `对象 ${k} 仍在`) }
+})
