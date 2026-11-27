@@ -51,6 +51,11 @@ import {
 } from './reply.js'
 import { assembleRequest, buildMessageBody, SYSTEM_PROMPT } from './requestBody.js'
 import { STREAM_NOTICE_TIERS } from './streamNotice.js'
+import {
+  classifyFailure,
+  createStreamRetryDecider,
+  isCompletedInterruption,
+} from './pure/streamOutcome.js'
 import { composeWaitNotice, needsUpload, type WaitHint, type WaitStage } from './waitStage.js'
 import type { MergePlan, ImportMode } from './history/mergeSessions.js'
 import type { ImportSkip } from './history/toLocal.js'
@@ -1318,40 +1323,19 @@ const reuploadInvalidatedFiles = (sessionId: string, request: Request, error: un
   return true
 }
 
-/** 本轮失败后要怎么办：继续重试、按用户停止收尾、还是把原始报错展示出来 */
-export type StreamRetryDecision = 'retry' | 'aborted' | 'final'
-
 /**
- * 统一的重试口径（#105）。以前只有「附件失效补传」会重试，断网 / 5xx / 超时直接报错；
- * 现在把可自愈的失败也算进来，但都受同一个上限约束：
- * - 用户点了停止：abort 不是可重试错误，最高优先级，一次都不再发；
- * - 已经收到过内容块（含被丢弃的客户端工具调用）：重发会答两遍，不再重试；
- * - 重试次数到 STREAM_RETRY_LIMIT 就放弃，把原始报错交给界面；
- * - 可重试分类交给 isRetryableApiError（网络 / 超时 / 断流 / 限流 / 5xx）；
- * - 附件失效是 400，本身不可重试，但补传成功后可以再来一次，由 fileRecovered 兜住。
+ * 重试判定的纯逻辑在 pure/streamOutcome.ts；这里只把「上限」与「可重试分类」注入进去，
+ * 对外仍是原来的 decideStreamRetry({ error, attempt, receivedContent, aborted, fileRecovered })。
+ * （isRetryableApiError 经 errors.ts → client.ts 依赖 Capacitor / i18n，不能让 pure/ 直接引用。）
  */
-export const decideStreamRetry = ({
-  error,
-  attempt,
-  receivedContent,
-  aborted,
-  fileRecovered,
-}: {
-  error: unknown
-  /** 已经重试过几次（首次请求为 0） */
-  attempt: number
-  receivedContent: boolean
-  aborted: boolean
-  fileRecovered: boolean
-}): StreamRetryDecision => {
-  if (aborted) {
-    return 'aborted'
-  }
-  if (receivedContent || attempt >= STREAM_RETRY_LIMIT) {
-    return 'final'
-  }
-  return isRetryableApiError(error) || fileRecovered ? 'retry' : 'final'
-}
+export type { StreamRetryDecision } from './pure/streamOutcome.js'
+export const decideStreamRetry = createStreamRetryDecider({
+  limit: STREAM_RETRY_LIMIT,
+  isRetryable: isRetryableApiError,
+})
+
+/** ApiError 的类型守卫：classifyFailure 只认结构，instanceof 留在 store 这一侧 */
+const isApiError = (error: unknown): error is ApiError => error instanceof ApiError
 
 /** 重传前的退避等待；停止生成时立即返回，由调用方按已停止收尾 */
 const waitForRetry = (attempt: number, signal: AbortSignal) =>
@@ -1634,20 +1618,13 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           })
           break
         }
-        // 上下文超长（#122）：和普通失败分开，界面换成能照着做的固定文案，上游原文只进日志
-        const condition = classifyApiError(error)
-        const notice =
-          condition === 'contextLimit'
-            ? { key: 'replyContextLimit' as const }
-            : condition === 'insufficientBalance'
-              ? // 额度不足（#299）：界面文案固定（不认上游英文原文），日志也能看出「用户看到了什么」
-                { key: 'replyInsufficientBalance' as const }
-              : error instanceof ApiError && error.status === 401
-                ? // 401（#303 问题 3）：上游说 Key 无效，界面就说同一件事，并把自动探测一起停掉
-                  { key: 'apiKeyRejected' as const }
-                : error instanceof ApiError
-                  ? error.localMessage
-                  : undefined
+        // 条件分类 + 界面固定文案 + 落盘的 error 载荷，口径见 pure/streamOutcome.ts
+        const { condition, notice, replyError } = classifyFailure(error, {
+          apiKey: getApiKey(),
+          classifyApiError,
+          classifyKeyFailure,
+          isApiError,
+        })
         // 失败必录：请求阶段、HTTP 状态、耗时、错误原文一次记全
         const failedTiming = meter.snapshot()
         const apiFailure = error instanceof ApiError ? error : null
@@ -1740,40 +1717,11 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           }
           continue
         }
-        if (error instanceof ApiError && error.kind === 'interrupted' && reply.stopReason) {
+        if (isCompletedInterruption(error, reply.stopReason, isApiError)) {
           // 已收到 message_delta 的结束原因，只是缺了结尾的 message_stop
           reply = settleReply(reply, 'done', Date.now())
-        } else if (error instanceof ApiError) {
-          reply = settleReply(reply, 'error', Date.now(), {
-            kind: error.kind,
-            message: error.message,
-            status: error.status,
-            // 上游 code 一并存下来：刷新 / 换设备后仍能认出「额度不足」（#299）
-            ...(error.upstreamCode ? { upstreamCode: error.upstreamCode } : {}),
-            // 客户端错误码（#434）：`upstream_returned_html` 这个结论只有请求层知道，
-            // 不落盘的话重新渲染会退回「空响应」文案（改前那个 bug 的第二半）。
-            ...(error.code ? { code: error.code } : {}),
-            // 上游给的原文摘要（#434）：折叠区刷新后还要在，所以随消息落盘
-            ...(error.detail ? { detail: error.detail } : {}),
-            // Key 失效的细分（#374）：**当次**就判好，连同 Key 尾号一起存下来。
-            // 只用当前配置的 Key 判格式（请求层才知道那把 Key），历史回看没有它就跳过本地判定。
-            ...(condition === 'unauthorized'
-              ? {
-                  keyFailure: classifyKeyFailure({
-                    status: error.status,
-                    code: error.upstreamCode,
-                    message: error.message,
-                    apiKey: getApiKey() || undefined,
-                  }),
-                }
-              : {}),
-            localMessage: notice,
-          })
         } else {
-          reply = settleReply(reply, 'error', Date.now(), {
-            kind: 'protocol',
-            message: error instanceof Error ? error.message : String(error),
-          })
+          reply = settleReply(reply, 'error', Date.now(), replyError)
         }
         break
       }
