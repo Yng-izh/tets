@@ -8,8 +8,24 @@ await import('fake-indexeddb/auto')
 export const { openDB } = await import('idb')
 export const backends = await import('../../src/services/chat/protection/idbBackends.ts')
 export const { createHistoryCommitGuard } = await import('../../src/services/chat/protection/guard.ts')
-export const { createIdbSnapshotPort, readLiveCountsFrom } = await import('../../src/services/chat/protection/idbAdapter.ts')
+export const { DEVICE_SCOPE_ID, createIdbSnapshotPort, readLiveCountsFrom } = await import('../../src/services/chat/protection/idbAdapter.ts')
 export const { canonicalBytes, webCryptoSha256 } = await import('../../src/services/chat/protection/canonical.ts')
+export const { createSnapshotKeyRing } = await import('../../src/services/chat/protection/snapshotCrypto.ts')
+
+/**
+ * W9-03：默认加密端口（快照密钥环）。
+ *
+ * 为什么恢复侧需要它：W9-03 之后恢复入口先过判定，其中一道是「这一代声明的密钥版本是否已被擦除」。
+ * 没有密钥环端口 ⇒ 判定不了 ⇒ `key-ring-unreadable` **拒绝恢复**（正确行为，见
+ * `snapshotKeyManager.openHostSnapshotSecureStore` 在 Node 里抛 `unavailable`）。
+ * 所以单测必须显式注入一对端口 —— 复用 W8-00 的 `snapshot-crypto-fixture.mjs`（内存 SecureStore +
+ * node:crypto），不另造一套。整个进程只造一份：同一个 `store` 才能同时被「写快照」与「判可读性」看到。
+ */
+const cryptoFixtureModule = await import('./snapshot-crypto-fixture.mjs')
+let cryptoFixture
+export const snapshotCrypto = async () => (cryptoFixture ??= await cryptoFixtureModule.createSnapshotCryptoFixture())
+/** 与 {@link snapshotCrypto} 同一个 store 的密钥环视图（恢复判定用的只读端口）。 */
+export const snapshotKeyRing = async () => createSnapshotKeyRing((await snapshotCrypto()).store)
 
 const wipeOne = (name) =>
   new Promise((resolve) => {
