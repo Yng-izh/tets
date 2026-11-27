@@ -4,7 +4,7 @@
 // 1) 静态守卫：只允许 utils/format 与 types（type-only）两条依赖，且扫描器有负向自证；
 // 2) 行为保持：与 bad889fa 时 sessionGroups.ts 的原实现（内嵌参照）在随机输入上逐组一致，
 //    并用变异体证明这个对比能抓到边界偏移；
-// 3) 旧入口 sessionGroups.ts 仍导出 groupSessions，只负责注入默认 translate。
+// 3) 旧入口 sessionGroups.ts 仍导出 groupSessions，只负责注入默认 translate 与本地日界（W8-01 起纯层不再自己读时区）。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
@@ -33,6 +33,12 @@ const now = new Date(2026, 10, 27, 10, 0, 0).getTime()
 const at = (daysAgo) => now - daysAgo * DAY
 const s = (id, updatedAt) => ({ id, title: id, updatedAt })
 const t = (key) => `<${key}>`
+/** W8-01：日界改为注入，纯层不再 new Date；这里给的就是搬家前的本地时区口径 */
+const localStartOfDay = (atMs) => {
+  const date = new Date(atMs)
+  date.setHours(0, 0, 0, 0)
+  return date.getTime()
+}
 
 /** 去掉注释后返回非法依赖清单：模块说明符不在白名单、或出现平台/状态相关标识。 */
 const ALLOWED_SPECS = ['../../utils/format.js', './types.js']
@@ -100,20 +106,28 @@ test('行为保持：与原实现在随机输入上逐组一致（含边界天�
   const rand = lcg(20261127)
   for (let round = 0; round < 200; round++) {
     const sessions = makeSessions(rand, Math.floor(rand() * 12))
-    assert.deepEqual(groupSessionsPure(sessions, now, t), referenceGroups(sessions, now, t))
+    assert.deepEqual(
+      groupSessionsPure(sessions, now, t, localStartOfDay),
+      referenceGroups(sessions, now, t)
+    )
   }
 })
 
 test('行为保持负向自证：边界偏移的变异体必须与纯函数不一致', () => {
   const sessions = [s('a', at(7))]
-  const real = groupSessionsPure(sessions, now, t)
+  const real = groupSessionsPure(sessions, now, t, localStartOfDay)
   const mutant = referenceGroups(sessions, now, t, 8)
   assert.notDeepEqual(real, mutant)
   assert.equal(real[0].key, 'sessionHistoryTimelineLabel30days')
 })
 
 test('分组：文案经注入的 translate，月份组不翻译；空输入与 now 注入', () => {
-  const groups = groupSessionsPure([s('a', at(0)), s('b', at(1)), s('c', at(5)), s('d', at(20)), s('e', at(100))], now, t)
+  const groups = groupSessionsPure(
+    [s('a', at(0)), s('b', at(1)), s('c', at(5)), s('d', at(20)), s('e', at(100))],
+    now,
+    t,
+    localStartOfDay
+  )
   assert.deepEqual(
     groups.slice(0, 4).map((g) => [g.key, g.label]),
     [
@@ -125,15 +139,21 @@ test('分组：文案经注入的 translate，月份组不翻译；空输入与 
   )
   assert.match(groups[4].key, /^\d{4}-\d{2}$/)
   assert.equal(groups[4].label, groups[4].key)
-  assert.deepEqual(groupSessionsPure([], now, t), [])
-  assert.equal(groupSessionsPure([s('a', at(0))], now + 2 * DAY, t)[0].key, 'sessionHistoryTimelineLabel7days')
+  assert.deepEqual(groupSessionsPure([], now, t, localStartOfDay), [])
+  assert.equal(
+    groupSessionsPure([s('a', at(0))], now + 2 * DAY, t, localStartOfDay)[0].key,
+    'sessionHistoryTimelineLabel7days'
+  )
 })
 
 test('旧入口 sessionGroups.ts 仍导出 groupSessions，仅注入默认 translate', () => {
   // i18n 在 Node 下依赖浏览器环境，这里只做静态契约检查，避免把 i18n 拉进纯测试
   const legacy = readFileSync(new URL('../../src/services/chat/sessionGroups.ts', import.meta.url), 'utf8')
   assert.match(legacy, /export const groupSessions\b/)
-  assert.match(legacy, /groupSessionsPure\(sessions, now, t\)/)
+  assert.match(legacy, /groupSessionsPure\(sessions, now, t, startOfDay\)/)
   assert.match(legacy, /from '\.\/pureSessions\.js'/)
   assert.match(legacy, /= translate/)
+  assert.match(legacy, /= localStartOfDay/)
+  // 本地日界实现必须留在装配层（纯层不得出现 new Date）
+  assert.match(legacy, /new Date\(atMs\)/)
 })

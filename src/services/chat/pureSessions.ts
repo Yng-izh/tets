@@ -10,16 +10,24 @@ export type SessionGroupLabelKey =
   | 'sessionHistoryTimelineLabel7days'
   | 'sessionHistoryTimelineLabel30days'
 
-const startOfDay = (time: number) => new Date(time).setHours(0, 0, 0, 0)
+/**
+ * 日界端口：把毫秒时刻折算成它所在「本地自然日 00:00」的毫秒数。
+ *
+ * 为什么要注入：搬家前这里直接 `new Date(time).setHours(0, 0, 0, 0)`，结果取决于**运行环境的时区与
+ * 夏令时规则**（P2 审查 F3）。同一份会话数据在 UTC 机器上会被分到「昨天」——纯层的输出就不只由入参决定，
+ * 用例也没法复现。现在时区知识归装配层（`sessionGroups.ts` 的 `localStartOfDay`），纯层只做减法和分档。
+ */
+export type StartOfDayPort = (atMs: number) => number
 
 /**
  * 纯函数：分组会话（今天 / 昨天 / 7 天内 / 30 天内 / 按月）
- * 无 i18n / store 依赖；translate 与 now 由调用者注入。
+ * 无 i18n / store / 运行时时区依赖；translate、now、startOfDay 全部由调用者注入。
  */
 export const groupSessionsPure = (
   sessions: SessionSummary[],
   now: number,
-  translate: (key: SessionGroupLabelKey) => string
+  translate: (key: SessionGroupLabelKey) => string,
+  startOfDay: StartOfDayPort
 ) => {
   const groups: { key: string; label: string; sessions: SessionSummary[] }[] = []
   for (const session of sessions) {

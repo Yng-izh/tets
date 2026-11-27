@@ -311,12 +311,14 @@ test('[3] 负向自证：违规样本逐条被扫出，干净样本零命中', (
   }
 })
 
-test('[3b] pure 文件集合含 pureMessages / pureSessions / waitHintController；存量豁免只有 pureSessions 的 Date', () => {
+test('[3b] pure 文件集合含 pureMessages / pureSessions / waitHintController；存量豁免为 0（W8-01 已删 pureSessions 的 Date）', () => {
   const names = pureFiles.map(rel)
   for (const f of ['src/services/chat/pureMessages.ts', 'src/services/chat/pureSessions.ts', 'src/services/chat/waitHintController.ts']) {
     assert.ok(names.includes(f), `${f} 应在扫描集合里`)
   }
-  assert.deepEqual([...PURITY_ALLOW], [['src/services/chat/pureSessions.ts', ['global:Date']]])
+  // W8-01：日界改为注入（`StartOfDayPort`）后，pureSessions.ts 的 `Date` 豁免已删；
+  // 现在纯层一条存量豁免都不许有 —— 再长回来就说明有人又往纯文件里直接读了时钟/时区。
+  assert.deepEqual([...PURITY_ALLOW], [])
 })
 
 // review-p2-unified-rereview：R5 标识符扫描先把字符串字面量/模板文本/注释剥离，再判标识符。
