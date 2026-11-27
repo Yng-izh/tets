@@ -3,7 +3,7 @@
  * test-fast.mjs —— 「提交前 60 秒内知道自己有没有把主流程弄坏」（Issue #409）。
  *
  * 三拍，任何一拍红就停：
- *   1. `npx tsc -p tsconfig.json`     类型门（本机实测 ~1.2s）
+ *   1. `npx tsc -p tsconfig.json`     类型门（本机实测 ~1.2s）；其后 1b 架构门 `scripts/check-architecture.mjs`（~0.1s）
  *   2. L0 快速子集                     `tests/unit` 全量减去 `tests/fast-subset.json` 登记的慢文件（实测 ~38s）
  *   3. 黄金套件 `tests/run-golden.mjs` 每域 1 条主路径，真产物 + 真浏览器（实测 ~3.6s）
  *
@@ -38,12 +38,12 @@ const DIST_INDEX = path.join(STANDARD_DIST, 'index.html')
 
 const usage = (message) => {
   if (message) console.error(`${message}\n`)
-  console.error('用法：node scripts/test-fast.mjs [--list] [--json r.json] [--record] [--budget-ms 60000] [--no-budget] [--concurrency 3] [--skip-tsc] [--skip-golden]')
+  console.error('用法：node scripts/test-fast.mjs [--list] [--json r.json] [--record] [--budget-ms 60000] [--no-budget] [--concurrency 3] [--skip-tsc] [--skip-arch] [--skip-golden]')
   process.exit(2)
 }
 
 function parseArgs(argv) {
-  const opts = { list: false, json: '', budgetMs: null, enforceBudget: true, tsc: true, golden: true, concurrency: 3, record: false }
+  const opts = { list: false, json: '', budgetMs: null, enforceBudget: true, tsc: true, arch: true, golden: true, concurrency: 3, record: false }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     // pnpm 会把 `--` 原样传下来（`pnpm test:fast -- --record`），它不是参数
@@ -53,6 +53,7 @@ function parseArgs(argv) {
     if (arg === '--record') { opts.record = true; continue }
     if (arg === '--skip-tsc') { opts.tsc = false; continue }
     if (arg === '--skip-golden') { opts.golden = false; continue }
+    if (arg === '--skip-arch') { opts.arch = false; continue }
     if (!['--json', '--budget-ms', '--concurrency'].includes(arg)) usage(`未知参数：${arg}`)
     const value = argv[++i]
     if (!value || value.startsWith('--')) usage(`${arg} 需要一个值`)
@@ -88,7 +89,7 @@ async function main() {
   const goldenNames = opts.golden ? await goldenFiles() : []
 
   console.log(`L0 快速子集：${selected.length}/${all.length} 个单元文件（排除 ${exclude.size} 个慢文件，实测省 ${kb(estimatedExcludedMs(subset))}）`)
-  console.log(`门禁：tsc ${opts.tsc ? '跑' : '跳过'} / 黄金套件 ${opts.golden ? `跑 ${goldenNames.length} 条` : '跳过'}；并发 ${opts.concurrency}；预算 ${kb(budgetMs)}`)
+  console.log(`门禁：tsc ${opts.tsc ? '跑' : '跳过'} / 架构门 ${opts.arch ? '跑' : '跳过'} / 黄金套件 ${opts.golden ? `跑 ${goldenNames.length} 条` : '跳过'}；并发 ${opts.concurrency}；预算 ${kb(budgetMs)}`)
   if (missing.length > 0) console.log(`! tests/fast-subset.json 里有 ${missing.length} 个文件已经不存在（条目过期，请删掉）：${missing.join(', ')}`)
   const staleListed = (subset.exclude ?? []).filter((item) => missing.includes(item.file)).length
   if (staleListed > 0) console.log('  （过期条目不阻塞：它们本来就只是「不跑」的登记）')
@@ -110,6 +111,17 @@ async function main() {
     const result = spawnSync('npx', ['tsc', '-p', 'tsconfig.json'], { cwd: ROOT, stdio: 'inherit', env: process.env, shell: process.platform === 'win32' })
     const ms = Math.round(performance.now() - started)
     phases.push({ phase: 'tsc', status: result.status === 0 ? 'PASS' : 'FAIL', ms, files: 0 })
+    if (result.status !== 0) failed += 1
+    console.log(`   ↳ ${result.status === 0 ? 'PASS' : 'FAIL'}（${ms}ms）`)
+  }
+
+  // 架构门（03 卷 §2.2 / WP guard）：纯 Node、~0.1s，不占预算；红则与 tsc 一样直接停
+  if (opts.arch && failed === 0) {
+    const started = performance.now()
+    console.log('\n== 1b/3 架构门：node scripts/check-architecture.mjs')
+    const result = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'check-architecture.mjs')], { cwd: ROOT, stdio: 'inherit', env: process.env })
+    const ms = Math.round(performance.now() - started)
+    phases.push({ phase: 'arch', status: result.status === 0 ? 'PASS' : 'FAIL', ms, files: 0 })
     if (result.status !== 0) failed += 1
     console.log(`   ↳ ${result.status === 0 ? 'PASS' : 'FAIL'}（${ms}ms）`)
   }
