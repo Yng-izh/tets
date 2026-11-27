@@ -1,0 +1,656 @@
+/**
+ * SQLite 版会话仓储：把 `SessionRepositoryWithFiles` 合同实现在 `sqlite/schema.ts` 的表上。
+ *
+ * 与 IDB 版（`chat/db.ts`）的两处结构性差异，都是为了「08 §5.1 的 schema 不许丢数据」：
+ *
+ *  1. **`payload` 是保真的唯一真相，具名列是可查询的投影**。SQLite 的列是强形状的，
+ *     而会话/消息/块里都可能带当前版本不认识的字段（C06）。方案是把整份对象 JSON 存进 `payload`，
+ *     需要查询/约束的字段另存具名列，写入时由同一个对象派生 —— 两者只能同源，不会漂移。
+ *     读取时以 `payload` 还原对象，所以「存进去什么，读出来就是什么」，一个字节都不改。
+ *  2. **附件规范化成三张表**（`attachment_meta` / `file_objects` / `message_attachments`）。
+ *     IDB 里附件是消息对象里的数组 + 一张按 fileId 存字节的表；SQLite 里必须拆开，
+ *     否则「共用附件的引用计数」与「原件删除」只能靠遍历所有会话做（08 明确要求按引用关系清理）。
+ *
+ * 失败面一律失败关闭：读到更高 `schemaVersion` 抛 `UnsupportedSchemaVersionError`（不降级、不覆盖写），
+ * 载荷不自洽抛 `StorageIntegrityError`（不「跳过坏行继续用」，那会把损坏伪装成空数据）。
+ */
+import type { RepositoryCapabilities } from '../../../services/chat/storage/capabilities.js'
+import type { SessionRepositoryWithFiles, StoredFile } from '../../../services/chat/storage/sessionRepository.js'
+import type { Session, SessionSummary } from '../../../services/chat/types.js'
+import type { SqlParams, SqlRow, SqlValue, SqliteDriverPort, SqliteTransactionScope } from './driver.js'
+import { assertSupportedSchemaVersion, tableSchemaVersion } from './schema.js'
+
+/**
+ * SQLite 后端的能力声明。与 IDB 版逐字一致并非巧合：两者共用同一份合同套件，
+ * 行为差异必须先改能力声明（让用例按能力裁剪），而不是让某一边偷偷「不一样」。
+ * `summaryOrder: 'id-asc'` 由 `loadSessionSummaries` 的 `ORDER BY id ASC` 兑现。
+ */
+export const SQLITE_SESSION_REPOSITORY_CAPABILITIES: RepositoryCapabilities = {
+  transactions: true,
+  revision: false,
+  writeConflict: 'last-write-wins',
+  summaryOrder: 'id-asc',
+}
+
+/**
+ * 载荷不自洽（不是「查不到」）：payload 不是合法 JSON、块没有 type、附件 id 不是字符串……
+ * 这些只可能来自写坏的库或被别的东西改过的库，必须立刻停，不能当成空数据继续渲染。
+ */
+export class StorageIntegrityError extends Error {
+  constructor(detail: string) {
+    super(`存储内容不自洽：${detail}`)
+    this.name = 'StorageIntegrityError'
+  }
+}
+
+export type SqliteSessionRepositoryOptions = {
+  /** 原件摘要算法（默认 WebCrypto SHA-256）。注入是为了让用例能断言「摘要参与了写入」。 */
+  readonly hasher?: (bytes: Uint8Array) => Promise<string>
+  /** 写入 `file_objects.created_at` 用的时钟（默认 `Date.now`）。 */
+  readonly now?: () => number
+}
+
+export type SqliteSessionRepository = SessionRepositoryWithFiles
+
+/** 默认摘要：WebCrypto SHA-256 → 64 位小写 hex（与 `file_objects.sha256` 的 `length = 64` 约束对齐）。 */
+const sha256Hex = async (bytes: Uint8Array): Promise<string> => {
+  const subtle = globalThis.crypto.subtle
+  // 复制一份独立 buffer：不把调用方可能复用的视图内存借给 digest。
+  const digest = await subtle.digest('SHA-256', new Uint8Array(bytes).buffer)
+  let hex = ''
+  for (const byte of new Uint8Array(digest)) {
+    hex += byte.toString(16).padStart(2, '0')
+  }
+  return hex
+}
+
+const describeSqlValue = (value: SqlValue | undefined): string => {
+  if (value === undefined) {
+    return 'undefined（列不存在）'
+  }
+  if (value === null) {
+    return 'NULL'
+  }
+  if (typeof value === 'number') {
+    return `number(${value})`
+  }
+  if (typeof value === 'string') {
+    return `text(${value.length} 字)`
+  }
+  return `blob(${value.byteLength}B)`
+}
+
+const asText = (value: SqlValue | undefined, what: string): string => {
+  if (typeof value !== 'string') {
+    throw new StorageIntegrityError(`${what} 期望 TEXT，实际 ${describeSqlValue(value)}`)
+  }
+  return value
+}
+
+const asInteger = (value: SqlValue | undefined, what: string): number => {
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    throw new StorageIntegrityError(`${what} 期望 INTEGER，实际 ${describeSqlValue(value)}`)
+  }
+  return value
+}
+
+const asObject = (value: unknown, what: string): Record<string, unknown> => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new StorageIntegrityError(`${what} 不是对象`)
+  }
+  return value as Record<string, unknown>
+}
+
+const parseJsonObject = (text: string, what: string): Record<string, unknown> => {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new StorageIntegrityError(`${what} 不是合法 JSON`)
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new StorageIntegrityError(`${what} 不是 JSON 对象`)
+  }
+  return parsed as Record<string, unknown>
+}
+
+const jsonText = (value: unknown): string => JSON.stringify(value)
+
+/**
+ * 消息的代理主键：`session_id + \u001f + id`。
+ * 为什么不用裸 id：消息 id 只保证会话内唯一（三个会话共用 id 'u' 在真实数据与合同 fixture 里都出现）。
+ * 为什么不用复合主键：`parent_key` 的 `ON DELETE SET NULL` 会把复合外键的**每一列**都置空，
+ * 连 NOT NULL 的 session_id 一起抹掉 —— 单列代理键让父子外键只碰 parent_key 一列。
+ */
+const MESSAGE_KEY_SEPARATOR = '\u001f'
+const messageKeyOf = (sessionId: string, messageId: string): string => `${sessionId}${MESSAGE_KEY_SEPARATOR}${messageId}`
+
+/**
+ * 消息里被拆表保存的字段：助手消息的 `blocks`、用户消息的 `files`。
+ * 只按 role 拆自己那个字段 —— 若某天某种消息带了另一个字段，它会留在 payload 里原样往返，不会被这里吃掉。
+ */
+const splitFieldOfRole = (role: unknown): 'blocks' | 'files' | null => {
+  if (role === 'assistant') {
+    return 'blocks'
+  }
+  if (role === 'user') {
+    return 'files'
+  }
+  return null
+}
+
+export const createSqliteSessionRepository = (
+  driver: SqliteDriverPort,
+  options: SqliteSessionRepositoryOptions = {},
+): SqliteSessionRepository => {
+  const hasher = options.hasher ?? sha256Hex
+  const now = options.now ?? Date.now
+  const sessionsVersion = tableSchemaVersion('sessions')
+  const messagesVersion = tableSchemaVersion('messages')
+  const blocksVersion = tableSchemaVersion('message_blocks')
+  const attachmentsVersion = tableSchemaVersion('attachment_meta')
+
+  // 只读查询也走端口（真机上 SELECT 同样是连接上的语句）；写操作一律在事务里。
+  const readScope: SqliteTransactionScope = driver
+
+  const all = async (scope: SqliteTransactionScope, sql: string, params: SqlParams = []): Promise<SqlRow[]> => {
+    const statement = await scope.prepare(sql)
+    return await statement.all(params)
+  }
+  const get = async (scope: SqliteTransactionScope, sql: string, params: SqlParams = []): Promise<SqlRow | undefined> => {
+    const statement = await scope.prepare(sql)
+    return await statement.get(params)
+  }
+  const run = async (scope: SqliteTransactionScope, sql: string, params: SqlParams = []): Promise<void> => {
+    const statement = await scope.prepare(sql)
+    await statement.run(params)
+  }
+
+  const loadBlocks = async (scope: SqliteTransactionScope, messageKey: string): Promise<unknown[]> => {
+    const rows = await all(
+      scope,
+      'SELECT payload, schema_version FROM message_blocks WHERE message_key = ? ORDER BY ordinal ASC',
+      [messageKey],
+    )
+    return rows.map((row) => {
+      assertSupportedSchemaVersion('message_blocks', asInteger(row.schema_version, 'message_blocks.schema_version'))
+      return parseJsonObject(asText(row.payload, 'message_blocks.payload'), `消息 ${messageKey} 的块`)
+    })
+  }
+
+  const loadFiles = async (scope: SqliteTransactionScope, messageKey: string): Promise<unknown[]> => {
+    const refs = await all(
+      scope,
+      'SELECT attachment_id FROM message_attachments WHERE message_key = ? ORDER BY ordinal ASC',
+      [messageKey],
+    )
+    const files: unknown[] = []
+    for (const ref of refs) {
+      const attachmentId = asText(ref.attachment_id, 'message_attachments.attachment_id')
+      const meta = await get(scope, 'SELECT payload, schema_version FROM attachment_meta WHERE id = ?', [attachmentId])
+      if (meta === undefined) {
+        throw new StorageIntegrityError(`消息 ${messageKey} 引用的附件 ${attachmentId} 没有元数据行`)
+      }
+      assertSupportedSchemaVersion('attachment_meta', asInteger(meta.schema_version, 'attachment_meta.schema_version'))
+      files.push(parseJsonObject(asText(meta.payload, 'attachment_meta.payload'), `附件 ${attachmentId}`))
+    }
+    return files
+  }
+
+  const hydrateSession = async (
+    scope: SqliteTransactionScope,
+    envelope: Record<string, unknown>,
+    sessionId: string,
+  ): Promise<Session> => {
+    const rows = await all(
+      scope,
+      'SELECT id, schema_version, payload FROM messages WHERE session_id = ? ORDER BY ordinal ASC',
+      [sessionId],
+    )
+    const messages: unknown[] = []
+    for (const row of rows) {
+      assertSupportedSchemaVersion('messages', asInteger(row.schema_version, 'messages.schema_version'))
+      const messageId = asText(row.id, 'messages.id')
+      const messageKey = messageKeyOf(sessionId, messageId)
+      const message = parseJsonObject(asText(row.payload, 'messages.payload'), `消息 ${messageId}`)
+      // 拆出去的那个字段按 ordinal 顺序补回原位（键序不影响 deepEqual 与渲染）。
+      const splitField = splitFieldOfRole(message.role)
+      if (splitField === 'blocks') {
+        message.blocks = await loadBlocks(scope, messageKey)
+      } else if (splitField === 'files') {
+        message.files = await loadFiles(scope, messageKey)
+      }
+      messages.push(message)
+    }
+    return { ...envelope, messages } as Session
+  }
+
+  const loadSession = async (id: string): Promise<Session | undefined> => {
+    const row = await get(readScope, 'SELECT schema_version, payload FROM sessions WHERE id = ?', [id])
+    if (row === undefined) {
+      return undefined
+    }
+    assertSupportedSchemaVersion('sessions', asInteger(row.schema_version, 'sessions.schema_version'))
+    const envelope = parseJsonObject(asText(row.payload, 'sessions.payload'), `会话 ${id}`)
+    return await hydrateSession(readScope, envelope, id)
+  }
+
+  const loadSessionSummaries = async (): Promise<SessionSummary[]> => {
+    // `ORDER BY id ASC` 是能力声明 summaryOrder='id-asc' 的兑现点（合同用例逐字比对顺序）。
+    const rows = await all(
+      readScope,
+      'SELECT id, title, created_at, updated_at, pinned_at, schema_version FROM sessions ORDER BY id ASC',
+    )
+    return rows.map((row) => {
+      assertSupportedSchemaVersion('sessions', asInteger(row.schema_version, 'sessions.schema_version'))
+      const summary: SessionSummary = {
+        id: asText(row.id, 'sessions.id'),
+        title: asText(row.title, 'sessions.title'),
+        createdAt: asInteger(row.created_at, 'sessions.created_at'),
+        updatedAt: asInteger(row.updated_at, 'sessions.updated_at'),
+      }
+      // 未置顶时**不能**留 `pinnedAt: undefined` 键：列表 UI 用 `'pinnedAt' in summary` 判断。
+      if (row.pinned_at !== null && row.pinned_at !== undefined) {
+        return { ...summary, pinnedAt: asInteger(row.pinned_at, 'sessions.pinned_at') }
+      }
+      return summary
+    })
+  }
+
+  type FilePayload = { readonly bytes: Uint8Array; readonly mimeType: string }
+
+  /**
+   * 序列化原件字节。`blob.arrayBuffer()` 可能失败（不可序列化对象、失效 Blob），
+   * 所以这一步在**任何写入之前**完成：失败时库里一个字节都没动（合同 SAVE-ATOMIC）。
+   */
+  const readProvidedFiles = async (files: readonly StoredFile[]): Promise<Map<string, FilePayload>> => {
+    const prepared = new Map<string, FilePayload>()
+    for (const file of files) {
+      const { id, blob } = file
+      if (typeof id !== 'string' || id.length === 0) {
+        throw new StorageIntegrityError(`附件缺少 id（收到 ${String(id)}）`)
+      }
+      if (!(blob instanceof Blob)) {
+        throw new StorageIntegrityError(`附件 ${id} 的 blob 不是 Blob（收到 ${typeof blob}）`)
+      }
+      if (prepared.has(id)) {
+        continue
+      }
+      prepared.set(id, { bytes: new Uint8Array(await blob.arrayBuffer()), mimeType: blob.type })
+    }
+    return prepared
+  }
+
+  const writeSessionsRow = async (
+    scope: SqliteTransactionScope,
+    sessionId: string,
+    envelope: Record<string, unknown>,
+    messageCount: number,
+  ): Promise<void> => {
+    const title = asText(envelope.title as SqlValue | undefined, 'sessions.title')
+    const createdAt = asInteger(envelope.createdAt as SqlValue | undefined, 'sessions.createdAt')
+    const updatedAt = asInteger(envelope.updatedAt as SqlValue | undefined, 'sessions.updatedAt')
+    const pinnedAt = envelope.pinnedAt
+    const rootMessageId = envelope.rootMessageId
+    // `INSERT OR REPLACE`：整会话覆盖写（能力声明 writeConflict='last-write-wins'）。
+    // REPLACE 先删旧行，外键级联把旧消息/块/引用一起带走 —— 这正是「不留残余旧消息」的保证。
+    await run(
+      scope,
+      `INSERT OR REPLACE INTO sessions
+        (id, title, created_at, updated_at, pinned_at, root_message_id, message_count, schema_version, payload)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        sessionId,
+        title,
+        createdAt,
+        updatedAt,
+        typeof pinnedAt === 'number' ? pinnedAt : null,
+        typeof rootMessageId === 'string' ? rootMessageId : null,
+        messageCount,
+        sessionsVersion,
+        jsonText(envelope),
+      ],
+    )
+  }
+
+  const writeAttachmentMeta = async (
+    scope: SqliteTransactionScope,
+    attachmentId: string,
+    attachment: Record<string, unknown>,
+  ): Promise<void> => {
+    const name = typeof attachment.name === 'string' ? attachment.name : ''
+    const size = typeof attachment.size === 'number' && attachment.size >= 0 ? attachment.size : 0
+    const isImage = attachment.isImage === true ? 1 : 0
+    const mimeType = typeof attachment.mimeType === 'string' ? attachment.mimeType : ''
+    const serverId = typeof attachment.serverId === 'string' ? attachment.serverId : null
+    const payload = jsonText(attachment)
+    // 不能 `INSERT OR REPLACE`：别的会话可能正引用这行，REPLACE 先删行会撞上
+    // `message_attachments.attachment_id ON DELETE RESTRICT`。先查再 UPDATE 才是安全写法。
+    const existing = await get(scope, 'SELECT id FROM attachment_meta WHERE id = ?', [attachmentId])
+    if (existing === undefined) {
+      await run(
+        scope,
+        `INSERT INTO attachment_meta (id, name, size, is_image, mime_type, server_id, schema_version, payload)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [attachmentId, name, size, isImage, mimeType, serverId, attachmentsVersion, payload],
+      )
+      return
+    }
+    await run(
+      scope,
+      `UPDATE attachment_meta
+          SET name = ?, size = ?, is_image = ?, mime_type = ?, server_id = ?, schema_version = ?, payload = ?
+        WHERE id = ?`,
+      [name, size, isImage, mimeType, serverId, attachmentsVersion, payload, attachmentId],
+    )
+  }
+
+  const writeFileObject = async (
+    scope: SqliteTransactionScope,
+    attachmentId: string,
+    payload: FilePayload,
+  ): Promise<void> => {
+    const bytes = payload.bytes
+    const mimeType = payload.mimeType
+    const sha256 = await hasher(bytes)
+    if (sha256.length !== 64) {
+      throw new StorageIntegrityError(`附件 ${attachmentId} 的 sha256 长度 ${sha256.length}，期望 64`)
+    }
+    const createdAt = now()
+    const existing = await get(scope, 'SELECT attachment_id FROM file_objects WHERE attachment_id = ?', [attachmentId])
+    if (existing === undefined) {
+      await run(
+        scope,
+        `INSERT INTO file_objects (attachment_id, sha256, byte_length, mime_type, bytes, created_at)
+          VALUES (?, ?, ?, ?, ?, ?)`,
+        [attachmentId, sha256, bytes.byteLength, mimeType, bytes, createdAt],
+      )
+      return
+    }
+    await run(
+      scope,
+      `UPDATE file_objects
+          SET sha256 = ?, byte_length = ?, mime_type = ?, bytes = ?, created_at = ?
+        WHERE attachment_id = ?`,
+      [sha256, bytes.byteLength, mimeType, bytes, createdAt, attachmentId],
+    )
+  }
+
+  const writeMessage = async (
+    scope: SqliteTransactionScope,
+    sessionId: string,
+    ordinal: number,
+    message: Record<string, unknown>,
+    referenced: Map<string, Record<string, unknown>>,
+  ): Promise<void> => {
+    const id = asText(message.id as SqlValue | undefined, `第 ${ordinal} 条消息 id`)
+    const role = message.role
+    if (role !== 'user' && role !== 'assistant') {
+      throw new StorageIntegrityError(`消息 ${id} 的 role=${String(role)}，只支持 user / assistant`)
+    }
+    const messageKey = messageKeyOf(sessionId, id)
+    const createdAt = asInteger(message.createdAt as SqlValue | undefined, `消息 ${id} 的 createdAt`)
+    // 父消息一定在同一会话内：parent_key 用同一个 session_id 前缀拼出来。
+    const parentKey = typeof message.parentId === 'string' ? messageKeyOf(sessionId, message.parentId) : null
+    const selectedChildId = typeof message.selectedChildId === 'string' ? message.selectedChildId : null
+
+    let content: string | null = null
+    let status: string | null = null
+    let blocks: unknown[] = []
+    if (role === 'user') {
+      content = asText(message.content as SqlValue | undefined, `消息 ${id} 的 content`)
+    } else {
+      status = asText(message.status as SqlValue | undefined, `消息 ${id} 的 status`)
+      if (!Array.isArray(message.blocks)) {
+        throw new StorageIntegrityError(`助手消息 ${id} 缺少 blocks 数组`)
+      }
+      blocks = message.blocks
+    }
+
+    // 拆出去的字段不进 payload（它单独成表）；其余字段一个不动地留在 payload 里。
+    const splitField = splitFieldOfRole(role)
+    const rest: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(message)) {
+      if (key !== splitField) {
+        rest[key] = value
+      }
+    }
+
+    await run(
+      scope,
+      `INSERT INTO messages
+        (message_key, id, session_id, ordinal, role, parent_key, selected_child_id, created_at, content, status, blocks_count, schema_version, payload)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        messageKey,
+        id,
+        sessionId,
+        ordinal,
+        role,
+        parentKey,
+        selectedChildId,
+        createdAt,
+        content,
+        status,
+        blocks.length,
+        messagesVersion,
+        jsonText(rest),
+      ],
+    )
+
+    for (let blockOrdinal = 0; blockOrdinal < blocks.length; blockOrdinal += 1) {
+      const block = asObject(blocks[blockOrdinal], `消息 ${id} 的第 ${blockOrdinal} 个内容块`)
+      // 块类型**不设枚举**：未知块（opaque / 未来新增类型）照样入库，这是「不静默丢失」的落点。
+      const kind = asText(block.type as SqlValue | undefined, `消息 ${id} 第 ${blockOrdinal} 个块的 type`)
+      await run(
+        scope,
+        'INSERT INTO message_blocks (message_key, ordinal, kind, schema_version, payload) VALUES (?, ?, ?, ?, ?)',
+        [messageKey, blockOrdinal, kind, blocksVersion, jsonText(block)],
+      )
+    }
+
+    if (role !== 'user') {
+      return
+    }
+    if (!Array.isArray(message.files)) {
+      throw new StorageIntegrityError(`用户消息 ${id} 缺少 files 数组`)
+    }
+    const files = message.files
+    for (let fileOrdinal = 0; fileOrdinal < files.length; fileOrdinal += 1) {
+      const attachment = asObject(files[fileOrdinal], `消息 ${id} 的第 ${fileOrdinal} 个附件`)
+      const attachmentId = asText(attachment.id as SqlValue | undefined, `消息 ${id} 第 ${fileOrdinal} 个附件 id`)
+      const previous = referenced.get(attachmentId)
+      if (previous === undefined) {
+        referenced.set(attachmentId, attachment)
+        // 元数据必须先落库：`message_attachments.attachment_id` 有外键指向它（外键是立即校验的）。
+        await writeAttachmentMeta(scope, attachmentId, attachment)
+      } else if (jsonText(previous) !== jsonText(attachment)) {
+        // 同一 id 在一次保存里出现两份不同元数据：无法判断以哪份为准，拒绝（不猜）。
+        throw new StorageIntegrityError(`附件 ${attachmentId} 在同一次保存里出现了不一致的元数据`)
+      }
+      await run(
+        scope,
+        'INSERT INTO message_attachments (session_id, message_key, ordinal, attachment_id) VALUES (?, ?, ?, ?)',
+        [sessionId, messageKey, fileOrdinal, attachmentId],
+      )
+    }
+  }
+
+  const collectReferencedIds = async (scope: SqliteTransactionScope, sessionId: string): Promise<Set<string>> => {
+    // 不用 DISTINCT：替身的 SQL 子集没有它，去重在 JS 里做（语义一样，且不扩大 SQL 支持面）。
+    const rows = await all(scope, 'SELECT attachment_id FROM message_attachments WHERE session_id = ?', [sessionId])
+    const ids = new Set<string>()
+    for (const row of rows) {
+      ids.add(asText(row.attachment_id, 'message_attachments.attachment_id'))
+    }
+    return ids
+  }
+
+  /**
+   * 清理「这次保存之后已经没人引用」的附件元数据（原件随 `ON DELETE CASCADE` 一起走）。
+   * 判定必须跨会话：共用附件只要还有一个引用就不能删。
+   * 合同的 `KD-FILE-ORPHAN-ON-REPLACE` / `DELETE-FILE-CLEANUP` 都在钉这条。
+   */
+  const dropUnreferencedAttachments = async (
+    scope: SqliteTransactionScope,
+    candidates: ReadonlySet<string>,
+    stillReferenced: ReadonlySet<string>,
+  ): Promise<void> => {
+    for (const attachmentId of candidates) {
+      if (stillReferenced.has(attachmentId)) {
+        continue
+      }
+      const other = await get(
+        scope,
+        'SELECT attachment_id FROM message_attachments WHERE attachment_id = ? LIMIT 1',
+        [attachmentId],
+      )
+      if (other !== undefined) {
+        continue
+      }
+      await run(scope, 'DELETE FROM attachment_meta WHERE id = ?', [attachmentId])
+    }
+  }
+
+  const saveSession = async (session: Session, files: readonly StoredFile[] = []): Promise<void> => {
+    const raw = session as unknown as Record<string, unknown>
+    const sessionId = asText(raw.id as SqlValue | undefined, 'sessions.id')
+    if (sessionId.length === 0) {
+      throw new StorageIntegrityError('会话 id 不能为空')
+    }
+    const rawMessages = raw.messages
+    if (!Array.isArray(rawMessages)) {
+      throw new StorageIntegrityError(`会话 ${sessionId} 的 messages 不是数组`)
+    }
+    const envelope: Record<string, unknown> = { ...raw }
+    delete envelope.messages
+
+    // 事务在这里同步开（`driver.transaction` 在调用瞬间就拿到串行队列的位次），
+    // 这样「谁先发起谁先写」是可复现的（合同 LWW-* 系列就是钉这个顺序）。
+    await driver.transaction(async (scope) => {
+      const provided = await readProvidedFiles(files)
+
+      const existing = await get(scope, 'SELECT schema_version FROM sessions WHERE id = ?', [sessionId])
+      if (existing !== undefined) {
+        // 库里那份是更高版本写的：拒绝覆盖（否则会把新版本数据静默改写成旧语义）。
+        assertSupportedSchemaVersion('sessions', asInteger(existing.schema_version, 'sessions.schema_version'))
+      }
+      const previousRefs = await collectReferencedIds(scope, sessionId)
+      const referenced = new Map<string, Record<string, unknown>>()
+
+      await writeSessionsRow(scope, sessionId, envelope, rawMessages.length)
+      for (let ordinal = 0; ordinal < rawMessages.length; ordinal += 1) {
+        const message = asObject(rawMessages[ordinal], `会话 ${sessionId} 的第 ${ordinal} 条消息`)
+        await writeMessage(scope, sessionId, ordinal, message, referenced)
+      }
+
+      // 元数据在写引用时已经落库（见 writeMessage）；这里只补原件字节。
+      for (const attachmentId of referenced.keys()) {
+        const payload = provided.get(attachmentId)
+        if (payload !== undefined) {
+          await writeFileObject(scope, attachmentId, payload)
+        }
+      }
+      // 传了字节、但会话里没有引用它的附件：`file_objects` 的外键要求元数据行先存在，
+      // 而没有元数据的原件本身也读不出来（`loadFile` 只认 attachment_id）。
+      // 静默丢字节比报错更危险 —— 直接拒绝，让调用方先写会话再补字节。
+      for (const attachmentId of provided.keys()) {
+        if (referenced.has(attachmentId)) {
+          continue
+        }
+        const meta = await get(scope, 'SELECT id FROM attachment_meta WHERE id = ?', [attachmentId])
+        if (meta === undefined) {
+          throw new StorageIntegrityError(
+            `附件 ${attachmentId} 传了字节但会话里没有引用它，且库里没有元数据行（无法建立 file_objects 外键）`,
+          )
+        }
+        const payload = provided.get(attachmentId)
+        if (payload !== undefined) {
+          await writeFileObject(scope, attachmentId, payload)
+        }
+      }
+
+      await dropUnreferencedAttachments(scope, previousRefs, new Set(referenced.keys()))
+    })
+  }
+
+  /**
+   * pin / rename 只动 `sessions` 一行，但**必须同时改 `payload`**：
+   * payload 才是读出来给调用方的那份真相，只改列会让 `loadSession` 把旧标题/旧置顶读回来。
+   */
+  const mutateEnvelope = async (
+    scope: SqliteTransactionScope,
+    sessionId: string,
+    mutate: (envelope: Record<string, unknown>) => void,
+  ): Promise<void> => {
+    const row = await get(scope, 'SELECT schema_version, payload FROM sessions WHERE id = ?', [sessionId])
+    if (row === undefined) {
+      // pin/rename 不存在的会话：静默忽略（合同 PIN-MISSING / RENAME-MISSING；不凭空造行）。
+      return
+    }
+    assertSupportedSchemaVersion('sessions', asInteger(row.schema_version, 'sessions.schema_version'))
+    const envelope = parseJsonObject(asText(row.payload, 'sessions.payload'), `会话 ${sessionId}`)
+    mutate(envelope)
+    const title = asText(envelope.title as SqlValue | undefined, 'sessions.title')
+    const pinnedAt = envelope.pinnedAt
+    await run(scope, 'UPDATE sessions SET payload = ?, title = ?, pinned_at = ? WHERE id = ?', [
+      jsonText(envelope),
+      title,
+      typeof pinnedAt === 'number' ? pinnedAt : null,
+      sessionId,
+    ])
+  }
+
+  const pinSession = async (id: string, pinnedAt: number | undefined): Promise<void> => {
+    await driver.transaction(async (scope) => {
+      await mutateEnvelope(scope, id, (envelope) => {
+        if (pinnedAt === undefined) {
+          delete envelope.pinnedAt
+          return
+        }
+        envelope.pinnedAt = pinnedAt
+      })
+    })
+  }
+
+  const renameSession = async (id: string, title: string): Promise<void> => {
+    await driver.transaction(async (scope) => {
+      await mutateEnvelope(scope, id, (envelope) => {
+        // 合同 RENAME 明确「updatedAt 不刷新」：只改标题，其余字段一个都不动。
+        envelope.title = title
+      })
+    })
+  }
+
+  const deleteSession = async (sessionId: string): Promise<void> => {
+    await driver.transaction(async (scope) => {
+      const previousRefs = await collectReferencedIds(scope, sessionId)
+      // 删会话行 → 外键级联清消息/块/引用（依赖 `PRAGMA foreign_keys = ON`，见 schema.ts 第一条语句）。
+      await run(scope, 'DELETE FROM sessions WHERE id = ?', [sessionId])
+      await dropUnreferencedAttachments(scope, previousRefs, new Set())
+    })
+  }
+
+  const loadFile = async (id: string): Promise<Blob | undefined> => {
+    const row = await get(readScope, 'SELECT bytes, mime_type FROM file_objects WHERE attachment_id = ?', [id])
+    if (row === undefined) {
+      return undefined
+    }
+    const bytes = row.bytes
+    if (!(bytes instanceof Uint8Array)) {
+      throw new StorageIntegrityError(`附件 ${id} 的原件不是 BLOB（${describeSqlValue(bytes)}）`)
+    }
+    // 每次返回新 Blob + 新视图：调用方动自己手里那份不能影响库里的字节（合同 ISOLATION）。
+    return new Blob([Uint8Array.from(bytes)], { type: asText(row.mime_type, 'file_objects.mime_type') })
+  }
+
+  return {
+    loadSessionSummaries,
+    loadSession,
+    saveSession,
+    pinSession,
+    renameSession,
+    deleteSession,
+    loadFile,
+  }
+}
