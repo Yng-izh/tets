@@ -130,7 +130,7 @@ const refsInFirstColumn = (lines) => {
     for (; j < lines.length && lines[j].startsWith('|'); j += 1) {
       if (historical) continue
       const cell = plain(cells(lines[j])[0])
-      for (const m of cell.matchAll(/([A-Za-z0-9_@./-]+.(?:css|ts|tsx|html)):([d,s]+)/g)) {
+      for (const m of cell.matchAll(/([A-Za-z0-9_@./-]+\.(?:css|ts|tsx|html)):([\d,\s]+)/g)) {
         for (const line of m[2].split(',').map((s) => s.trim()).filter(Boolean)) {
           refs.push(`${m[1]}:${line}`)
         }
