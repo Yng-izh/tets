@@ -107,3 +107,6 @@ export const markAnnouncementRead = async (
 }
 
 export * from './types.js'
+// 强制阅读门禁（5 秒）与缓存/刷新策略（1h TTL + 页面重新可见）：都是纯状态机 / 纯函数，时钟注入。
+export * from './readGate.js'
+export * from './cachePolicy.js'
