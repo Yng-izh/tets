@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { corruptLive, dumpLive, dumpProtection, openDB, reset, seedLive } from '../helpers/p3f-env.mjs'
-import { restoreWith, takeSnapshot, withDeps } from '../helpers/p3f-restore-env.mjs'
+import { restoreWith, takeLegacySnapshot, takeSnapshot, withDeps } from '../helpers/p3f-restore-env.mjs'
 
 const list = () => withDeps((d, m) => m.listSnapshots({ catalog: d.catalog, hash: d.hash }))
 
@@ -66,9 +66,7 @@ test('listSnapshots：元信息（时间/操作名/会话数/对象数/missing �
   await seedLive()
   await takeSnapshot('import-overwrite')
   const [snap] = await list()
-  assert.equal(snap.operation, 'unknown', '现有 guard 的 capture 不落盘操作名：未标注即 unknown，不伪造')
-  await withDeps((d) => d.catalog.setOperation(snap.snapshotId, 'import-overwrite'))
-  assert.equal((await list())[0].operation, 'import-overwrite')
+  assert.equal(snap.operation, 'import-overwrite', '操作名随快照落盘')
   assert.equal(snap.sessions, 3)
   assert.equal(snap.files, 2)
   assert.equal(snap.objects, 5)
@@ -86,6 +84,16 @@ test('listSnapshots：元信息（时间/操作名/会话数/对象数/missing �
   assert.deepEqual((await dumpProtection()).gens.length, 1)
 })
 
+test('旧 guard 产生的快照没有操作名：显示 unknown，可事后标注，不伪造', async () => {
+  await reset()
+  await seedLive()
+  await takeLegacySnapshot('import-overwrite')
+  const [snap] = await list()
+  assert.equal(snap.operation, 'unknown')
+  await withDeps((d) => d.catalog.setOperation(snap.snapshotId, 'import-overwrite'))
+  assert.equal((await list())[0].operation, 'import-overwrite')
+})
+
 test('previewRestore：只读；给出与现场的差异；对象 sha 全部核对', async () => {
   await reset()
   await seedLive()
@@ -96,7 +104,7 @@ test('previewRestore：只读；给出与现场的差异；对象 sha 全部核�
   const protBefore = await dumpProtection()
   const p = await withDeps((d, m) => m.previewRestore(snap.snapshotId, { catalog: d.catalog, hash: d.hash, live: d.live }))
   assert.equal(p.checkedObjects, 5)
-  assert.deepEqual(p.counts, { sessions: 3, files: 2, missing: 1, messages: 3 })
+  assert.deepEqual(p.counts, { sessions: 3, files: 2, missing: 1, messages: 2 })
   assert.deepEqual(p.diff.sessions, { added: 3, removed: 1, changed: 0, same: 0 })
   assert.deepEqual(p.diff.files, { added: 2, removed: 0, changed: 0, same: 0 })
   assert.deepEqual(await dumpLive(), liveBefore, '预览不写现场')

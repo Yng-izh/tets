@@ -5,8 +5,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { dumpProtection, reset, seedLive } from '../helpers/p3f-env.mjs'
-import { retentionGuard, withDeps } from '../helpers/p3f-restore-env.mjs'
+import { dumpProtection, guardFor, reset, seedLive } from '../helpers/p3f-env.mjs'
+import { loadRestore, retentionGuard, withDeps } from '../helpers/p3f-restore-env.mjs'
 
 const { planRetention, refCounts } = await import('../../src/services/chat/protection/restoreRetention.ts')
 
@@ -91,4 +91,45 @@ test('IDB：未保护时 D6 行为不变（3 次破坏性操作后只剩 2 代�
   const { gens, objects } = await dumpProtection()
   assert.deepEqual(gens.map((x) => x.generation), [2, 3])
   assert.equal(Object.keys(objects).length, 2 * 5)
+})
+
+const quotaGuard = (quotaBytes, liveOver) => guardFor('clear-history', {
+  open: async () => {
+    const m = await loadRestore()
+    const b = await m.openRetentionGuardBackends({ quotaBytes })
+    return liveOver ? { ...b, readLiveCounts: async () => ({ ...(await b.readLiveCounts()), ...liveOver }) } : b
+  },
+})
+
+test('IDB 配额：超限且无可淘汰点 → 新代不提交、旧点原样、破坏性操作不执行（失败关闭）', async () => {
+  await reset()
+  await seedLive()
+  await clearGuard() // gen1（完整副本，约 70KB 附件）
+  const before = await dumpProtection()
+  let ran = false
+  await assert.rejects(quotaGuard(1)(async () => { ran = true }), (e) => e.name === 'QuotaExceededError')
+  assert.equal(ran, false)
+  assert.deepEqual(await dumpProtection(), before, '旧点与对象原样，暂存代已清')
+  await assert.doesNotReject(quotaGuard(10_000_000)(async () => {}), '负控：配额充足时同一操作成功')
+})
+
+test('IDB 配额：可淘汰的旧非保护点先被淘汰；受保护点不动', async () => {
+  await reset()
+  await seedLive()
+  await clearGuard(); await clearGuard()
+  const [g1] = (await dumpProtection()).gens
+  await setProtected(g1.backupId, true)
+  const one = (await dumpProtection()).gens[1].manifest.objects.reduce((s, o) => s + o.byteLength, 0)
+  await quotaGuard(one * 2 + 10)(async () => {}) // 3 个点放不下 → 淘汰最旧的非保护点
+  const gens = (await dumpProtection()).gens
+  assert.deepEqual(gens.map((x) => x.generation), [1, 3], `受保护 gen1 与新 gen3 在，gen2 被淘汰：${gens.map((x) => x.generation)}`)
+})
+
+test('F3 变异杀手：验证失败（现场计数不符）时旧有效点不被提前淘汰', async () => {
+  await reset()
+  await seedLive()
+  await clearGuard(); await clearGuard()
+  const before = await dumpProtection()
+  await assert.rejects(quotaGuard(undefined, { sessions: 99 })(async () => {}))
+  assert.deepEqual(await dumpProtection(), before)
 })

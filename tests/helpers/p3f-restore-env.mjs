@@ -25,7 +25,9 @@ export const openDeps = async (wrap = {}) => {
 }
 
 /** 先做一次快照（操作名 clear-history），得到一代已提交的点。 */
-export const takeSnapshot = (operation = 'clear-history') => guardFor(operation)(async () => {})
+export const takeSnapshot = (operation = 'clear-history') => retentionGuard(operation)(async () => {})
+/** 旧 guard（DP-2 存储，不落操作名）。 */
+export const takeLegacySnapshot = (operation = 'clear-history') => guardFor(operation)(async () => {})
 
 /** 保护点感知的 guard（restoreIdb.openRetentionGuardBackends）：恢复时源快照被临时标记保护，不会被回滚点的剪枝淘汰。 */
 export const retentionGuard = (operation) =>
