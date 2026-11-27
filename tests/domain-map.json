@@ -96,7 +96,8 @@
         "src/services/chat/branches.ts": ["tests/unit/session-repair.test.mjs", "tests/unit/chat-context-budget-long-session.test.mjs", "tests/integration/domain02-stop-regenerate.test.mjs"],
         "src/services/chat/describe.ts": ["tests/unit/model-invalid-copy.test.mjs", "tests/unit/official-error-classify.test.mjs", "tests/unit/chat-context-limit-error.test.mjs"],
         "src/services/chat/drafts.ts": ["tests/unit/attachment-endpoint-303.test.mjs", "tests/unit/chat-context-budget-long-session.test.mjs", "tests/integration/feedback-draft.test.mjs"],
-        "src/services/chat/autoTitle*.ts": ["tests/unit/auto-title-*.test.mjs", "tests/integration/auto-title.test.mjs"],
+        "src/services/chat/autoTitle*.ts": ["tests/unit/auto-title-*.test.mjs", "tests/integration/auto-title.test.mjs", "tests/unit/w6c-probe-and-autotitle.test.mjs"],
+        "src/services/chat/pure/autoTitleQueue.ts": ["tests/unit/auto-title-*.test.mjs", "tests/unit/w6c-probe-and-autotitle.test.mjs", "tests/unit/p2-chat-pure-no-platform.test.mjs"],
         "src/services/chat/requestBody.ts": ["tests/unit/thinking-*.test.mjs", "tests/integration/request-body.test.mjs", "tests/integration/provider-channels.test.mjs"],
         "src/services/chat/pure/chatPlans.ts": ["tests/unit/p2-7e-chat-plans.test.mjs", "tests/unit/p2-7e-chat-usecases-store.test.mjs", "tests/unit/chat-store-edit-branch.test.mjs", "tests/unit/p2-chat-pure-no-platform.test.mjs"],
         "src/services/chat/pure/requestBody.ts": ["tests/unit/thinking-*.test.mjs", "tests/integration/request-body.test.mjs", "tests/integration/provider-channels.test.mjs", "tests/unit/p2-chat-pure-no-platform.test.mjs"],
@@ -137,6 +138,7 @@
           "tests/unit/api-request-timeout.test.mjs",
           "tests/unit/api-assumption-audit.test.mjs",
           "tests/unit/w4d-*.test.mjs",
+          "tests/unit/w6c-probe-and-autotitle.test.mjs",
           "tests/unit/key-rejection-303.test.mjs",
           "tests/integration/provider-channels.test.mjs",
           "tests/integration/provider-anthropic.test.mjs",
@@ -146,7 +148,7 @@
           "tests/integration/request-body.test.mjs",
           "tests/integration/upstream-html.test.mjs"
         ],
-        "src/services/net/**": ["tests/unit/p3c-*.test.mjs"],
+        "src/services/net/**": ["tests/unit/p3c-*.test.mjs", "tests/unit/w6c-probe-and-autotitle.test.mjs"],
         "src/components/settings/ApiConfigFields.tsx": [
           "tests/unit/domain03-provider-config-matrix.test.mjs",
           "tests/integration/domain03-settings-probe-model.test.mjs",
