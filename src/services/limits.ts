@@ -24,6 +24,24 @@
  */
 export const DEFAULT_MAX_IMPORT_BYTES = 200 * 1024 * 1024
 
+/**
+ * W8-13 · L2 流式正文检查点阈值（10-recovery-safety.md:28）：**每 1 秒或 4 KiB，先达到者落一次**。
+ *
+ * 为什么写成模块级导出、而不是塞进下面的 `LIMITS` 表：`LIMITS` 被
+ * `tests/unit/limits-config.test.mjs` 用 `assert.deepEqual(LIMITS, ORIGINAL_VALUES)` **逐项深比较锁死**
+ * ——「表里新增任何一项都必须在那个用例里显式登记字面量」，而那个文件不在 W8-13 的 write scope 内
+ * （跨 WP 依赖，见 W8-13-REPORT.md）。等登记责任方（w8-00 / limits 维护方）把两条数字写进那份用例
+ * 的 ORIGINAL_VALUES，就可以把它们并进 `LIMITS`；在那之前与其让一条绿着的穷举用例变红，不如按
+ * 本文件已有的同类先例（`DEFAULT_MAX_IMPORT_BYTES` / `MIN_ACCEPTABLE_BYTES_PER_SEC` 也是模块级导出）
+ * 保持「数字只在这一个文件里写一次」。
+ *
+ * 纪律不变：`streamCheckpoint.ts` 与 `outboxJournal.ts` 里**不许**再出现 1000 / 4096 字面量。
+ */
+export const STREAM_CHECKPOINT_MS = 1000
+
+/** 同上的体积阈值：4 KiB。字节口径按 UTF-8 编码后的字节数计（调用方用 `TextEncoder` 量）。 */
+export const STREAM_CHECKPOINT_BYTES = 4096
+
 export const LIMITS = {
   /** 建连预算：只约束「拿到响应头」这一段，不限制流式正文（#41） */
   requestTimeoutMs: 15000,
