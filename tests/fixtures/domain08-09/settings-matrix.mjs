@@ -116,7 +116,11 @@ export const SETTING_ROWS = [
       // 老键「深度思考 = 开」的老用户升级后仍然算专家模式
       { store: { 'chat-demo:chat-mode': 'turbo', 'chat-demo:thinking': 'true' }, expect: 'expert' },
       { store: { 'chat-demo:chat-mode': 'turbo', 'chat-demo:thinking': 'false' }, expect: 'fast' },
-      { store: { 'chat-demo:chat-mode': 'turbo' }, expect: 'fast' },
+      // 两个键都没有/只有脏主键时回落到**缺省档**。缺省档在 `ae4e2a37`（#443 / #363）被**故意**
+      // 从 fast 改成 expert：「默认就思考，想省钱/要快可以自己关」，依据是 #363 的线上取证
+      // （1516 个请求里 765 个显式 reasoning_effort=none、750 个不带思考字段、只有 1 个 high）。
+      // 判据仍是「脏值不许留在 state 里」：`turbo` 必须被丢掉、回落到声明的缺省档，不是恒真。
+      { store: { 'chat-demo:chat-mode': 'turbo' }, expect: 'expert' },
     ],
   },
   {
@@ -257,8 +261,26 @@ export const SETTING_ROWS = [
 /** 更新渠道（S13）的契约证据：源码里没有任何存储读写，初值由包版本号推断 */
 export const UPDATE_CHANNEL_CONTRACT = {
   file: 'src/components/settings/AppUpdateField.tsx',
-  /** 初值推断 */
-  derive: /useState<UpdateChannel>\(\s*\/-[/]\.test\(bundledApp\(\)\.version\)\s*\?\s*'prerelease'\s*:\s*'stable'\s*\)/,
-  /** 不许出现的存储痕迹 */
-  forbidden: [/localStorage/, /chat-demo:/, /setChannel\(\s*[^)]*\)[\s\S]{0,80}localStorage/],
+  /**
+   * 初值推断。
+   *
+   * `556067a2`（#470「渠道下拉语义表驱动验证」）之后，初值外面多套了一层
+   * `readUpdateChannel(<推导值>)` —— 渠道从此**有**存储键、只是缺省仍由包版本号推断。
+   * 所以这里放宽成「允许 `() => readUpdateChannel(…)` 这层包装」，但推导表达式本身
+   * 仍必须逐字在场：`/-/.test(bundledApp().version) ? 'prerelease' : 'stable'`。
+   * **不许改成恒真**：把这段推导删掉/换成写死的 'stable'，这条断言必须红。
+   */
+  derive:
+    /useState<UpdateChannel>\(\s*(?:\(\)\s*=>\s*readUpdateChannel\(\s*)?\/-[/]\.test\(bundledApp\(\)\.version\)\s*\?\s*'prerelease'\s*:\s*'stable'\s*\)\s*\)/,
+  /**
+   * 不许出现的存储痕迹。
+   *
+   * `/localStorage/` 改成 `/localStorage\s*\./`：`556067a2`（#470）之后这个组件里有**两处注释**
+   * 正常地提到 localStorage（第 142 行「snapshot 是失败那一刻从 localStorage 读到的」、
+   * 第 313 行「上次成功拉到的清单还在 localStorage 里」），但它们只是说明缓存清单从哪来，
+   * 不是这个组件自己读写存储。裸 `/localStorage/` 会把注释判成违规。
+   * 判据仍是「代码里不许自己碰存储」：真的出现 `localStorage.getItem(...)` /
+   * `localStorage.setItem(...)` 照样命中，不是恒真。
+   */
+  forbidden: [/localStorage\s*\./, /chat-demo:/, /setChannel\(\s*[^)]*\)[\s\S]{0,80}localStorage/],
 }
