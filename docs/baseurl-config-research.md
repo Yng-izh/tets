@@ -15,7 +15,7 @@
 | 推荐方案 | **方案 C：保留 `__API_ORIGIN__` 作为出厂默认值 + 设置页可覆盖 + localStorage 持久化**（等价于方案 A 加一个兜底默认，代码量几乎相同，但保留 `pnpm dev` / 官方渠道开箱可用） |
 | 要改的文件 | 5 个必改 + 1 个新增 + 1 个可选：`src/services/settings.ts`、`src/services/api/client.ts`、`src/services/api/speech.ts`、`src/components/settings/SettingsDialog.tsx`、`src/i18n/zh.ts`、`src/i18n/en.ts`、新增服务地址输入组件（实际落在 `src/components/settings/ApiConfigFields.tsx`；若复用 `Settings.module.css` 现有类则 0 改动） |
 | 工作量 | MVP **约 3–4 人时**；含 URL 规范化和 API Key 重校验 **约 6–7 人时**；含全能力回归测试与文档 **约 10–11 人时（≈1.5 人日）** |
-| 最大的坑 | **中转站语义兼容 + CORS 预检**，不是前端。① `messages` 里用了非标准 `role: 'latest_reminder'`（`reply.ts:315`）和 `safety_check` / `title` / `deepseek_read_url` / `deepseek_web_search` 等专有字段，普通 Anthropic 反代会被 400；② 中转站必须回显 `Origin` 并放行 `x-api-key`、`anthropic-beta`、`content-type`、`authorization` 头，否则前端只显示「网络错误」，用户完全无法自查 |
+| 最大的坑 | **中转站语义兼容 + CORS 预检**，不是前端。① `messages` 里用了非标准 `role: 'latest_reminder'`（`src/services/chat/pure/reply.ts:481`）和 `safety_check` / `title` / `deepseek_read_url` / `deepseek_web_search` 等专有字段，普通 Anthropic 反代会被 400；② 中转站必须回显 `Origin` 并放行 `x-api-key`、`anthropic-beta`、`content-type`、`authorization` 头，否则前端只显示「网络错误」，用户完全无法自查 |
 
 ---
 
@@ -259,7 +259,7 @@ export const setApiKey = (apiKey: string | null) => {
 ### 5.1 附件（Files API）——最容易坏，且是"历史数据级"的坑
 
 - 上传走 `POST {base}/anthropic/v1/files`，带**专有头** `anthropic-beta: files-api-2025-04-14`（`client.ts:17/85-90`）和 `purpose: rich_layout_recognition | user_data`（`attachments.ts` 的 `getUploadPurpose()`）。中转站若不实现，附件功能整体不可用。
-- 会话里已存的 `serverId` 指向**旧服务的 file_id**，新服务不认。仓库有自愈逻辑：`store.ts:1138-1163` 的 `reuploadInvalidatedFiles()` 在服务端报 `invalid file_id` 时清空 `serverId`，再用 IndexedDB 里的原件补传（`db.ts:7-11`、`src/services/limits.ts:38` 的 `streamRetryLimit: 2`，即 `store.ts` 的 `STREAM_RETRY_LIMIT`）。
+- 会话里已存的 `serverId` 指向**旧服务的 file_id**，新服务不认。仓库有自愈逻辑：`src/services/chat/orchestrators/streamOrchestrator.ts:463` 的 `reuploadInvalidatedFiles()` 在服务端报 `invalid file_id` 时清空 `serverId`，再用 IndexedDB 里的原件补传（`db.ts:7-11`、`src/services/limits.ts:38` 的 `streamRetryLimit: 2`，即 `store.ts` 的 `STREAM_RETRY_LIMIT`）。
 - **但有代价**：① 每次首轮遇到旧 file_id 会多一轮 400 + 重传；② 若该附件在 IndexedDB 没有原件（例如从外部导入的历史 ZIP 里的**非图片**附件，见 README 数据章节），则永远补不回来 → 旧会话里这类附件会静默变成"不进入请求"。
 - 结论：**切换 baseurl 后建议明确提示"历史附件可能需要重新上传"**，或提供"清空旧 serverId"的一次性迁移。
 
