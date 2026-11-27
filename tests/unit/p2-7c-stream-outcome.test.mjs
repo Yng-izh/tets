@@ -289,3 +289,89 @@ test('[A5] preparing 阶段（附件补传失败）：kind=upload，message 空�
   assert.deepEqual(Object.keys(reply.error).sort(), ['kind', 'localMessage', 'message', 'retryable'])
   assert.equal(failureLog().fields.stage, 'chat.upload')
 })
+
+// ======================= [B] 纯函数（pure/streamOutcome.ts） =======================
+const outcome = await import('../../src/services/chat/pure/streamOutcome.ts')
+const { isRetryableApiError } = await import('../../src/services/api/errors.ts')
+
+test('[B1] store 仍导出 decideStreamRetry / STREAM_RETRY_LIMIT，行为与注入前一致', () => {
+  assert.equal(typeof store.decideStreamRetry, 'function')
+  const base = { error: new ApiError('network', 'x'), attempt: 0, receivedContent: false, aborted: false, fileRecovered: false }
+  assert.equal(store.decideStreamRetry(base), 'retry')
+  assert.equal(store.decideStreamRetry({ ...base, aborted: true }), 'aborted')
+  assert.equal(store.decideStreamRetry({ ...base, receivedContent: true }), 'final')
+  assert.equal(store.decideStreamRetry({ ...base, attempt: store.STREAM_RETRY_LIMIT }), 'final')
+  assert.equal(store.decideStreamRetry({ ...base, error: new ApiError('http', 'bad', 400) }), 'final')
+  assert.equal(store.decideStreamRetry({ ...base, error: new ApiError('http', 'bad', 400), fileRecovered: true }), 'retry')
+})
+
+test('[B2] createStreamRetryDecider：上限与可重试分类都来自注入', () => {
+  const decide = outcome.createStreamRetryDecider({ limit: 2, isRetryable: (e) => e === 'ok' })
+  const base = { error: 'ok', attempt: 0, receivedContent: false, aborted: false, fileRecovered: false }
+  assert.equal(decide(base), 'retry')
+  assert.equal(decide({ ...base, attempt: 1 }), 'retry')
+  assert.equal(decide({ ...base, attempt: 2 }), 'final')
+  assert.equal(decide({ ...base, error: 'no' }), 'final')
+  assert.equal(decide({ ...base, error: 'no', fileRecovered: true }), 'retry')
+  assert.equal(decide({ ...base, aborted: true, attempt: 9 }), 'aborted', 'abort 优先于上限')
+})
+
+const deps = (apiKey) => ({
+  apiKey,
+  classifyApiError,
+  classifyKeyFailure,
+  isApiError: (e) => e instanceof ApiError,
+})
+
+test('[B3] classifyFailure：401 / 额度 / 上下文超限的 notice 与 condition', () => {
+  const k = classifyFailure401()
+  assert.deepEqual(k.notice, { key: 'apiKeyRejected' })
+  assert.equal(k.condition, 'unauthorized')
+  assert.deepEqual(
+    outcome.classifyFailure(new ApiError('http', 'x', 402, undefined, undefined, 'insufficient_balance'), deps('k')).notice,
+    { key: 'replyInsufficientBalance' }
+  )
+  assert.deepEqual(
+    outcome.classifyFailure(new ApiError('http', 'prompt is too long', 400), deps('k')).notice,
+    { key: 'replyContextLimit' }
+  )
+  const own = { key: 'replyEmptyStream' }
+  const interrupted = new ApiError('interrupted', own, undefined, 'stream_empty')
+  assert.deepEqual(outcome.classifyFailure(interrupted, deps('k')).notice, own)
+})
+function classifyFailure401() {
+  return outcome.classifyFailure(new ApiError('http', 'invalid', 401), deps('sk-0123456789abcdefgh'))
+}
+
+test('[B4] classifyFailure：replyError 字段逐项，且键集合不多不少', () => {
+  const html = new ApiError('protocol', { key: 'upstreamReturnedHtml' }, 200, 'upstream_returned_html', 'content-type: text/html')
+  const { replyError } = outcome.classifyFailure(html, deps('k'))
+  assert.deepEqual(Object.keys(replyError).sort(), ['code', 'detail', 'kind', 'localMessage', 'message', 'status'])
+  assert.equal(replyError.code, 'upstream_returned_html')
+  assert.equal(replyError.detail, 'content-type: text/html')
+  const quota = outcome.classifyFailure(new ApiError('http', 'q', 429, undefined, undefined, 'insufficient_quota'), deps('k')).replyError
+  assert.equal(quota.upstreamCode, 'insufficient_quota')
+  const auth = classifyFailure401().replyError
+  assert.deepEqual(auth.keyFailure, { kind: 'rejected', source: 'status', tail: 'efgh' })
+  assert.equal(auth.status, 401)
+  // 没有 Key（空串）时跳过本地格式判定
+  const noKey = outcome.classifyFailure(new ApiError('http', 'invalid', 401), deps('')).replyError
+  assert.equal(noKey.keyFailure.kind, 'rejected')
+  assert.equal(noKey.keyFailure.tail, '')
+  const plain = outcome.classifyFailure(new ApiError('http', 'bad', 400), deps('k')).replyError
+  assert.deepEqual(Object.keys(plain).sort(), ['kind', 'localMessage', 'message', 'status'])
+  assert.equal(plain.localMessage, undefined)
+})
+
+test('[B5] classifyFailure：非 ApiError → protocol；isCompletedInterruption 只认 interrupted + stopReason', () => {
+  assert.deepEqual(outcome.classifyFailure(new TypeError('boom'), deps('k')).replyError, { kind: 'protocol', message: 'boom' })
+  assert.deepEqual(outcome.classifyFailure('plain', deps('k')).replyError, { kind: 'protocol', message: 'plain' })
+  assert.equal(outcome.classifyFailure('plain', deps('k')).notice, undefined)
+  const is = (e) => e instanceof ApiError
+  const interrupted = new ApiError('interrupted', 'x')
+  assert.equal(outcome.isCompletedInterruption(interrupted, 'end_turn', is), true)
+  assert.equal(outcome.isCompletedInterruption(interrupted, undefined, is), false)
+  assert.equal(outcome.isCompletedInterruption(new ApiError('stream', 'x'), 'end_turn', is), false)
+  assert.equal(outcome.isCompletedInterruption(new Error('x'), 'end_turn', is), false)
+  assert.equal(isRetryableApiError(interrupted), true)
+})
