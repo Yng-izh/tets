@@ -72,6 +72,7 @@ import {
 import { applyWaitHint } from './pure/hintSignature.js'
 import { createWaitHintController } from './waitHintController.js'
 import { needsUpload, type WaitHint, type WaitStage } from './waitStage.js'
+import type { SessionRepositoryWithFiles, StoredFile } from './storage/sessionRepository.js'
 import type { MergePlan, ImportMode } from './history/mergeSessions.js'
 import type { ImportSkip } from './history/toLocal.js'
 import {
@@ -83,6 +84,26 @@ import {
   type SessionSummary,
   type UserMessage,
 } from './types.js'
+
+/**
+ * 会话存储端口的装配点（P3-i）：store 里所有「读写会话 / 附件原件」的调用都经这一层，
+ * 不再把 `chat/db.ts` 当 API 直接调用。默认实现就是 db.ts 模块本身
+ * （`chat/sessionRepository.ts` 的 `DbModuleSatisfiesSessionRepository` 已在编译期钉住这件事），
+ * 测试与后续 SQLite 适配器用 `configureSessionRepository()` 换掉即可，store 的行为不需要跟着改。
+ *
+ * 不在端口里的三类：`clearStaging` / `commitStaging` / `mergeStaging`（历史替换的暂存事务，
+ * 还没有纳入 repository 合同）、`reportStorageError`（诊断上报，不属于存储语义）、
+ * 以及几个只在导入路径里用的暂存写入口。
+ */
+let repository: SessionRepositoryWithFiles = db
+
+/** 换掉会话存储实现（装配 / 测试用）；不影响 db.ts 自身。 */
+export const configureSessionRepository = (next: SessionRepositoryWithFiles): void => {
+  repository = next
+}
+
+/** 当前生效的会话存储实现（只读视图，便于自检与诊断）。 */
+export const getSessionRepository = (): SessionRepositoryWithFiles => repository
 
 /** 保留最近打开的详情；当前会话、生成中及尚未成功保存的会话不淘汰。 */
 const SESSION_CACHE_LIMIT = 5
@@ -212,7 +233,7 @@ const sameSummary = (a: SessionSummary, b: SessionSummary) =>
 const sessionAccess = new Map<string, number>()
 const unsavedSessions = new Set<string>()
 /** 保存失败时保留原件，重试成功后才释放。 */
-const pendingFiles = new Map<string, db.StoredFile[]>()
+const pendingFiles = new Map<string, StoredFile[]>()
 /**
  * 服务端刚判失效、等着本轮重传的附件（本地 id → 附件）。
  * 只有「本来就有 file_id、被服务端判失效」的附件会登记在这里：原件在我们手上、当初上传成功过，
@@ -300,7 +321,7 @@ const persist = (sessionId: string) => {
     }
     const epoch = historyEpoch
     const files = pendingFiles.get(sessionId)
-    void db
+    void repository
       .saveSession(session, files)
       .then(() => {
         if (epoch !== historyEpoch || !getSession(sessionId)) {
@@ -407,7 +428,7 @@ export const initChat = (): Promise<void> => {
   set({ initError: false })
   initTask = (async () => {
     try {
-      const summaries = await db.loadSessionSummaries()
+      const summaries = await repository.loadSessionSummaries()
       if (epoch === historyEpoch) {
         set({ ready: true, sessions: sortSessions(summaries) })
       }
@@ -461,7 +482,7 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
   sessionLoads.set(id, load)
   load.promise = (async () => {
     try {
-      const stored = await db.loadSession(id)
+      const stored = await repository.loadSession(id)
       if (epoch !== historyEpoch || sessionLoads.get(id) !== load) {
         return
       }
@@ -630,7 +651,7 @@ export const importHistoryInto = async (
       }
       const plan = await (guardOverwrite(() => db.mergeStaging(mode)))
       // 合并后本地会话是「原有的 + 新增的」，与包内会话数无关，必须重新读一遍列表。
-      return { summaries: await db.loadSessionSummaries(), plan }
+      return { summaries: await repository.loadSessionSummaries(), plan }
     }
     let committed: Committed
     let skipped: ImportSkip[] = []
@@ -748,7 +769,7 @@ export const pinSession = (id: string) => {
       state.sessions.map((item) => (item.id === id ? { ...item, pinnedAt } : item))
     ),
   }))
-  void db.pinSession(id, pinnedAt).catch(db.reportStorageError('pin session'))
+  void repository.pinSession(id, pinnedAt).catch(db.reportStorageError('pin session'))
 }
 
 export const renameSession = (id: string, title: string) => {
@@ -771,7 +792,7 @@ export const renameSession = (id: string, title: string) => {
         session.id === id ? { ...session, title } : session
       ),
     }))
-    void db.renameSession(id, title).catch(db.reportStorageError('rename session'))
+    void repository.renameSession(id, title).catch(db.reportStorageError('rename session'))
   }
 }
 
@@ -799,7 +820,7 @@ const removeSessionData = async (id: string): Promise<boolean> => {
     if (epoch !== historyEpoch) {
       return false
     }
-    await db.deleteSession(id)
+    await repository.deleteSession(id)
     if (epoch !== historyEpoch) {
       return true
     }
@@ -993,7 +1014,7 @@ const ensureServerId = async (apiKey: string, file: FileAttachment): Promise<str
   if (task?.status === 'done') {
     return task.serverId
   }
-  const blob = await db.loadFile(file.id)
+  const blob = await repository.loadFile(file.id)
   if (!blob) {
     return null
   }

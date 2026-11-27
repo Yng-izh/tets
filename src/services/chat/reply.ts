@@ -348,6 +348,36 @@ export type RequestBudgetOptions = {
    * 不传 = 不记边界（无状态重算），只有 `store.ts` 有会话 id，别处不用管。
    */
   anchorKey?: string
+  /**
+   * 副作用出口（P2 口径的端口注入）：不传就用模块默认实现，行为与注入前逐字节一致。
+   * 传了就完全交给调用方 —— 单测可以拿它断言「裁了多少」而不用碰 contextBudget 的模块状态。
+   */
+  ports?: ReplyEffectPorts
+}
+
+/**
+ * `toRequestMessages` 的两类副作用，收成端口（P2-6 遗留项，W5-2 收口）。
+ *
+ * 之前这两件事是在函数体里直接调 `contextBudget.ts` 的模块级函数：
+ *   - `readRoundAnchor` / `rememberRoundAnchor` 读写**模块级 Map**（裁剪边界记忆，跨轮共享状态）；
+ *   - `reportContextTrim` 写**模块级 last**（诊断看「本轮裁了多少」）。
+ * 纯计算函数伸手改别人的全局状态，就只能靠真实模块跑测试，也没法证明「没注入时这些副作用会不会漏」。
+ * 现在它们是端口的默认实现：默认等价于旧行为，注入即替换。
+ */
+export type ReplyEffectPorts = {
+  /** 读取上一轮记下的裁剪边界（第一个被保留轮次的提问 id）；没有返回 undefined。 */
+  readRoundAnchor: (key: string, budget: ContextBudget) => string | undefined
+  /** 记下本轮裁剪边界；token/轮次预算变了由实现方自己决定是否作废。 */
+  rememberRoundAnchor: (key: string, firstKeptId: string, budget: ContextBudget) => void
+  /** 上报本轮裁剪统计（诊断 / 日志）。 */
+  reportTrim: (report: ContextTrimReport) => void
+}
+
+/** 默认端口：就是 `contextBudget.ts` 的现有模块级实现（不复制逻辑，只做适配）。 */
+export const defaultReplyEffectPorts: ReplyEffectPorts = {
+  readRoundAnchor: (key, budget) => readRoundAnchor(key, budget),
+  rememberRoundAnchor: (key, firstKeptId, budget) => rememberRoundAnchor(key, firstKeptId, budget),
+  reportTrim: (report) => reportContextTrim(report),
 }
 
 export const toRequestMessages = (
@@ -382,7 +412,8 @@ export const toRequestMessages = (
    * 找不到（会话被改过 / 预算变了）就当没有锚点，重新算一次。
    */
   const anchorKey = options?.anchorKey
-  const anchorFromId = anchorKey ? readRoundAnchor(anchorKey, budget) : undefined
+  const effects = options?.ports ?? defaultReplyEffectPorts
+  const anchorFromId = anchorKey ? effects.readRoundAnchor(anchorKey, budget) : undefined
   const anchorIndex = anchorFromId ? rounds.findIndex(([user]) => user.id === anchorFromId) : -1
   const window = selectRoundWindow(
     sizes,
@@ -394,7 +425,7 @@ export const toRequestMessages = (
     // 记下本轮边界：第一个被保留的轮次的提问 id（下一轮靠它找回同一个边界）
     const firstKept = rounds[rounds.length - window.kept]?.[0]
     if (firstKept?.id) {
-      rememberRoundAnchor(anchorKey, firstKept.id, budget)
+      effects.rememberRoundAnchor(anchorKey, firstKept.id, budget)
     }
   }
   const kept = units.slice(units.length - window.kept)
@@ -413,7 +444,7 @@ export const toRequestMessages = (
       maxRounds: budget.maxRounds,
       reason: window.reason,
     }
-    reportContextTrim(report)
+    effects.reportTrim(report)
     try {
       options?.onTrim?.(report)
     } catch {
