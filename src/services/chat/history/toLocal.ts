@@ -14,7 +14,13 @@ import type {
 } from '../types.js'
 import type { TranslationKey } from '../../../i18n/index.js'
 import { fail } from './errors.js'
-import type { ChatMessage, FileEntry, Fragment, SessionFile } from './format.js'
+import type { FileEntry } from './format.js'
+import type {
+  ArchiveChatMessage,
+  ArchiveExtras,
+  ArchiveFragment,
+  ArchiveSessionFile,
+} from './types.js'
 import { sessionFilesDir } from './paths.js'
 
 export type LocalSession = {
@@ -59,7 +65,17 @@ const isWebUrl = (value: string) => {
   }
 }
 
-const toFile = (file: FileEntry): FileAttachment => ({
+/**
+ * 归档里多出来的键挂到本地对象上（W4-A）。没有未知内容时**一个键都不加**，
+ * 免得给干净数据造出 `archiveExtras: undefined` 这种脏字段。
+ */
+const carrier = (extras: ArchiveExtras | undefined) =>
+  extras === undefined ? {} : { archiveExtras: extras }
+
+/** 归档附件条目：认识的字段 + 条目上多出来的键。 */
+type ScannedFileEntry = FileEntry & { extras?: ArchiveExtras }
+
+const toFile = (file: ScannedFileEntry): FileAttachment => ({
   id: file.id,
   serverId: null,
   name: file.file_name,
@@ -67,22 +83,51 @@ const toFile = (file: FileEntry): FileAttachment => ({
   isImage: file.is_image,
   // 图片身份来自归档；原件随后从 ZIP 读取后补充具体 MIME。
   mimeType: '',
+  ...carrier(file.extras),
 })
 
-const toUser = (message: ChatMessage): UserMessage => ({
-  id: String(message.id),
-  role: 'user',
-  createdAt: time(message.inserted_at),
-  content: message.fragments.map((item) => (item.type === 'REQUEST' ? item.content : '')).join(''),
-  files: message.fragments.flatMap((item) => (item.type === 'FILE' ? item.files.map(toFile) : [])),
-})
+/** 提问片段上多出来的键按片段 type 归类（一条提问最多一个 REQUEST、一个 FILE）。 */
+const fragmentExtrasOf = (
+  fragments: ArchiveFragment[]
+): Record<string, ArchiveExtras> | undefined => {
+  let out: Record<string, ArchiveExtras> | undefined
+  for (const item of fragments) {
+    if (item.type !== 'REQUEST' && item.type !== 'FILE') {
+      continue
+    }
+    if (item.extras === undefined) {
+      continue
+    }
+    if (out === undefined) {
+      out = {}
+    }
+    out[item.type] = item.extras
+  }
+  return out
+}
+
+const toUser = (message: ArchiveChatMessage): UserMessage => {
+  const fragmentExtras = fragmentExtrasOf(message.fragments)
+  return {
+    id: String(message.id),
+    role: 'user',
+    createdAt: time(message.inserted_at),
+    content: message.fragments.map((item) => (item.type === 'REQUEST' ? item.content : '')).join(''),
+    files: message.fragments.flatMap((item) =>
+      item.type === 'FILE' ? item.files.map(toFile) : []
+    ),
+    ...carrier(message.extras),
+    ...(fragmentExtras === undefined ? {} : { archiveFragmentExtras: fragmentExtras }),
+  }
+}
 
 /** 归档不带原调用 ID，以消息和片段位置生成稳定 ID，调用与结果共用。 */
 const toolBlocks = (
   id: string,
   input: ServerToolUseBlock['input'],
   kind: ServerToolUseBlock['kind'],
-  result?: ReplyBlock
+  result: ReplyBlock | undefined,
+  extras: ArchiveExtras | undefined
 ): ReplyBlock[] => [
   {
     type: 'server_tool_use',
@@ -91,6 +136,7 @@ const toolBlocks = (
     input,
     kind,
     caller: { type: 'direct' },
+    ...carrier(extras),
   },
   ...(result ? [result] : []),
 ]
@@ -130,9 +176,9 @@ const unavailable: WebFetchToolResultBlock['content'] = {
  * - 普通搜索与边想边搜共用 TOOL_SEARCH，以同一回复是否有打开 / 查找网页来区分；
  * - READ_LINK 将 URL、标题和签名存入工具结果；仅含签名的结果也保留；
  * - 没有链接的 TOOL_OPEN 不展示；
- * - 没有对应展示的片段直接丢弃。
+ * - 当前版本不认识的片段（`unknown`）转成不透明块占位：位置留住，内容原样带回导出。
  */
-const toBlocks = (fragments: Fragment[], messageId: string): ReplyBlock[] => {
+const toBlocks = (fragments: ArchiveFragment[], messageId: string): ReplyBlock[] => {
   const searchKind = fragments.some(
     (item) => item.type === 'TOOL_OPEN' || item.type === 'TOOL_FIND'
   )
@@ -140,17 +186,22 @@ const toBlocks = (fragments: Fragment[], messageId: string): ReplyBlock[] => {
     : 'search'
   return fragments.flatMap((item, index): ReplyBlock[] => {
     const id = `history-${messageId}-${index}`
+    if (item.type === 'unknown') {
+      return [{ type: 'opaque', payload: item.raw }]
+    }
+    const extras = item.extras
     switch (item.type) {
       case 'RESPONSE':
-        return [{ type: 'text', text: item.content }]
+        return [{ type: 'text', text: item.content, ...carrier(extras) }]
       case 'TEMPLATE_RESPONSE':
-        return [{ type: 'text', text: item.content, isTemplate: true }]
+        return [{ type: 'text', text: item.content, isTemplate: true, ...carrier(extras) }]
       case 'THINK':
         return [
           {
             type: 'thinking',
             thinking: item.content,
             ...(item.elapsed_secs === null ? {} : { elapsedSeconds: item.elapsed_secs }),
+            ...carrier(extras),
           },
         ]
       case 'TOOL_SEARCH':
@@ -182,7 +233,8 @@ const toBlocks = (fragments: Fragment[], messageId: string): ReplyBlock[] => {
                           page_age: result.published_at,
                           encrypted_content: '',
                         })),
-              }
+              },
+          extras
         )
       case 'TOOL_OPEN':
         if (!item.url || !isWebUrl(item.url)) {
@@ -199,7 +251,8 @@ const toBlocks = (fragments: Fragment[], messageId: string): ReplyBlock[] => {
                 item.status === 'FINISHED'
                   ? fetched(item.url, item.title, item.published_at)
                   : unavailable
-              )
+              ),
+          extras
         )
       case 'TOOL_FIND':
         return toolBlocks(
@@ -208,7 +261,8 @@ const toBlocks = (fragments: Fragment[], messageId: string): ReplyBlock[] => {
           'deep_search',
           item.status === 'WIP'
             ? undefined
-            : fetchResult(id, item.status === 'FINISHED' ? fetched('', null, null) : unavailable)
+            : fetchResult(id, item.status === 'FINISHED' ? fetched('', null, null) : unavailable),
+          extras
         )
       case 'READ_LINK':
         return item.results.flatMap((result, resultIndex) => {
@@ -217,13 +271,19 @@ const toBlocks = (fragments: Fragment[], messageId: string): ReplyBlock[] => {
             return []
           }
           const toolId = `${id}-${resultIndex}`
-          return toolBlocks(toolId, { action: 'read_link', url }, 'read_link', {
-            type: 'web_fetch_tool_result',
-            tool_use_id: toolId,
-            kind: 'read_link',
-            content: fetched(url, result.title ?? null, null),
-            signature: result.signature,
-          })
+          return toolBlocks(
+            toolId,
+            { action: 'read_link', url },
+            'read_link',
+            {
+              type: 'web_fetch_tool_result',
+              tool_use_id: toolId,
+              kind: 'read_link',
+              content: fetched(url, result.title ?? null, null),
+              signature: result.signature,
+            },
+            extras
+          )
         })
       default:
         return []
@@ -232,7 +292,7 @@ const toBlocks = (fragments: Fragment[], messageId: string): ReplyBlock[] => {
 }
 
 /** 统一为正式回复状态：失败不进入上下文，未完成的按已停止处理。 */
-const replyStatus: Record<ChatMessage['status'], ReplyStatus> = {
+const replyStatus: Record<ArchiveChatMessage['status'], ReplyStatus> = {
   FINISHED: 'done',
   CONTENT_FILTER: 'done',
   FAILED: 'error',
@@ -242,7 +302,7 @@ const replyStatus: Record<ChatMessage['status'], ReplyStatus> = {
   WIP: 'stopped',
 }
 
-const toAssistant = (message: ChatMessage): AssistantMessage => {
+const toAssistant = (message: ArchiveChatMessage): AssistantMessage => {
   const id = String(message.id)
   const blocks = toBlocks(message.fragments, id)
   const refused = message.status === 'CONTENT_FILTER'
@@ -250,7 +310,8 @@ const toAssistant = (message: ChatMessage): AssistantMessage => {
     id,
     role: 'assistant',
     createdAt: time(message.inserted_at),
-    model: null,
+    // 归档 v3 没有模型字段；本版本追加的可选 `model` 有值就带回来，缺省仍是 null（续写用当前默认模型）。
+    model: message.model ?? null,
     thinking: message.thinking_enabled,
     search: message.search_enabled,
     prefix: false,
@@ -262,7 +323,18 @@ const toAssistant = (message: ChatMessage): AssistantMessage => {
           (block) => block.type !== 'thinking' && (block.type !== 'text' || block.isTemplate)
         )
       : blocks,
+    ...carrier(message.extras),
   }
+}
+
+/** 沿已就位的消息往前找最近一条提问：孤儿回答挂到它下面，树仍满足「提问 → 回答」交替。 */
+const previousUser = (placed: Message[], id: number): Message | undefined => {
+  for (let index = placed.length - 1; index >= 0; index -= 1) {
+    if (placed[index].role === 'user' && Number(placed[index].id) < id) {
+      return placed[index]
+    }
+  }
+  return undefined
 }
 
 /**
@@ -270,7 +342,7 @@ const toAssistant = (message: ChatMessage): AssistantMessage => {
  * current_message_id 到根的路径为当前分支；其余节点默认选中 id 最大的子消息。
  */
 const buildTree = (
-  file: SessionFile
+  file: ArchiveSessionFile
 ): Pick<Session, 'messages' | 'rootMessageId'> & { skipped: ImportSkip[] } => {
   // 不用 Array.prototype.toSorted：它是 ES2023（Chrome/WebView 110+），旧 Android WebView 会直接抛
   // 「e.messages.toSorted is not a function」，导致导入全部失败。复制后排序，保持“不改入参”的原语义。
@@ -278,7 +350,7 @@ const buildTree = (
   const byId = new Map<number, Message>()
   const skipped: ImportSkip[] = []
   // 单条消息损坏只丢这一条（#49）：父消息缺失会让它的子消息陆续被丢，每条都记下来便于定位。
-  const skipMessage = (message: ChatMessage, reason: TranslationKey) => {
+  const skipMessage = (message: ChatMessageLike, reason: TranslationKey) => {
     skipped.push({
       scope: 'message',
       sessionId: file.id,
@@ -288,25 +360,41 @@ const buildTree = (
       reason,
     })
   }
-  const messages = sorted.flatMap((message) => {
+  const messages: Message[] = []
+  for (const message of sorted) {
     const { id, parent_id } = message
     const parent = parent_id === null ? undefined : byId.get(parent_id)
+    if (!byId.has(id) && parent_id === null && message.role !== 'USER') {
+      // G1（T4 实测的静默丢失）：归档里位置在根、角色却是回答的消息 —— 本地会话的 rootMessageId
+      // 指向别处时导出就会长成这样，旧行为是**直接丢掉且 skipped 为空**（实测 messages 从 2 变 1）。
+      // 这里按 id 顺序挂到最近一条已就位的提问下：内容一条不丢，树也仍然交替。
+      // 前面一条提问都没有（整个会话只有孤儿回答）时才回到跳过路径，由调用方按整会话不可构造处理。
+      const anchor = previousUser(messages, id)
+      if (anchor) {
+        const local = toAssistant(message)
+        local.parentId = anchor.id
+        byId.set(id, local)
+        messages.push(local)
+        continue
+      }
+    }
     if (
       byId.has(id) ||
       (parent_id === null ? message.role !== 'USER' : !parent) ||
       (parent && parent.role === (message.role === 'USER' ? 'user' : 'assistant'))
     ) {
       skipMessage(message, 'backupInvalidBranches')
-      return []
+      continue
     }
-    const local = message.role === 'USER' ? toUser(message) : toAssistant(message)
+    const local: Message =
+      message.role === 'USER' ? toUser(message) : toAssistant(message)
     local.parentId = parent ? parent.id : null
     if (parent) {
       parent.selectedChildId = local.id
     }
     byId.set(id, local)
-    return [local]
-  })
+    messages.push(local)
+  }
   if (messages.length === 0) {
     return { messages, rootMessageId: null, skipped }
   }
@@ -337,6 +425,9 @@ const buildTree = (
   return { messages, rootMessageId: current.id, skipped }
 }
 
+/** `skipMessage` 只需要这三个字段，归档消息与本地消息都能传。 */
+type ChatMessageLike = { id: number | string; parent_id: number | null }
+
 /** 分支指针损坏时的兜底：取最深的一条消息，沿父链回溯出的链就是默认展示分支。 */
 const deepest = (messages: Message[], byId: Map<number, Message>): Message => {
   let best = messages[messages.length - 1]
@@ -363,7 +454,7 @@ const deepest = (messages: Message[], byId: Map<number, Message>): Message => {
  * 转换单个会话并收集被跳过的条目，坏数据不抛错（#49）。
  * 整个会话无法构造时返回 ok=false，由调用方把它记进 skipped 后继续处理其余会话。
  */
-export const toLocalSessionResult = (file: SessionFile): LocalSessionResult => {
+export const toLocalSessionResult = (file: ArchiveSessionFile): LocalSessionResult => {
   const tree = buildTree(file)
   if (tree.messages.length === 0) {
     tree.skipped.push({
@@ -384,6 +475,7 @@ export const toLocalSessionResult = (file: SessionFile): LocalSessionResult => {
     updatedAt: time(file.updated_at),
     messages: tree.messages,
     rootMessageId: tree.rootMessageId,
+    ...carrier(file.extras),
   }
   const images = new Map<string, string>()
   let filesBroken = false
@@ -431,7 +523,7 @@ export const toLocalSessionResult = (file: SessionFile): LocalSessionResult => {
  * 旧入口（兼容既有调用方）：整个会话不可用时仍抛错，
  * 单条消息损坏已经降级为 skipped，不再影响其余会话。
  */
-export const toLocalSession = (file: SessionFile): LocalSession => {
+export const toLocalSession = (file: ArchiveSessionFile): LocalSession => {
   const result = toLocalSessionResult(file)
   if (result.ok) {
     return result.session
