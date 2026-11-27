@@ -4,7 +4,7 @@
 >
 > **快照基准：`acf6826`**（`origin/main` tip，2026-11-19 12:28:21 +0800）· 采集时间：2026-11-19 18:55 (+0800)
 >
-> **扫描范围**：`src/**` 的 **242** 个源文件。
+> **扫描范围**：`src/**` 的 **246** 个源文件。
 >
 > 拆分：`.ts` 162 / `.tsx` 56 / `.html` 1 = 219（P2-5 新增 `src/services/chat/pureSessions.ts` 与 `src/services/chat/sessionRepository.ts` 后 +2）。上一版写 190，是缺了 `#237`（`fetch` 通道计数、`readBytesOf`）与 `#243`（设备指纹）新增的 5 个文件。
 >
@@ -36,7 +36,7 @@
 
 ## 盘点表
 
-**总计 124 条命中**（`已有兜底` 71 / `无风险` 39 / `真实漏洞` 5 / `需动态验证` 9）；风险分布：高 4、中 10、低 110。
+**总计 128 条命中**（`已有兜底` 73 / `无风险` 41 / `真实漏洞` 5 / `需动态验证` 9）；风险分布：高 4、中 10、低 114。
 
 | 文件:行 | 假设内容 | 类别 | 风险(高/中/低) | 处置(已有兜底/需探测/需动态验证/拆单) |
 | --- | --- | --- | --- | --- |
@@ -237,7 +237,7 @@
 | 能力 | 命中 | 已有兜底 | 无风险 | 真实漏洞 | 需动态验证 |
 | --- | --- | --- | --- | --- | --- |
 | `localStorage` | 16 | 15 | 1 | 0 | 0 |
-| `AbortController` | 14 | 14 | 0 | 0 | 0 |
+| `AbortController` | 15 | 15 | 0 | 0 | 0 |
 | `Body.text/arrayBuffer` | 17 | 10 | 7 | 0 | 0 |
 | `Capacitor.isNativePlatform` | 10 | 2 | 8 | 0 | 0 |
 | `URL.createObjectURL` | 7 | 3 | 4 | 0 | 0 |
@@ -248,7 +248,7 @@
 | `Intl.DisplayNames` | 4 | 2 | 0 | 0 | 2 |
 | `fetch 页面级拦截` | 4 | 0 | 0 | 4 | 0 |
 | `Capacitor.getPlatform` | 3 | 1 | 2 | 0 | 0 |
-| `ReadableStream.getReader` | 3 | 2 | 1 | 0 | 0 |
+| `ReadableStream.getReader` | 6 | 3 | 3 | 0 | 0 |
 | `navigator.clipboard` | 4 | 3 | 1 | 0 | 0 |
 | `navigator.onLine` | 3 | 3 | 0 | 0 | 0 |
 | `visualViewport` | 3 | 1 | 2 | 0 | 0 |

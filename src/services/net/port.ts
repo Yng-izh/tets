@@ -19,22 +19,25 @@ export type NetworkErrorInit = {
   headers?: Record<string, string>
   /** 仅 http-status：响应正文的前 BODY_PREVIEW_LIMIT 字节（UTF-8 解码，读不到为空串） */
   bodyText?: string
-  cause?: unknown
+  original?: unknown
 }
 
 export class NetworkError extends Error {
   readonly kind: NetworkErrorKind
+  /** 底层原始错误。不用 Error 的 cause 构造选项：它被能力盘点登记为高于 WebView 83 基线的 API（docs/capabilities/api.md） */
+  override readonly cause?: unknown
   readonly status?: number
   readonly headers?: Record<string, string>
   readonly bodyText?: string
 
   constructor(kind: NetworkErrorKind, message: string, init: NetworkErrorInit = {}) {
-    super(message, init.cause === undefined ? undefined : { cause: init.cause })
+    super(message)
     this.name = 'NetworkError'
     this.kind = kind
     this.status = init.status
     this.headers = init.headers
     this.bodyText = init.bodyText
+    this.cause = init.original
   }
 }
 

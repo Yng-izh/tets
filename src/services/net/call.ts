@@ -24,7 +24,7 @@ export type CallGuard = {
 
 export const beginCall = (request: NetworkRequest, caller?: AbortSignal): CallGuard => {
   if (caller?.aborted) {
-    throw new NetworkError('aborted', 'request aborted before start', { cause: caller.reason })
+    throw new NetworkError('aborted', 'request aborted before start', { original: caller.reason })
   }
   const controller = new AbortController()
   let timedOut = false
@@ -51,16 +51,16 @@ export const beginCall = (request: NetworkRequest, caller?: AbortSignal): CallGu
     abort: () => controller.abort(),
     classify: (error) => {
       if (timedOut) {
-        return new NetworkError('timeout', `no response within ${budget}ms`, { cause: error })
+        return new NetworkError('timeout', `no response within ${budget}ms`, { original: error })
       }
       if (caller?.aborted) {
-        return new NetworkError('aborted', 'request aborted', { cause: error })
+        return new NetworkError('aborted', 'request aborted', { original: error })
       }
       if (error instanceof NetworkError) {
         return error
       }
       const message = error instanceof Error ? error.message : String(error)
-      return new NetworkError('network', message, { cause: error })
+      return new NetworkError('network', message, { original: error })
     },
   }
 }
@@ -215,6 +215,6 @@ export const settleJson = async <T>(guard: CallGuard, raw: RawResponse): Promise
   try {
     return { status, headers, data: JSON.parse(text) as T }
   } catch (error) {
-    throw new NetworkError('protocol', 'response body is not valid JSON', { status, cause: error })
+    throw new NetworkError('protocol', 'response body is not valid JSON', { status, original: error })
   }
 }
