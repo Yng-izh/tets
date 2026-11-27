@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Android 11 及以下（API ≤30，本工程 minSdk 24）的 Auto Backup 排除规则，
+    经 Manifest 的 android:fullBackupContent="@xml/backup_rules" 引用。
+
+    老 schema（<full-backup-content>）不区分 cloud-backup / device-transfer —— 那个年代
+    allowBackup 一开关全关。这里的排除项与 data_extraction_rules.xml 逐条对齐，
+    保证 API 24–30 的设备同样不会把 WebView localStorage（API Key 明文）与
+    databases/（IndexedDB）备份到用户 Google 账号。
+
+    API 31+ 上本文件被系统忽略（由 data_extraction_rules.xml 接管）；两个属性并存是
+    Android 官方的跨版本写法，不是冗余。
+-->
+<full-backup-content>
+    <exclude domain="root" path="app_webview/" />
+    <exclude domain="database" path="." />
+</full-backup-content>

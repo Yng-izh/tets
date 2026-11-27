@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Android 12+（API 31+）备份与迁移规则 —— targetSdk 36 的唯一有效入口。
+
+    为什么需要这个文件：targetSdk 31 起 `android:allowBackup` 已废弃，云端自动备份与
+    设备间迁移（D2D / device-transfer）由本文件**分开**控制。单把 allowBackup 改成
+    false 只等于「退出云端备份」，D2D 迁移照样会把私有目录整体搬到新设备。
+
+    排除的是什么（凭据与库，见 ADR-008「不做云端自动备份，主动加密导出」）：
+
+    1) domain="root" path="app_webview/"
+       WebView 的整个数据目录，含：
+         - app_webview/Default/Local Storage/leveldb/  → localStorage
+           其中 `chat-demo:secure:api-key` 就是 API Key 的落盘位置
+           （W4-G：SecureStorePort 只是换了 key，介质仍是明文 leveldb），
+           另有 `chat-demo:api-key` 历史明文残留、设备/客户标识等。
+         - app_webview/Default/IndexedDB/ → IndexedDB `chat-demo`（全部会话）、
+           `chat-demo-protection`（保护快照）、`chat-diagnostics`（诊断事件）。
+       注意：WebView 的 IndexedDB 物理位置在 app_webview/ 之下，不在 databases/ 之下，
+       所以 app_webview/ 这一条是会话数据的主排除项。
+
+    2) domain="database" path="."
+       /data/data/<pkg>/databases/ 整目录。当前 App 没有原生 SQLite（java 侧零处
+       openOrCreateDatabase / SQLite），这条是给 WebView 与后续任何原生库兜底的
+       第二道锁：只要落进 databases/ 就不迁移。
+
+    cloud-backup 与 device-transfer **两个域都必须写**：前者不写 = 用户 Google 账号里
+    留一份 Key 明文；后者不写 = 换机时整体搬运，两条路径都违背 ADR-008。
+
+    未排除、仍可迁移的部分（刻意保留，避免误伤）：
+      - shared_prefs/：只有 `deepseek-native-events.xml`（渲染进程崩溃/自愈诊断事件，
+        W4-G 盘点确认零凭据），保留它让换机后诊断链不中断。
+      - files/ 与外部存储：无凭据；cache/ 本身就被系统排除，无需写规则。
+
+    后果（诚实登记）：会话与 Key 因此**不会**随账号或换机自动恢复，恢复路径是 ADR-008
+    设计的「用户显式发起、自持口令的加密导出/导入」。这是策略选择，不是缺陷。
+-->
+<data-extraction-rules>
+
+    <!-- 云端备份：Google 账号托管的那份副本 -->
+    <cloud-backup>
+        <exclude domain="root" path="app_webview/" />
+        <exclude domain="database" path="." />
+    </cloud-backup>
+
+    <!-- 设备间迁移（D2D）：allowBackup="false" 管不到的那条路径 -->
+    <device-transfer>
+        <exclude domain="root" path="app_webview/" />
+        <exclude domain="database" path="." />
+    </device-transfer>
+
+</data-extraction-rules>
