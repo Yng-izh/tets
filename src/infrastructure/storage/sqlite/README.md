@@ -11,6 +11,9 @@ SQLite 后端的**第一块**：驱动端口（形状）、08 §5.1 的 schema�
 | `schema.ts` | 08 §5.1 的 15 张业务表 + `message_attachments` + `schema_tables` 版本登记表；DDL、索引、CHECK/外键、`applySqliteSchema()`、`assertSupportedSchemaVersion()`。 |
 | `repository.ts` | `createSqliteSessionRepository(driver)`：会话仓储合同（与 IDB 版同一套用例）。能力声明 `SQLITE_SESSION_REPOSITORY_CAPABILITIES`。 |
 | `memoryDriver.ts` | `createMemorySqliteDriver()`：内存替身（事务 FIFO 串行、CHECK/UNIQUE/FK/回滚都真跑）。**不是**真 SQLite。 |
+| `expoSqliteDriver.ts` | `createExpoSqliteDriver({ databaseName, openDatabase? })`：**真 `expo-sqlite` 实现**（W11-01）。打开即设 WAL / `foreign_keys=ON` / `user_version` 并**读回校验**，事务走 `withExclusiveTransactionAsync`／`withTransactionAsync`，任何一步失败都抛、不返回半可用连接。 |
+| `expo-sqlite.d.ts` | `expo-sqlite` 的**最小类型垫片**：该包只装在 `apps/mobile`，仓库根 `tsc` 看不它。根 `src` 纳入 mobile 类型检查后删除。 |
+| `index.ts` | 本目录公开入口。**打包边界**：`expoSqliteDriver` 静态 import 原生包，只有移动端装配层可经它引用；Web 侧直接 import 具体文件。 |
 | `sql/lexer.ts` `sql/parser.ts` `sql/ast.ts` `sql/engine.ts` | 内存替身内部的 SQL 子集（词法 / 语法 / AST / 执行引擎）。 |
 
 ## 为什么内存替身要实现真语义
@@ -44,7 +47,7 @@ CI 里没有真 SQLite，而「schema 有外键」「事务失败不留半条记
 
 ## 跨工作包待办（不是本包的活）
 
-- **真机驱动**：`SqliteDriverPort` 的 `expo-sqlite` 实现 + 参数化 SQL 全量过一遍 → W8-16 / W8-17。
+- **真机驱动**：`SqliteDriverPort` 的 `expo-sqlite` 实现**已存在**（`expoSqliteDriver.ts`，W11-01），但**还没接线、也没在真机/模拟器上跑过**（本包跑不了原生 SQLite）；参数化 SQL 全量过一遍与设备证据仍归 W8-16 / W8-17。
 - **原件落盘**：真机上 `file_objects.bytes` 应改为「原件路径 + sha256」，切换只动这一张表，仓储接口不变。
 - **启动时序**：`applySqliteSchema()` 需要与 08 §5.2 的迁移流程（`migration_journal` / `import_jobs`）串起来。
 - **门禁脚本接线**：`scripts/run-layer.mjs --only` 是**子串**匹配，`test:contracts` 用的是 `--only contract-`，
