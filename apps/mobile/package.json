@@ -1,0 +1,37 @@
+{
+  "name": "@jingluo/mobile",
+  "version": "0.0.0-w8.17",
+  "private": true,
+  "main": "expo-router/entry",
+  "wave8Note": "W8-17 只建骨架与装配层：以上依赖仅为声明，未 install、未构建、未上真机（NOT_RUN）。带 * 的版本号是刻意不写死——本机没有安装、无法用 expo install --check 校验，写一个编造的精确版本比写 * 更危险；P1 锁定 SDK 后用 npx expo install 统一改写。",
+  "scripts": {
+    "start": "expo start --dev-client",
+    "android": "expo run:android",
+    "ios": "expo run:ios",
+    "prebuild": "expo prebuild",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "doctor": "expo-doctor"
+  },
+  "dependencies": {
+    "expo": "~58.0.0",
+    "expo-document-picker": "*",
+    "expo-file-system": "*",
+    "expo-linking": "*",
+    "expo-router": "*",
+    "expo-secure-store": "*",
+    "expo-sharing": "*",
+    "expo-speech": "*",
+    "expo-sqlite": "*",
+    "expo-status-bar": "*",
+    "react": "19.3.0",
+    "react-native": "0.88.0",
+    "react-native-safe-area-context": "*",
+    "react-native-screens": "*",
+    "zustand": "*"
+  },
+  "devDependencies": {
+    "@expo/config-plugins": "*",
+    "@types/react": "~19.3.0",
+    "typescript": "*"
+  }
+}

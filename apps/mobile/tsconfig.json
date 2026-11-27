@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "target": "ESNext",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["DOM", "DOM.Iterable", "ESNext"],
+    "types": ["node"],
+    "noEmit": true,
+    "isolatedModules": true,
+    "skipLibCheck": true,
+    "allowSyntheticDefaultImports": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noImplicitAny": true,
+    "noImplicitOverride": true,
+    "noImplicitReturns": true,
+    "useUnknownInCatchVariables": true
+  },
+  "//": "只覆盖不依赖 expo/react-native 的装配层（composeRoot / bootstrap）。它没有被根 tsconfig include，属 P4 收敛；页面与 providers.tsx 需要装的 RN 类型，本包未安装，故不在 include 内（未检查 = NOT_RUN，不假装通过）。",
+  "include": ["src/shell/composeRoot.ts", "src/shell/bootstrap.ts"]
+}
