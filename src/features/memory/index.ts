@@ -38,8 +38,44 @@ export {
 } from './application/update.js'
 export { clearSession, type ClearSessionResult } from './application/clearSession.js'
 export {
+  readKey,
+  readSession,
+  remember,
+  type MemoryTrimNotice,
+  type RememberInput,
+  type RememberResult,
+  type ScopedMemoryDeps,
+} from './application/remember.js'
+export {
+  forgetSession,
+  sessionMemoryDropper,
+  type ForgetSessionResult,
+} from './application/forgetSession.js'
+export { assertContentWithinLimit, planEviction, type EvictionPlan } from './domain/capacity.js'
+export {
+  assertEntriesInScope,
+  parseScopedKey,
+  requireMemoryKey,
+  requireSessionId,
+  SCOPE_SEPARATOR,
+  scopedKey,
+  type ScopedMemoryEntry,
+} from './domain/scope.js'
+export type { ScopedMemoryStorePort } from './ports/scopedStore.js'
+export {
   createDerivedMemoryStore,
   DERIVED_KEY_PREFIX,
   derivedKey,
   type StorageLike,
+} from './infrastructure/derivedStore.js'
+export {
+  createScopedMemoryStore,
+  fromSessionMemoryRow,
+  SESSION_MEMORY_SCHEMA_VERSION,
+  SESSION_MEMORY_TABLE,
+  toSessionMemoryRow,
+  type IdbSessionMemoryStoreLike,
+  type ScopedMemoryDriver,
+  type SessionMemoryRow,
+  type SqlExecutorPort,
 } from './infrastructure/derivedStore.js'
