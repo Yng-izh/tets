@@ -1,8 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- 备份策略（W5-6 / ADR-008「不做云端自动备份，主动加密导出」）：
+         allowBackup 保持 true —— targetSdk 31 起它已废弃，只关云端备份、关不掉
+         设备间迁移（device-transfer），把它改 false 会得到一个「看起来关了、换机
+         照样搬」的假安全。真正生效的是下面两条规则，两处都排除
+         app_webview/（WebView localStorage = API Key 明文、IndexedDB = 全部会话）
+         与 databases/：
+           - dataExtractionRules → API 31+，cloud-backup 与 device-transfer 双域
+           - fullBackupContent   → API ≤30（minSdk 24）老 schema
+         详见 res/xml/data_extraction_rules.xml 与 res/xml/backup_rules.xml。 -->
     <application
         android:allowBackup="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:usesCleartextTraffic="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
