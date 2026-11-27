@@ -41,6 +41,25 @@ import type { SnapshotInfo } from '../../../../src/services/chat/protection/rest
 import type { NetworkPort } from '../../../../src/services/net/port.js'
 import type { FilePort } from '../../../../src/services/platform/filePort.js'
 import type { SecureStorePort } from '../../../../src/services/platform/secureStore.js'
+import {
+  APP_UPDATE_PORT_METHODS,
+  CHECKOUT_PORT_METHODS,
+  CLIPBOARD_AUDIO_PORT_METHODS,
+  DEVICE_IDENTITY_PORT_METHODS,
+  LIFECYCLE_PORT_METHODS,
+} from '../../../../src/infrastructure/platform/index.js'
+import type {
+  AppUpdatePort,
+  Capability as PortCapability,
+  CheckoutPort,
+  ClipboardAudioPort,
+  DeviceIdentityPort,
+  LifecyclePort,
+} from '../../../../src/infrastructure/platform/index.js'
+import { assembleFeatureContainers } from './assembleFeatures.js'
+import type { FeatureContainers } from './assembleFeatures.js'
+import { assertFeaturePorts } from './featurePorts.js'
+import type { FeaturePorts } from './featurePorts.js'
 
 /** 平台枚举只有这三档：D05 允许的平台差异面就这么大，多一个值必须先改规范。 */
 export const MOBILE_PLATFORMS = ['ios', 'android', 'web'] as const
@@ -67,6 +86,43 @@ export type MobileCapability = (typeof MOBILE_CAPABILITIES)[number]
  */
 export type CapabilityStatus = 'available' | 'degraded' | 'unavailable'
 export type CapabilityReport = Readonly<Record<MobileCapability, CapabilityStatus>>
+
+/**
+ * 平台端口（11 §6 的统一端口表）。类型全部来自 `src/infrastructure/platform/index.ts` 的**合同**：
+ * 装配层只认识接口，不认识 expo / react-native 的任何实现（D02/D05）。
+ *
+ * 只列这五个：dataProtection 端口在本仓由 F15 feature 的端口组（catalog / guard / restore）承担，
+ * 再挂一个同名的平台端口就是第二份真源。将来若 F15 整体搬到 packages/features，
+ * 这个位置才需要多一项。
+ */
+export type PlatformPorts = {
+  readonly lifecycle: LifecyclePort
+  readonly clipboardAudio: ClipboardAudioPort
+  readonly checkout: CheckoutPort
+  readonly deviceIdentity: DeviceIdentityPort
+  readonly appUpdate: AppUpdatePort
+}
+
+export const PLATFORM_PORT_KEYS = [
+  'lifecycle',
+  'clipboardAudio',
+  'checkout',
+  'deviceIdentity',
+  'appUpdate',
+] as const
+export type PlatformPortKey = (typeof PLATFORM_PORT_KEYS)[number]
+
+/**
+ * 每个平台端口**必须实现**的方法名，直接取端口自己的 `*_PORT_METHODS` 表：
+ * 合同加一个方法，这里自动跟着查，不需要在装配层再抄一遍方法名清单。
+ */
+const PLATFORM_PORT_METHODS: Readonly<Record<PlatformPortKey, readonly string[]>> = {
+  lifecycle: LIFECYCLE_PORT_METHODS,
+  clipboardAudio: CLIPBOARD_AUDIO_PORT_METHODS,
+  checkout: CHECKOUT_PORT_METHODS,
+  deviceIdentity: DEVICE_IDENTITY_PORT_METHODS,
+  appUpdate: APP_UPDATE_PORT_METHODS,
+}
 
 /**
  * 装配层需要的**全部**端口。字段顺序照启动顺序排：判定 → 迁移 → 保护。
@@ -100,6 +156,17 @@ export type MobilePorts = {
   readonly listSnapshots?: () => Promise<readonly SnapshotInfo[]>
   /** 只读安全模式的附加一致性读（摘要/会话互指）；缺省时不判这一项，不猜。 */
   readonly idbConsistency?: () => Promise<IdbConsistencyRead>
+  /**
+   * 平台端口组（11 §6）：生命周期 / 剪贴板音频 / 支付 / 设备身份 / 应用内更新。
+   * 缺一个就失败关闭 —— 「这台机器没有这个能力」必须由实现的 `capability()` 如实报
+   * blocked/degraded，不许装配层假设「大概能用」。
+   */
+  readonly adapters: PlatformPorts
+  /**
+   * F01–F15 的端口分组（见 featurePorts.ts）。缺一项就失败关闭：不塞空对象，
+   * 否则用例跑到运行时才炸，爆炸点离缺端口的地方已经很远了。
+   */
+  readonly features: FeaturePorts
 }
 
 export type RootEnvironment = {
@@ -109,7 +176,7 @@ export type RootEnvironment = {
   readonly capabilities?: Partial<CapabilityReport>
 }
 
-/** 装配出来的三个 feature 用例组。每一组都只依赖注入的端口，不持有平台知识。 */
+/** 装配出来的三个 feature 用例组 + F01–F15 容器（见 assembleFeatures.ts）的并集。 */
 export type RootFeatures = {
   /** 启动判定（F15）：唯一允许回答「能不能建空库」的入口。 */
   readonly boot: {
@@ -123,15 +190,25 @@ export type RootFeatures = {
     run(options?: { readonly label?: string; readonly skipStores?: readonly string[] }): Promise<MigrationRunResult>
     readonly deps: MigrationDeps
   }
-  /** 数据保护：只读安全模式的一致性判定（恢复页要给出 reason 才能让人知道该做什么）。 */
-  readonly dataProtection: {
+  /**
+   * 数据保护：F15 的五个用例（backup / points / status / restore …）**加上**只读安全模式的一致性判定。
+   * `detect()` 留在这里是因为它要同时读迁移状态文件与存储第二见证人 —— 那是装配层把两套端口接起来，
+   * 不是 F15 自己能力（F15 不认识迁移模块）。
+   */
+  readonly dataProtection: FeatureContainers['dataProtection'] & {
     detect(): Promise<SafeModeResult>
   }
-}
+} & Omit<FeatureContainers, 'dataProtection'>
 
 export type RootContainer = {
   readonly platform: MobilePlatform
   readonly capabilities: CapabilityReport
+  /**
+   * 平台端口自报的能力（11 §6「未支持能力须隐藏或给出可理解的不可用原因」）。
+   * 逐项来自各实现的 `capability()`：Web 上剪贴板可能 `degraded/permission-denied`、
+   * 应用内更新 `degraded/notice-only`……界面按这一份如实展示，不自己猜平台。
+   */
+  readonly adapterCapabilities: PlatformCapabilityReport
   readonly ports: MobilePorts
   readonly features: RootFeatures
   /**
@@ -139,6 +216,15 @@ export type RootContainer = {
    * 两个 close 都要跑：一个失败不能把另一个的句柄留在进程里。
    */
   dispose(): Promise<void>
+}
+
+/** 平台端口能力报告：形状跟着各端口 `capability()` 的返回值走（剪贴板是两路能力，不硬拗成一个）。 */
+export type PlatformCapabilityReport = {
+  readonly lifecycle: PortCapability
+  readonly checkout: PortCapability
+  readonly deviceIdentity: PortCapability
+  readonly appUpdate: PortCapability
+  readonly clipboardAudio: ReturnType<ClipboardAudioPort['capability']>
 }
 
 /** 原生基线：六个能力都按目标基线提供；任何一项做不到就该在 env.capabilities 里如实登记。 */
@@ -207,8 +293,49 @@ const assertPorts = (ports: MobilePorts): void => {
   }
 }
 
-/** 状态文件（迁移模块自己的读法）→ 安全模式判定要的粗视图；未知字段不猜。 */
-const toSafeModeStateFile = (state: StateRead): StateFileRead => {
+/**
+ * 平台端口完整性检查。口径同 assertPorts：列全再抛。
+ *
+ * 这里查的是**合同方法**而不是「对象存在」——一个 `checkout: {}` 空对象比缺端口更坏：
+ * 它让装配成功、界面正常渲染，直到用户点「支付」才 TypeError。方法名单取自端口自己的
+ * `*_PORT_METHODS`，合同变了这里自动跟着变。
+ */
+const assertAdapters = (adapters: PlatformPorts | undefined): void => {
+  if (adapters === undefined || adapters === null) {
+    throw new TypeError('composeRoot：缺少端口 adapters（平台端口组：生命周期 / 剪贴板 / 支付 / 设备身份 / 更新）')
+  }
+  const groups = adapters as unknown as Record<string, unknown>
+  const missing: string[] = []
+  for (const key of PLATFORM_PORT_KEYS) {
+    const port = groups[key]
+    if (port === undefined || port === null) {
+      missing.push(key)
+      continue
+    }
+    const members = port as Record<string, unknown>
+    for (const method of PLATFORM_PORT_METHODS[key]) {
+      if (typeof members[method] !== 'function') {
+        missing.push(`${key}.${method}`)
+      }
+    }
+  }
+  if (missing.length > 0) {
+    throw new TypeError(
+      `composeRoot：缺少端口 ${missing.join(', ')}（adapters：平台端口必须实现合同里的全部方法）`
+    )
+  }
+}
+
+/** 逐项读平台端口自报的能力。读的时候不再兜底：端口自己抛错就是装配失败（合同要求它返回 Capability）。 */
+const reportAdapterCapabilities = (adapters: PlatformPorts): PlatformCapabilityReport => ({
+  lifecycle: adapters.lifecycle.capability(),
+  checkout: adapters.checkout.capability(),
+  deviceIdentity: adapters.deviceIdentity.capability(),
+  appUpdate: adapters.appUpdate.capability(),
+  clipboardAudio: adapters.clipboardAudio.capability(),
+})
+
+/** 状态文件（迁移模块自己的读法）→ 安全模式判定要的粗视图；未知字段不猜。 */const toSafeModeStateFile = (state: StateRead): StateFileRead => {
   if (state.kind === 'absent') {
     return { kind: 'absent' }
   }
@@ -232,6 +359,9 @@ export const composeRoot = (env: RootEnvironment): RootContainer => {
   }
   const { ports } = env
   assertPorts(ports)
+  // 平台端口与 F01–F15 的端口分组同样失败关闭：缺一项就不装配，绝不「先跑起来再说」。
+  assertAdapters(ports.adapters)
+  assertFeaturePorts(ports.features)
 
   const bootPorts: BootPorts = {
     clock: ports.clock,
@@ -270,7 +400,13 @@ export const composeRoot = (env: RootEnvironment): RootContainer => {
     target: ports.target,
   }
 
+  // 只装一次：同一份端口分组装出两套容器等于两份真源（accounts/wallet/purchases 的服务类
+  // 还各自带内部状态，装两套就会出现「两个缓存、两个台账」）。
+  const featureContainers = assembleFeatureContainers(ports.features)
+
   const features: RootFeatures = {
+    // F01–F15：端口分组检查完之后一次性装出来（assembleFeatures.ts 只做转发，不做业务）。
+    ...featureContainers,
     boot: {
       decide: async () => decideBoot(await bootFacts()),
       continuation: (decision) => bootContinuation(decision),
@@ -282,6 +418,9 @@ export const composeRoot = (env: RootEnvironment): RootContainer => {
       deps: migrationDeps,
     },
     dataProtection: {
+      // F15 的五个用例（backup / points / inspectPoint / restorePoint / status）原样搬过来，
+      // 再加壳层的只读安全模式判定 detect()。
+      ...featureContainers.dataProtection,
       detect: () =>
         detectInconsistentState({
           readStateFile: async () => toSafeModeStateFile(await readStateFile(ports.stateStore, ports.checksum)),
@@ -295,6 +434,7 @@ export const composeRoot = (env: RootEnvironment): RootContainer => {
   return {
     platform: env.platform,
     capabilities: platformCapabilities(env.platform, env.capabilities),
+    adapterCapabilities: reportAdapterCapabilities(ports.adapters),
     ports,
     features,
     dispose: async () => {

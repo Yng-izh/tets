@@ -179,6 +179,9 @@ test('首选新机不可达时按固定顺序回退旧机，并回传生效 base
 const mock = (run) => {
   const state = { listener: null, removed: 0, cancelled: 0 }
   const bridge = {
+    // W9-05：下载前的门禁已委托给 AppUpdatePort（渠道白名单 / 验签 / 禁降级 / runtimeVersion）。
+    // 验签是其中必需的一环，假桥必须声明「验签通过」才走得到搬运环节（否则按 signature-required 拒绝）。
+    verifySignature: async () => true,
     async addListener(name, callback) {
       assert.equal(name, 'downloadProgress')
       state.listener = callback

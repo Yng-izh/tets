@@ -1,34 +1,31 @@
-import { hasApi } from './capabilities.js'
+import {
+  createWebClipboardAudioPort,
+  type ClipboardAudioPort,
+} from '../infrastructure/platform/index.js'
 
-export const copyText = async (text: string): Promise<boolean> => {
-  try {
-    // 能力探测统一走 capabilities（#209）：`navigator.clipboard` 在非安全上下文里可能是 null，
-    // 老 WebView 上整个 API 都没有 —— 判一次、进缓存，不让每个调用点各写一套 typeof。
-    if (hasApi('navigator.clipboard.writeText')) {
-      await navigator.clipboard.writeText(text)
-      return true
-    }
-  } catch {
-    // 剪贴板权限受限时尝试兼容方式。
-  }
-
-  // 兼容手机通过局域网 HTTP 访问的情况。
-  const textarea = document.createElement('textarea')
-  textarea.value = text
-  textarea.readOnly = true
-  textarea.style.cssText = 'position:fixed;top:0;left:0;opacity:0;font-size:16px'
-
-  try {
-    document.body.appendChild(textarea)
-    textarea.focus({ preventScroll: true })
-    textarea.select()
-    textarea.setSelectionRange(0, textarea.value.length)
-    return document.execCommand('copy')
-  } catch {
-    return false
-  } finally {
-    textarea.remove()
-  }
+/**
+ * 复制文本。
+ *
+ * W9-05 之后**不再自己写剪贴板**：实现走 `ClipboardAudioPort`（`clipboardAudioPort.ts`），
+ * 这里只剩一个兼容壳。
+ *
+ * 两条口径必须钉住：
+ *   1. **失败抛错，绝不返回 false**。端口合同是「拒绝必须抛 `ClipboardAudioError('denied')`」；
+ *      旧实现的 `return false` 把「没写进去」和「写了但没法确认」混成同一个布尔值，而调用点
+ *      一律写成 `if (!(await copyText(x))) showToast(...)` —— 真假两种失败长得一模一样。
+ *      现在失败一定是个异常，调用点要么让它浮出来，要么自己 catch。
+ *   2. **不再有 `document.execCommand('copy')` 兜底**。那条兼容路径（手机走局域网 HTTP 访问时）
+ *      返回的 true/false 本身就是猜测：该 API 已被浏览器废弃，多数 WebView 返回 true 却什么都没写。
+ *      端口把「不是安全上下文」如实报成 `insecure-context` 的能力阻断 —— 报错好过假成功。
+ *
+ * 返回值仍标注 `boolean` 只是为了不动调用方签名：成功恒为 `true`，失败必然抛。
+ */
+export const copyText = async (
+  text: string,
+  port: ClipboardAudioPort = createWebClipboardAudioPort()
+): Promise<boolean> => {
+  await port.writeText(text)
+  return true
 }
 
 /** 剪贴板能稳定写入的上限：超过后浏览器/WebView 会静默截断或返回伪成功，改为提供「保存 TXT」出口。 */

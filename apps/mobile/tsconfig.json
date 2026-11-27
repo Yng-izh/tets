@@ -14,5 +14,9 @@
       "@jingluo/ui-native/*": ["../../packages/ui-native/src/*"]
     }
   },
-  "include": ["src", "../../packages/ui-native/src"]
+  // W9-05 起装配层会 import F01–F15 的公开入口，那些文件引用 rspack DefinePlugin 注入的
+  // `__ENDPOINTS__` / `__APP_VERSION__` 等标识符。它们的声明在根 `src/env.d.ts`，而 include 只列了
+  // `apps/mobile/src`，所以必须显式把这份 d.ts 收进来 —— 否则移动端类型门禁会因为「看不见别人的
+  // 全局声明」而报一堆 TS2304（与本次改动无关的假红）。只收声明文件，不把整个根 src 拉进来。
+  "include": ["src", "../../packages/ui-native/src", "../../src/env.d.ts"]
 }
