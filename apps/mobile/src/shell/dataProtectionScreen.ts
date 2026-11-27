@@ -296,13 +296,9 @@ export const buildDataProtectionView = async (deps: ScreenDeps): Promise<DataPro
     points = { ok: false, rows: [], verified: 0, problem: `读取恢复点目录失败：${describeError(pointsResult.error)}` }
     problems.push(points.problem as string)
   } else if (!pointsResult.value.ok) {
-    points = {
-      ok: false,
-      rows: [],
-      verified: 0,
-      problem: `恢复点目录读不到（${pointsResult.value.reason}）：${pointsResult.value.detail}`,
-    }
-    problems.push(points.problem)
+    const readProblem = `恢复点目录读不到（${pointsResult.value.reason}）：${pointsResult.value.detail}`
+    points = { ok: false, rows: [], verified: 0, problem: readProblem }
+    problems.push(readProblem)
   } else {
     const rows = pointsResult.value.points.map(toPointRow)
     points = { ok: true, rows, verified: pointsResult.value.verified, problem: null }

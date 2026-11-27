@@ -314,7 +314,7 @@ export const createMobileEnvironmentLoader = (seed: EnvironmentSeed | null = nul
           { kind: 'port-slot', name: slot, detail: `缺成员 ${missingMembers.join(', ')}` },
         ])
       }
-      built[slot] = ports as never
+      ;(built as Record<string, unknown>)[slot] = ports
     }
 
     // 到这里四个槽位都已通过成员检查（built 的键由 PORT_SLOTS 决定），逐个取回带类型的形状。

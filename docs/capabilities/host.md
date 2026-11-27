@@ -4,9 +4,9 @@
 >
 > **快照基准：`acf6826`**（`origin/main` tip，2026-11-19 12:28:21 +0800）· 采集时间：2026-11-19 18:55 (+0800)
 >
-> **扫描范围**：`src/**` 的 **470** 个源文件。
+> **扫描范围**：`src/**` 的 **487** 个源文件。
 >
-> 拆分：`.ts` **411** / `.tsx` **58** / `.html` **1** = **470**（按实时复算：`src/**` 去 vendored 后的 `.ts / .tsx / .html` 全量）。上一版写 282，差额 5 个源文件是 W6-A/B/C 合入后新增的（`services/net/probe.ts`、`services/chat/pure/autoTitleQueue.ts`、`components/settings/restoreEntry.ts`、`components/settings/RestoreSnapshots.tsx`、`components/settings/ArchivePassphraseField.tsx`）。
+> 拆分：`.ts` **428** / `.tsx` **58** / `.html` **1** = **487**（按实时复算：`src/**` 去 vendored 后的 `.ts / .tsx / .html` 全量）。上一版写 282，差额 5 个源文件是 W6-A/B/C 合入后新增的（`services/net/probe.ts`、`services/chat/pure/autoTitleQueue.ts`、`components/settings/restoreEntry.ts`、`components/settings/RestoreSnapshots.tsx`、`components/settings/ArchivePassphraseField.tsx`）。
 >
 > **本盘点只审计、只出单、只做工具，不修任何代码。** 每条真实漏洞都另开独立 Issue（见「真实漏洞与拆单」），修复在各自单里做，不在 #209 的 PR 里改产品代码。
 >
@@ -36,7 +36,7 @@
 
 ## 盘点表
 
-**总计 142 条命中**（`已有兜底` 74 / `无风险` 55 / `真实漏洞` 5 / `需动态验证` 8）；风险分布：高 4、中 9、低 129。
+**总计 147 条命中**（`已有兜底` 76 / `无风险` 58 / `真实漏洞` 5 / `需动态验证` 8）；风险分布：高 4、中 9、低 134。
 
 | 文件:行 | 假设内容 | 类别 | 风险(高/中/低) | 处置(已有兜底/需探测/需动态验证/拆单) |
 | --- | --- | --- | --- | --- |
@@ -65,7 +65,12 @@
 | `src/index.html:362` | localStorage 在无痕 / 配额满 / 分区存储受限时抛错，写入必须自带 try…catch | 3 | 低 | 已有兜底 |
 | `src/index.html:472` | navigator.clipboard 非安全上下文下整体为 undefined（局域网 http 打开就不是安全上下文） | 3 | 低 | 已有兜底 |
 | `src/infrastructure/platform/deviceIdentityPortWeb.ts:46` | localStorage 在无痕 / 配额满 / 分区存储受限时抛错，写入必须自带 try…catch | 3 | 低 | 已有兜底 |
+| `src/infrastructure/platform/native/netSseNative.ts:152` | ReadableStream.getReader 引入于 Chrome 43，83 必有；真正要防的是 body 为 null | 3 | 低 | 已有兜底 |
+| `src/infrastructure/platform/native/netSseNative.ts:170` | ReadableStream.getReader 引入于 Chrome 43，83 必有；真正要防的是 body 为 null | 3 | 低 | 已有兜底 |
+| `src/infrastructure/platform/native/netSseNative.ts:259` | ReadableStream.getReader 引入于 Chrome 43，83 必有；真正要防的是 body 为 null | 3 | 低 | 已有兜底 |
 | `src/infrastructure/storage/bridgeMigration/bytes.ts:26` | Body.text/arrayBuffer 引入于 Chrome 76，83 必有 | 3 | 低 | 已有兜底 |
+| `src/infrastructure/storage/bridgeMigration/webviewIdbExtractor.ts:303` | FileReader 引入于 Chrome 6，83 必有 | 3 | 低 | 已有兜底 |
+| `src/infrastructure/storage/bridgeMigration/webviewIdbExtractor.ts:379` | localStorage 在无痕 / 配额满 / 分区存储受限时抛错，写入必须自带 try…catch | 3 | 低 | 已有兜底 |
 | `src/infrastructure/storage/sqlite/repository.ts:306` | Body.text/arrayBuffer 引入于 Chrome 76，83 必有 | 3 | 低 | 已有兜底 |
 | `src/services/api/apiConfig.ts:85` | localStorage 在无痕 / 配额满 / 分区存储受限时抛错，写入必须自带 try…catch | 3 | 低 | 已有兜底 |
 | `src/services/api/apiConfig.ts:94` | localStorage 在无痕 / 配额满 / 分区存储受限时抛错，写入必须自带 try…catch | 3 | 低 | 已有兜底 |
@@ -254,11 +259,11 @@
 
 | 能力 | 命中 | 已有兜底 | 无风险 | 真实漏洞 | 需动态验证 |
 | --- | --- | --- | --- | --- | --- |
-| `localStorage` | 26 | 18 | 8 | 0 | 0 |
+| `localStorage` | 27 | 18 | 9 | 0 | 0 |
 | `Body.text/arrayBuffer` | 24 | 11 | 13 | 0 | 0 |
 | `AbortController` | 14 | 14 | 0 | 0 | 0 |
+| `ReadableStream.getReader` | 10 | 5 | 5 | 0 | 0 |
 | `Capacitor.isNativePlatform` | 9 | 2 | 7 | 0 | 0 |
-| `ReadableStream.getReader` | 7 | 3 | 4 | 0 | 0 |
 | `URL.createObjectURL` | 7 | 3 | 4 | 0 | 0 |
 | `URL.revokeObjectURL` | 7 | 2 | 5 | 0 | 0 |
 | `Capacitor.registerPlugin` | 5 | 1 | 0 | 0 | 4 |
@@ -272,16 +277,16 @@
 | `AudioContext` | 2 | 1 | 0 | 0 | 1 |
 | `CSS.escape` | 2 | 2 | 0 | 0 | 0 |
 | `Capacitor.isPluginAvailable` | 2 | 1 | 1 | 0 | 0 |
+| `FileReader` | 2 | 0 | 2 | 0 | 0 |
 | `createImageBitmap` | 2 | 2 | 0 | 0 | 0 |
 | `navigator.clipboard` | 2 | 1 | 1 | 0 | 0 |
 | `Blob.prototype.stream` | 1 | 0 | 1 | 0 | 0 |
-| `FileReader` | 1 | 0 | 1 | 0 | 0 |
 | `QuotaExceededError` | 1 | 0 | 1 | 0 | 0 |
 | `canvas.toBlob` | 1 | 0 | 0 | 0 | 1 |
 | `canvas.toDataURL` | 1 | 0 | 1 | 0 | 0 |
 | `fetch 响应体 clone` | 1 | 0 | 0 | 1 | 0 |
 
-**总计 142 条命中**（`已有兜底` 74 / `无风险` 55 / `真实漏洞` 5 / `需动态验证` 8）；风险分布：高 4、中 9、低 129。
+**总计 147 条命中**（`已有兜底` 76 / `无风险` 58 / `真实漏洞` 5 / `需动态验证` 8）；风险分布：高 4、中 9、低 134。
 
 ## 未覆盖的边界
 

@@ -111,7 +111,8 @@ export const ShellRuntimeProvider = ({
   readonly children: ReactNode
 }): ReactNode => <ShellRuntimeContext.Provider value={value}>{children}</ShellRuntimeContext.Provider>
 
-type ErrorBoundaryProps = { readonly children: ReactNode }type ErrorBoundaryState = { readonly message: string | undefined }
+type ErrorBoundaryProps = { readonly children: ReactNode }
+type ErrorBoundaryState = { readonly message: string | undefined }
 
 /**
  * 全局错误边界。React 只支持 class 组件做边界，这是唯一一处 class。
