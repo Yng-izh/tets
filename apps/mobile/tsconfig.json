@@ -1,0 +1,18 @@
+{
+  // 为什么需要这份配置：根 tsconfig 的 include 只有 ["src", "rspack.config.ts"]（Web 树），
+  // apps/ 下的屏幕与 ViewModel 完全不在类型检查范围里。extends 根配置以保持同一套 strict 开关。
+  //
+  // paths：本仓库没有 pnpm workspace 链接（也不许 install），所以 `@jingluo/ui-native`
+  // 靠 paths 映射到 packages/ui-native/src；真接 Expo 后应改为 workspace 依赖并删掉 paths。
+  //
+  // 门禁：npx tsc -p apps/mobile --noEmit
+  // paths 相对本文件解析；不要写 baseUrl —— TypeScript 7 已移除该选项（实测报 TS5102）
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@jingluo/ui-native": ["../../packages/ui-native/src/index.ts"],
+      "@jingluo/ui-native/*": ["../../packages/ui-native/src/*"]
+    }
+  },
+  "include": ["src", "../../packages/ui-native/src"]
+}
