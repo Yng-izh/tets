@@ -17,6 +17,9 @@
  * 硬规则（写在代码里，不是写在注释里）
  *   1. `SKIP(env)` 永远不算 PASS：它和 `NOT_RUN`/`BLOCKED` 一样让整体退出码变成 2（必需证据缺失）。
  *      用例自己用退出码 77 表示 SKIP(env)（tests/run-layer.mjs 的 SKIP_CODE），本脚本照抄这个口径。
+ *      SKIP(env) 有三个来源，全部只写「缺什么」，不写 PASS：
+ *        a) 用例自己退出 77；b) step.precheck（缺 adb / 缺 e2e 环境）；
+ *        c) step.probe 探测不到输入文件（例如一个 APK 产物都没有 → 没有东西可检）。
  *   2. 任何 `FAIL` → 整体退出码 1。
  *   3. 没跑的东西绝不写成 PASS：命令不存在、脚本缺失、环境缺件一律落 `NOT_RUN` / `SKIP(env)`。
  *   4. `DEFERRED_SCOPE` 只允许出现在 B15 / B18 / G-DR；别处出现即脚本自身报错。
@@ -31,9 +34,15 @@
  *   contracts | migration | backup | recovery | compatibility | deliverables
  *   build | security | ux | perf | evolution | release | all
  *
- * 为什么不改 package.json：多个 WP 并发写同一仓库，改 package.json 会和他人的写集冲突。
- * 门禁步骤全部复用 `package.json` 里**已存在**的脚本所指向的真实文件（不另造实现），
- * 只用 `node <path>` 直接调用，不经过 pnpm/npm。
+ * 与 package.json 的关系（W7-8 起）
+ *   §11.2 点名的命令名已写进 `package.json` → `scripts`：`verify:refactor` / `test:contracts` /
+ *   `test:migration` / `test:backup` / `test:recovery` / `test:compatibility` / `test:perf`。每一条都指向
+ *   仓库里**真实存在**的文件，或 `node tests/run-layer.mjs <层> --only <前缀>`（逐个前缀都实跑过、匹配数 ≥1）；
+ *   没有一条是空壳命令。§11.2 里本仓库**还没有真实实现**的（`test:disaster-recovery` /
+ *   `test:mobile:unit` / `test:mobile:e2e:*` / `build:mobile:*`）一律不写 —— 造一个跑不出证据的命令
+ *   比缺命令更糟。
+ *   门禁步骤本身仍只用 `node <path>` 直接调用（不经过 pnpm/npm）：这个脚本要在没有 pnpm 的环境里
+ *   也能给出结论，pnpm script 只是同一批文件的人体工学别名。
  *
  * 退出码：0 全通过；1 有 FAIL；2 必需证据缺失（NOT_RUN/SKIP(env)/BLOCKED）或脚本自身错误。
  */
@@ -109,6 +118,60 @@ const chk = (gate, groups, script, spec, extraArgs = [], timeoutMs = 300000) => 
   args: [script, ...extraArgs],
   timeoutMs,
 })
+
+/**
+ * G-SEC / G-BUILD：发布包不得 debuggable。
+ * 判据脚本的用法是 `node scripts/check-apk-debuggable.mjs <apk> [更多.apk…]`，**必须给 APK 路径**；
+ * 不给参数 = 用法错误 exit 2 = 结构上永不 PASS（修前就是这样：G-SEC 恒 NOT_RUN）。
+ * 所以这一步先探测 Gradle 默认产物目录，把找到的 .apk 全部传进去；
+ * 一个都没有 = **没有产物可检** = SKIP(env)（未取得证据、不计 PASS），而**不是** NOT_RUN
+ * （NOT_RUN 的语义是「入口不存在 / 工具坏了」，会把「本机没出包」和「关卡坏了」混成一件事）。
+ *
+ * 注：这两个函数必须定义在 STEPS 之前 —— STEPS 是模块顶层的数组字面量，里面直接引用 probeApk。
+ */
+const APK_DIR = 'android/app/build/outputs/apk'
+const findApkArtifacts = () => {
+  const found = []
+  const walk = (dir) => {
+    let entries
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else if (entry.isFile() && entry.name.toLowerCase().endsWith('.apk')) {
+        found.push(path.relative(ROOT, full).split(path.sep).join('/'))
+      }
+    }
+  }
+  walk(path.join(ROOT, APK_DIR))
+  return found.sort()
+}
+
+/** probe：返回 { args } 交给脚本，或 { skip } 落 SKIP(env)。 */
+const probeApk = () => {
+  const apks = findApkArtifacts()
+  if (apks.length === 0) {
+    return {
+      skip: `没有 APK 产物可检：${APK_DIR}/**/*.apk 一个都没有（本机未出包，check-apk-debuggable 无输入可判）；按 17 G-SEC 的 fail-closed 口径这里不给 PASS`,
+    }
+  }
+  return { args: apks }
+}
+
+/**
+ * G-PERF：17 §11.2 `test:perf` 的实现是 `scripts/perf-bench.mjs`（W7-6 交付，分支 wp/w7-6@98262745，
+ * 本 WP 只做接入、不实现）。兼容分支（两边的仓库状态都要能跑）：
+ *   文件在 → `node scripts/perf-bench.mjs --json` 真跑，退出码按脚本自身语义走
+ *            （0 通过 / 1 断言失败 / 2 判不出）；**非 0 绝不记 PASS**。
+ *   文件不在（例如本 worktree 还没合入 wp/w7-6） → 保持 NOT_RUN，并写清是「入口未合入」而不是「本仓库没有」。
+ * 存在性在**运行时**判一次，既不是「永远 NOT_RUN」，也不是「假装跑过」。
+ */
+const PERF_BENCH = 'scripts/perf-bench.mjs'
+const perfBenchReady = fs.existsSync(path.join(ROOT, PERF_BENCH))
 
 const STEPS = [
   // ── G-ARCH：17 §11.3「新架构违规 0、循环 0」 ──
@@ -205,7 +268,19 @@ const STEPS = [
   chk('G-SEC', ['security'], 'scripts/check-hardcoded-ip.mjs', '17 G-SEC（硬编码地址）'),
   chk('G-SEC', ['security'], 'scripts/check-hardcoded-ports.mjs', '17 G-SEC（硬编码端口）'),
   chk('G-SEC', ['security'], 'scripts/check-keystore-config.mjs', '17 G-SEC（签名材料不落仓库）'),
-  chk('G-SEC', ['security'], 'scripts/check-apk-debuggable.mjs', '17 G-SEC / G-BUILD（发布包不得 debuggable）'),
+  // 修前这条写成 chk('G-SEC', …, 'scripts/check-apk-debuggable.mjs', …)：不带 APK 路径 = 用法错误
+  // exit 2 = 恒 NOT_RUN，结构上永不 PASS。现在改成「先 probe 产物，再把 .apk 全传给脚本」：
+  // 有产物 → 真判（clean=0 PASS / debuggable=1 FAIL / 判不出=2 NOT_RUN）；
+  // 无产物 → SKIP(env)「没有产物可检」，仍不计 PASS。
+  {
+    gate: 'G-SEC',
+    groups: ['security'],
+    id: 'node scripts/check-apk-debuggable.mjs <探测到的 .apk>',
+    spec: `17 G-SEC / G-BUILD（发布包不得 debuggable；无 ${APK_DIR}/**/*.apk 时 SKIP(env)，不是 PASS）`,
+    script: 'scripts/check-apk-debuggable.mjs',
+    probe: probeApk,
+    timeoutMs: 300000,
+  },
   unit('G-SEC', ['security'], 'p3d-secure-store-contract', '10 §5.11 凭据隔离（SecureStore 合同）'),
   unit('G-SEC', ['security'], 'p3e-', '10 §5.11 脱敏合同 / sink 环形缓冲'),
   unit('G-SEC', ['security'], 'p3e2-', '10 §5.11 脱敏泄漏负向用例'),
@@ -215,9 +290,12 @@ const STEPS = [
     gate: 'G-UX',
     groups: ['ux'],
     id: 'node tests/run-layer.mjs e2e',
-    spec: '17 G-UX（关键动作可达）',
+    spec: '17 G-UX（关键动作可达）/ 17 §11.2 test:mobile:unit+e2e 的本地可执行部分（tests/e2e）：缺 E2E_API_KEY 或 :5181 无服务 → SKIP(env)',
     args: ['tests/run-layer.mjs', 'e2e'],
     timeoutMs: 900000,
+    // 修前没有 precheck：没起服务就 ERR_CONNECTION_REFUSED、缺 E2E_API_KEY 也被算成 FAIL。
+    // 现在先判前置环境；放行之后断言红仍然照实记 FAIL（不许把真红吞成 SKIP(env)）。
+    precheck: 'e2e-env',
   },
   {
     gate: 'G-UX',
@@ -229,14 +307,38 @@ const STEPS = [
     precheck: 'android-device',
   },
 
-  // ── G-PERF：本仓库尚无 test:perf 入口，如实记 NOT_RUN ──
+  // ── G-PERF：L0 数据面基准（scripts/perf-bench.mjs，W7-6）+ 真机性能证据（仍缺，如实 NOT_RUN）──
+  // 为什么拆两步：这是两件不同的证据。
+  //   ① L0 基准：文件在就真跑（--json），退出码按脚本语义映射；不在就 NOT_RUN「入口未合入」。
+  //   ② 真机 UI 帧率 / IO / 低端机 PBKDF2：W7-6 明确没有用 L0 数字顶替真机项，本仓库也没有真机
+  //      实测样本 —— 这条**永远** NOT_RUN。G-PERF 的门禁状态因此不会因为「L0 跑绿」变成 PASS
+  //      （NOT_RUN 在 GATE_STATUS_PRIORITY 里高于 PASS）。
+  perfBenchReady
+    ? {
+        gate: 'G-PERF',
+        groups: ['perf'],
+        id: `node ${PERF_BENCH} --json`,
+        spec: '16 §10 / 17 §11.2 test:perf：L0 数据面基准（固定 benchmark fixture → JSON 对比报告）',
+        args: [PERF_BENCH, '--json'],
+        timeoutMs: 900000,
+      }
+    : {
+        gate: 'G-PERF',
+        groups: ['perf'],
+        id: `node ${PERF_BENCH} --json（17 §11.2 test:perf）`,
+        spec: '16 §10 / 17 §11.2 test:perf：L0 数据面基准（固定 benchmark fixture → JSON 对比报告）',
+        notRunReason: `${PERF_BENCH} 不存在：W7-6 的实现（wp/w7-6@98262745）尚未合入本 worktree / integration-p3 基线，L0 基准本次没有执行（package.json 已按 §11.2 声明 test:perf，本 worktree 直接跑它会模块找不到）；这不是「本仓库没有实现」`,
+      },
   {
     gate: 'G-PERF',
     groups: ['perf'],
-    id: 'node scripts/perf-bench.mjs（17 §11.2 test:perf）',
+    id: '真机性能证据（16 §10：UI 帧率 / IO / 低端机 PBKDF2）',
     spec: '16 §10 / 17 G-PERF：真实 release 设备原始指标与 P50/P95',
-    notRunReason:
-      '本仓库没有 test:perf / 基准夹具入口（package.json 无该脚本，scripts/ 下无实现）；16 §10 的 P50/P95 门槛无实测样本，性能证据等级见 performance.json（EMU / NOT_RUN 混合）',
+    notRunReason: `${
+      perfBenchReady
+        ? 'L0 数据面基准已实现并执行'
+        : `${PERF_BENCH} 尚未在本 worktree 落地（W7-6 分支未合入），L0 数据面基准未执行`
+    }；真机 UI 帧率 / IO / 低端机 PBKDF2 仍 NOT_RUN —— W7-6 没有把任何真机项用 L0 数字顶替，本仓库也没有真机实测样本，性能证据等级见 performance.json`,
   },
 
   // ── G-COMPAT：C01–C16、历史 fixture、最低/主流系统矩阵 ──
@@ -330,6 +432,33 @@ const assertDeferredScope = () => {
   return problems
 }
 
+/**
+ * 步骤表接线自检（W7-8）：precheck / probe 是字符串与函数两种「按名字接线」的钩子，
+ * 拼错一个字母就会让门禁**悄悄当没事**（未知 precheck 静默返回 undefined = 放行）。
+ * 所以执行前对一遍：名字必须真的注册过，probe 必须带 script，其它步骤必须能拼出一条命令。
+ * 判不过同样是脚本自身错误（exit 2），不进入执行。
+ */
+const assertStepWiring = () => {
+  const problems = []
+  for (const step of STEPS) {
+    if (step.precheck !== undefined && !(step.precheck in PRECHECKS)) {
+      problems.push(`步骤 "${step.id}" 用了未注册的 precheck "${step.precheck}"（会让门禁静默放行）`)
+    }
+    if (step.probe !== undefined && typeof step.probe !== 'function') {
+      problems.push(`步骤 "${step.id}" 的 probe 必须是函数`)
+    }
+    if (typeof step.probe === 'function' && !step.script) {
+      problems.push(`步骤 "${step.id}" 有 probe 却没有 script，探测出来的参数没有可跑的命令`)
+    }
+    const runnable = typeof step.probe === 'function' || Array.isArray(step.args) || step.internal !== undefined
+    const nonExecuting = step.deferred === true || typeof step.notRunReason === 'string'
+    if (!runnable && !nonExecuting) {
+      problems.push(`步骤 "${step.id}" 既没有 args/probe/internal，也没标 deferred/notRunReason —— 它会被当成跑过`)
+    }
+  }
+  return problems
+}
+
 // ───────────────────────────────────────────────────────── 执行器
 const nowIso = () => new Date().toISOString()
 
@@ -339,11 +468,71 @@ const hasCommand = (cmd) => {
   return r.error === undefined && r.status === 0
 }
 
-const precheckFails = (step) => {
-  if (step.precheck !== 'android-device') return undefined
+/**
+ * 同步 TCP 可达性探测：起一个 `node -e` 子进程连一次，连上 exit 0、否则 exit 1。
+ * 为什么不在本进程用 net.connect：main() 全程同步（spawnSync 串行跑门禁），为了一个探测把它改成
+ * async 会把所有步骤的顺序与错误处理翻新一遍；子进程探测还能自带超时上限，不会把门禁挂死。
+ */
+const tcpReachable = (host, port, timeoutMs = 1500) => {
+  const script = [
+    "const net = require('node:net')",
+    'const sock = net.connect({ host: process.argv[1], port: Number(process.argv[2]) })',
+    'const done = (code) => { try { sock.destroy() } catch {} process.exit(code) }',
+    'sock.setTimeout(Number(process.argv[3]))',
+    "sock.on('connect', () => done(0))",
+    "sock.on('timeout', () => done(1))",
+    "sock.on('error', () => done(1))",
+  ].join('\n')
+  const result = spawnSync(NODE, ['-e', script, host, String(port), String(timeoutMs)], {
+    encoding: 'utf8',
+    timeout: timeoutMs + 5000,
+  })
+  return result.status === 0
+}
+
+/**
+ * G-UX e2e 层的前置环境：真上游 API Key + 可连的静态服务（默认 127.0.0.1:5181）。
+ * 缺任一 → SKIP(env)。**只做前置判定**：一旦放行，真实断言红了仍然是 FAIL，
+ * 不许把「连上了但断言不过」也吞成 SKIP(env)（那是把真红洗白）。
+ */
+const e2eEnvProblem = () => {
+  const missing = []
+  if (!process.env.E2E_API_KEY) {
+    missing.push('E2E_API_KEY 未设置（tests/e2e/real-upstream.test.mjs 必需真上游密钥）')
+  }
+  const rawUrl = process.env.APP_URL ?? process.env.E2E_APP_URL ?? 'http://127.0.0.1:5181'
+  let host = '127.0.0.1'
+  let port = 5181
+  let urlOk = true
+  try {
+    const parsed = new URL(rawUrl)
+    host = parsed.hostname.replace(/^\[|\]$/g, '')
+    port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80))
+  } catch {
+    urlOk = false
+    missing.push(`APP_URL/E2E_APP_URL 不是合法 URL：${rawUrl}`)
+  }
+  // 两项独立判、各写一条：缺 key 和缺服务经常同时成立，只报一条会让人补一半又跑一次。
+  if (urlOk && !tcpReachable(host, port)) {
+    missing.push(
+      `没有服务在 ${host}:${port} 上（${rawUrl}；e2e 需要先部署 dist 静态服务，默认 127.0.0.1:5181 —— 否则 tests/e2e/diagnostics-upload.test.mjs 会 ERR_CONNECTION_REFUSED，那是环境缺件不是产品缺陷）`
+    )
+  }
+  if (missing.length === 0) return undefined
+  return `e2e 环境缺件：${missing.join('；')}`
+}
+
+/** 前置条件判定表：返回 undefined = 可以执行；返回字符串 = SKIP(env) 的原因。 */
+const PRECHECKS = {
   // G-UX device 层需要真机/模拟器。没有 adb（或 adb 起不来）就是环境缺件 → SKIP(env)，不是 PASS。
-  if (hasCommand('adb')) return undefined
-  return '环境没有可用的 adb（无 Android 真机/模拟器），device 层无法执行'
+  'android-device': () =>
+    hasCommand('adb') ? undefined : '环境没有可用的 adb（无 Android 真机/模拟器），device 层无法执行',
+  'e2e-env': e2eEnvProblem,
+}
+
+const precheckFails = (step) => {
+  const check = step.precheck ? PRECHECKS[step.precheck] : undefined
+  return check ? check() : undefined
 }
 
 fs.mkdirSync(LOG_DIR, { recursive: true })
@@ -536,6 +725,12 @@ const main = () => {
     for (const p of deferredProblems) console.error(`  - ${p}`)
     return 2
   }
+  const wiringProblems = assertStepWiring()
+  if (wiringProblems.length > 0) {
+    console.error('[verify-refactor] 步骤表接线自检失败（precheck/probe/命令缺件 = 脚本自身错误）：')
+    for (const p of wiringProblems) console.error(`  - ${p}`)
+    return 2
+  }
 
   if (listOnly) {
     for (const gate of GATE_ORDER) {
@@ -543,7 +738,15 @@ const main = () => {
       if (rows.length === 0) continue
       console.log(`${gate}  (${rows.length} 步)`)
       for (const s of rows) {
-        const kind = s.deferred ? 'DEFERRED_SCOPE' : s.notRunReason ? 'NOT_RUN' : s.internal ? 'internal' : 'external'
+        const kind = s.deferred
+          ? 'DEFERRED_SCOPE'
+          : s.notRunReason
+            ? 'NOT_RUN'
+            : s.internal
+              ? 'internal'
+              : typeof s.probe === 'function'
+                ? 'external(probe)'
+                : 'external'
         console.log(`  [${kind}] ${s.id}  ← ${s.spec}`)
       }
     }
@@ -604,12 +807,42 @@ const main = () => {
       console.log(`${pad(label, 62)} ${pad(S.NOT_RUN, 14)} ${pad('0ms', 8)} ${step.notRunReason.split('；')[0]}`)
       continue
     }
-    const envProblem = precheckFails(step)
+    // probe：先探测输入文件再决定参数（目前只有 APK debuggable 关卡）。
+    // 探测不到输入 → SKIP(env)「没有产物可检」；探测到了 → 用真实参数跑，退出码说了算。
+    let active = step
+    if (typeof step.probe === 'function') {
+      const probed = step.probe()
+      if (probed.skip) {
+        const row = {
+          id: step.id,
+          gate: step.gate,
+          spec: step.spec,
+          status: S.SKIP_ENV,
+          reason: probed.skip,
+          elapsedMs: 0,
+          startedAt: nowIso(),
+          logFile: null,
+          command: `（不执行：${probed.skip}）`,
+          exitCode: null,
+        }
+        rows.push(row)
+        console.log(`${pad(label, 62)} ${pad(S.SKIP_ENV, 14)} ${pad('0ms', 8)} ${probed.skip}`)
+        continue
+      }
+      active = {
+        ...step,
+        args: [step.script, ...probed.args],
+        id: `node ${step.script} ${probed.args.join(' ')}`,
+      }
+      console.log(`${pad(label, 62)} … probe 到 ${probed.args.length} 个输入：${probed.args.join(' ')}`)
+    }
+
+    const envProblem = precheckFails(active)
     if (envProblem) {
       const row = {
-        id: step.id,
-        gate: step.gate,
-        spec: step.spec,
+        id: active.id,
+        gate: active.gate,
+        spec: active.spec,
         status: S.SKIP_ENV,
         reason: envProblem,
         elapsedMs: 0,
@@ -624,11 +857,11 @@ const main = () => {
     }
 
     let row
-    if (step.internal === 'deliverables') {
+    if (active.internal === 'deliverables') {
       row = checkDeliverables()
     } else {
       console.log(`${pad(label, 62)} … running`)
-      row = runExternal(step, index, verbose)
+      row = runExternal(active, index, verbose)
       // 用 \r 覆盖 running 行会与 Windows 控制台混排；直接再打印一行结果（日志里顺序更清楚）
     }
     rows.push(row)
