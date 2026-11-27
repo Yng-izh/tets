@@ -65,6 +65,18 @@ const stripComments = (source) => {
   return out
 }
 
+/**
+ * P2-8 的唯一豁免：语句级 `import type ... from '<…/i18n…>'`。
+ * TypeScript 编译时整句擦除（tsconfig isolatedModules），不产生运行时依赖边；
+ * 守卫要拦的是运行时平台依赖。豁免只针对 i18n 的类型导入：
+ *   - `import { translate } from '…/i18n/…'`（值导入）仍然违规；
+ *   - `import type … from 'react' / 'idb' / '@capacitor/*' / store / polyfills` 仍然违规；
+ *   - 行内 `import { type X }` 不在豁免内（保守处理）。
+ * 豁免语句在扫描与闭包遍历之前整句剔除，所以闭包也不会顺着它走进 i18n 的传递依赖图。
+ */
+const I18N_TYPE_IMPORT = /\bimport\s+type\s+[^'"`;]*?\bfrom\s*['"](?:[^'"]*\/)?i18n(?:\/[^'"]*)?['"]/g
+const stripI18nTypeImports = (code) => code.replace(I18N_TYPE_IMPORT, '')
+
 /** 抽出所有 import / export-from / 动态 import 的模块说明符 */
 const specifiersOf = (code) => {
   const found = []
@@ -110,7 +122,7 @@ const FORBIDDEN_GLOBAL = [
 
 /** 扫一段源码，返回命中的违规名（去重） */
 export const scanSource = (source) => {
-  const code = stripComments(source)
+  const code = stripI18nTypeImports(stripComments(source))
   const hits = new Set()
   for (const specifier of specifiersOf(code)) {
     for (const rule of FORBIDDEN_SPECIFIER) {
@@ -155,7 +167,7 @@ const closureOf = (entries) => {
     if (seen.has(file)) continue
     const source = fs.readFileSync(file, 'utf8')
     seen.set(file, source)
-    for (const specifier of specifiersOf(stripComments(source))) {
+    for (const specifier of specifiersOf(stripI18nTypeImports(stripComments(source)))) {
       if (!specifier.startsWith('.')) continue
       if (/\.(css|svg|json)$/.test(specifier)) continue
       const target = resolveRelative(file, specifier)
@@ -176,7 +188,10 @@ const pureFiles = fs.existsSync(pureDir)
   : []
 
 test('[0] pure/ 目录存在且非空（防止守卫扫空目录后空转通过）', () => {
-  assert.ok(pureFiles.length >= 2, `pure/ 下文件数 ${pureFiles.length}，应至少包含 requestBody / contextBudget`)
+  assert.ok(
+    pureFiles.length >= 4,
+    `pure/ 下文件数 ${pureFiles.length}，应至少包含 requestBody / contextBudget / streamNotice / waitStage`
+  )
 })
 
 test('[1] 直接依赖：pure/ 下每个文件零平台依赖', () => {
@@ -210,7 +225,11 @@ test('[3] 负向自证：违规样本逐条被扫出，干净样本零命中', (
     ["import { openDB } from 'idb'", 'import:idb'],
     ["import { Capacitor } from '@capacitor/core'", 'import:@capacitor'],
     ["import { useChatStore } from './store.js'", 'import:store'],
-    ["import type { TranslationKey } from '../../i18n/index.js'", 'import:i18n'],
+    // i18n 的值导入仍然违规；只有语句级 `import type` 从 i18n 取类型被豁免（见 I18N_TYPE_IMPORT）
+    ["import { translate } from '../../i18n/index.js'", 'import:i18n'],
+    ["import { type TranslationKey, translate } from '../../i18n/index.js'", 'import:i18n'],
+    ["import type { Locale } from 'react'", 'import:react'],
+    ["import type { X } from '@capacitor/core'", 'import:@capacitor'],
     ["export * from '../../polyfills/legacy.js'", 'import:polyfills'],
     ["const m = await import('@capacitor/browser')", 'import:@capacitor'],
     ['const w = window.innerWidth', 'global:window.'],
@@ -240,6 +259,9 @@ test('[3] 负向自证：违规样本逐条被扫出，干净样本零命中', (
     // 字面量动态 import、字符串里含 // 或 /* 但不含违规，均不误报
     "const u = 'http://example.com/*'\nexport const d = () => import('./other.js')",
     "export const s = 'self-contained'\nexport const t = 'myself.'",
+    // P2-8 唯一豁免：语句级 import type 从 i18n 取类型（含多行写法）
+    "import type { TranslationKey } from '../../../i18n/index.js'\nexport const e = 1",
+    "import type {\n  TranslationKey,\n  TranslationMessage,\n} from '../../../i18n/index.js'\nexport const f = 1",
   ]
   for (const source of clean) {
     assert.deepEqual(scanSource(source), [], `干净样本被误报：${source}`)

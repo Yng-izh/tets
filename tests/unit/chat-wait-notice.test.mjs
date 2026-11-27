@@ -14,8 +14,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { installTsResolve } from '../helpers/dom-env.mjs'
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8')
+
+// P2-8：streamNotice.ts 现在是 `export * from './pure/streamNotice.js'` 的再导出壳，
+// 裸 node 要靠 .js→.ts 解析 hook 才找得到（P2-4 的 session-repair 同样处理）。只加解析 hook，断言未动。
+installTsResolve()
 
 const { STREAM_NOTICE_TIERS, STREAM_NOTICE_DELAYS, streamNoticeTier } =
   await import('../../src/services/chat/streamNotice.ts')
