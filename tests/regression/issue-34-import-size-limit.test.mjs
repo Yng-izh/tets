@@ -8,9 +8,20 @@
 //   **不接受「无上限」这个语义**。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { installTsResolve, loadTsModule } from '../helpers/dom-env.mjs'
 
-const { DEFAULT_MAX_IMPORT_BYTES, maxImportMegabytes, resolveMaxImportBytes } = await import(
-  '../../src/services/chat/history/importLimit.ts'
+// 装配（`.js→.ts` 解析）：走公共入口，不在这里手抄 registerHooks（见 tests/helpers/dom-env.mjs 文件头）。
+//
+// 为什么必须有这一句：`importLimit.ts` 内部写的是 `import { DEFAULT_MAX_IMPORT_BYTES } from '../../limits.js'`
+// （NodeNext 约定：源码写 `.js`、磁盘上是 `limits.ts`），而裸 node 的 ESM 解析严格按字面找文件。
+// 以前这个文件直接 `await import('…/importLimit.ts')`、没装任何 hook，于是子模块在 **module link 阶段**
+// 就抛 ERR_MODULE_NOT_FOUND —— 整个文件崩在加载期，下面 3 条断言一行都没执行过（不是 skip，是「物理上没跑」）。
+// 同目录其余用例各自装了 hook 或压根不 import `.ts`，所以只有这条守着 #34 的回归保护一直是死的。
+// 顺序要求：hook 必须在*动态* import 被测源码之前装好（静态 import 会被提升到 hook 之前求值）。
+installTsResolve()
+
+const { DEFAULT_MAX_IMPORT_BYTES, maxImportMegabytes, resolveMaxImportBytes } = await loadTsModule(
+  'src/services/chat/history/importLimit.ts'
 )
 
 test('#34 默认上限是 200MB，提示文案按 MB 向下取整', () => {
