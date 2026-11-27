@@ -59,3 +59,37 @@ chat_sessions/{session_id}_files/{file_id}_{file_name}  全部图片原件
 | [../backup.ts](../backup.ts)                                                   | 导入导出入口与串行队列         |
 
 支持单卷 ZIP32 的 STORE / DEFLATE，导出使用 STORE。ZIP64、加密、分卷及非 UTF-8 的非 ASCII 文件名不支持；条目名统一按 NFC 比较。不另设业务大小上限，但受 ZIP32 容量和浏览器资源限制，导出会生成完整下载 Blob。
+
+## 加密归档封装格式（P3-g）
+
+加密是对上面 ZIP 的一层**外壳**：输入是 `exportArchive` 产出的字节，输出是 `.jlenc` 形态的字节；解密输出逐字节等于原 ZIP，可直接交给 `importArchive`。未加密路径不变（`exportArchive` / `importArchive` / ZIP 字节均未改动）。实现见 [encryptedArchive.ts](./encryptedArchive.ts)，WebView 适配器见 [encryptedArchiveWebCrypto.ts](./encryptedArchiveWebCrypto.ts)。本期尚未接线到 backup.ts / UI。
+
+方案（ADR 裁定）：口令经 PBKDF2-HMAC-SHA256（随机盐）派生 KEK；KEK 用 AES-256-GCM 包裹随机生成的 CEK；CEK 用 AES-256-GCM 加密内容。不引入新依赖，密码学经注入的 `CryptoPort`。
+
+头部字段（大端；v1 头长 111 字节）：
+
+| 偏移 | 长度 | 字段 | 说明 |
+| --- | --- | --- | --- |
+| 0 | 8 | 魔数 | ASCII `JLENCARC`，与 ZIP 的 `PK` 不冲突；`isEncryptedArchive` 只看它 |
+| 8 | 2 | 头部版本 | 当前 1；未知版本 → `unsupported-version`，且不跑 KDF |
+| 10 | 2 | 头长 | v1 = 31 + KDF 参数长 + 12 + 48 |
+| 12 | 1 | 加密算法 | 1 = AES-256-GCM |
+| 13 | 12 | 内容 nonce | 随机 |
+| 25 | 4 | 明文长度 | 用于区分截断与篡改 |
+| 29 | 1 | KDF 标识 | 1 = PBKDF2-HMAC-SHA256 |
+| 30 | 1 | KDF 参数长 | PBKDF2：4 + 盐长（16–64，写入固定 16） |
+| 31 | 4 | 迭代次数 | 下限 100000（代码强制，低于即拒绝），默认 600000，上限 10000000 |
+| 35 | 16 | 盐 | 随机 |
+| 51 | 12 | 包裹 nonce | 随机 |
+| 63 | 48 | 包裹后的 CEK | AES-256-GCM(KEK, CEK)，含 16 字节 tag |
+| 111 | 明文长度 + 16 | 内容密文 ‖ tag | AES-256-GCM(CEK) |
+
+认证（AAD）：内容 GCM 的 AAD = 魔数、版本、算法、内容 nonce、明文长度（不含 KDF 与包裹字段，所以轮换不必重加密）；包裹 GCM 的 AAD = 头部中除包裹后 CEK 外的全部字节 + 内容 tag。因此头部任一字节、密文任一字节被改，都会在包裹或内容认证处失败。口令按 NFKC 归一后以 UTF-8 编码（跨平台输入法组合形式不同也能互通）。
+
+错误类别（`EncryptedArchiveError.kind`）：`wrong-passphrase-or-corrupt`（口令错、空口令、魔数错、任何篡改，统一一个类别与文案，不当判别口令的预言机）、`unsupported-version`（未知头部版本 / 算法 / KDF，或迭代次数超上限）、`weak-params`（迭代次数低于下限，即使认证通过也拒绝，防降级）、`truncated`（长度不足）、`invalid-input`（调用方参数错误，只出现在加密 / 轮换的参数检查和非字节输入）。校验全部先于 KDF 执行。
+
+密钥轮换：`rewrapArchive` 只用旧口令解出 CEK、用新口令（新盐 / 新 nonce）重新包裹，密文段逐字节不变，旧口令对新文件失效。取舍：CEK 不变，所以拿着**旧文件副本**加旧口令的人仍能解出内容；需要吊销已泄露的旧副本时，应解密后重新加密（新 CEK）。轮换只校验头部与内容 tag，不解密内容主体。
+
+升级到 Argon2 的兼容路径：头部版本保持 1，新增 KDF 标识 2（Argon2id）与其参数块（内存 / 迭代 / 并行度 / 盐，头长随参数长度变化，解析按头长与 KDF 参数长，不硬编码偏移）。旧客户端读到 KDF 标识 2 返回 `unsupported-version`；新客户端继续识别标识 1，旧归档无需迁移，轮换时可顺带升级到新 KDF。内容算法升级同理使用新的算法标识。若头部布局本身需要变化，则提升头部版本。
+
+已知答案：固定随机序列（CEK 01–20、盐 21–30、包裹 nonce 31–3c、内容 nonce 3d–48，十六进制）下的输出字节写死在 `tests/unit/p3g-encrypted-archive.test.mjs`，并由 `tests/helpers/p3g-reference.mjs` 独立实现对账。
