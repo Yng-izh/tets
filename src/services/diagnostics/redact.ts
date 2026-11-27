@@ -38,6 +38,10 @@ type RedactionRule = {
   replacement: string
 }
 
+/** P3-e2：`键=值` / JSON 键里认作密钥的键名（不分大小写；`token` 另有专门规则） */
+const SECRET_KEYS =
+  'access_token|refresh_token|id_token|api[_-]?key|password|passwd|client_secret|secret'
+
 /**
  * 「键=值」形态的密钥规则：值整段打成 `***`。
  *
@@ -57,6 +61,15 @@ const REDACTION_RULES: RedactionRule[] = [
   { pattern: /\bout_trade_no=[^\s&]*/g, replacement: 'out_trade_no=***' },
   // token 可能出现在 query（?token= / &token=）也可能直接写在日志文本里（access token=xxx）
   { pattern: /\btoken=[^&\s]*/g, replacement: 'token=***' },
+  // P3-e2：access_token / apikey / password 等「键=值」（`\btoken=` 认不到 `access_token=`：`_` 是词内字符）
+  { pattern: new RegExp(`\\b(${SECRET_KEYS})=[^&\\s]*`, 'gi'), replacement: '$1=***' },
+  // P3-e2：JSON 里的 `"password":"x"` / `"token":"x"`（值是带引号的字符串才处理）
+  {
+    pattern: new RegExp(`(["'](?:${SECRET_KEYS}|token)["']\\s*:\\s*)(?:"[^"]*"|'[^']*')`, 'gi'),
+    replacement: '$1"***"',
+  },
+  // P3-e2：JWT（三段 base64url，头部固定 eyJ 开头）。占位符与导出入口同为 `[TOKEN]`
+  { pattern: /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, replacement: '[TOKEN]' },
 ]
 
 /**
@@ -140,14 +153,83 @@ const replaceSensitiveValues = (
     text
   )
 
-/** 把一段文本里可能出现的密钥 / 签名 / 设备码 / 卡密 / 卡号 / 订单号 / 手机号统一脱敏 */
-export const redact = (text: string): string => {
-  const withoutSecrets = REDACTION_RULES.reduce(
-    (out, rule) => out.replace(rule.pattern, rule.replacement),
+/**
+ * P3-e2：会话载荷。JSON 里出现 `"messages":` / `"content":` / `"prompt":` 等键（带引号 + 冒号）时，
+ * 从该键起到文本末尾整段省略（正则解不了嵌套括号，宁可多丢也不带出会话正文）。
+ * 键必须是整词且带引号，`"content-type":` / `reading content of undefined` 不受影响。
+ */
+const PAYLOAD_KEY =
+  /["'](?:messages|prompt|content|payment|receipt|card_number|transaction)["']\s*:/i
+export const PAYLOAD_OMITTED = '[Private payload omitted]'
+const omitPayload = (text: string): string => {
+  const index = text.search(PAYLOAD_KEY)
+  if (index < 0) {
+    return text
+  }
+  const head = text.slice(0, index).replace(/[\s,{[]+$/, '')
+  return head ? `${head} ${PAYLOAD_OMITTED}` : PAYLOAD_OMITTED
+}
+
+/** 这些「顶级域」其实是文件扩展名（`icon@2x.png`），不当邮箱 */
+const FILE_LIKE_TLD = /^(?:png|jpe?g|gif|webp|svg|ico|avif|js|mjs|cjs|ts|tsx|jsx|css|json|txt|log|md|html|map)$/i
+
+/** P3-e2：邮箱 → `[EMAIL]`（与导出入口同占位）。域名首段必须字母开头且要有带点的字母 TLD，`a@b` 不算 */
+const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)*\.([A-Za-z]{2,})/g
+const redactEmails = (text: string): string =>
+  text.replace(EMAIL, (match: string, tld: string) => (FILE_LIKE_TLD.test(tld) ? match : '[EMAIL]'))
+
+/**
+ * P3-e2：本机 / 文件路径 → `[PATH]/文件名`：只抹掉用户名与目录，保留文件名与扩展名以便诊断。
+ * 覆盖 6 类：`C:\…`、`C:/…`（任意盘符）、`/home/…`、`/Users/…`、`content://…`、`file://…`。
+ *
+ * - 前置边界组（与值形状规则同款，不用 lookbehind：旧 WebView 不认）：前一个字符是字母数字 / `. / \ - _ ~ %`
+ *   时不算路径起点，所以 `https://x.com/home/a`、`src/home/a`、`./home/a` 都不会被动到；
+ * - 目录段允许内部空格（`Program Files (x86)`、`Zhang San`），文件名段不允许；
+ * - 保留文件名的条件：带 1–8 位扩展名，且路径至少 3 段（前缀 + 目录 + 文件）；
+ *   只有 2 段且带扩展名（`/home/index.html`）当普通路由放过，其余整段打成 `[PATH]`。
+ */
+const SEG = '[^\\s\\\\/:*?"\'<>|,;{}\\[\\]]'
+const DIR = `${SEG}+(?: ${SEG}+)*`
+const PATH_RULES: RegExp[] = [
+  new RegExp(`(^|[^A-Za-z0-9])([A-Za-z]:[\\\\/]+(?:${DIR}[\\\\/]+)*${SEG}+)`, 'g'),
+  new RegExp(`(^|[^A-Za-z0-9_.~%/\\\\-])((?:/home|/Users)/+(?:${DIR}/+)*${SEG}+)`, 'g'),
+  new RegExp(`(^|[^A-Za-z0-9_.~%/\\\\-])((?:content|file)://+(?:${DIR}/+)*${SEG}+)`, 'g'),
+]
+const FILE_EXT = /\.[A-Za-z0-9]{1,8}$/
+
+const pathMark = (body: string): string => {
+  const tail = /[.,;:!?)]+$/.exec(body)?.[0] ?? ''
+  const core = tail ? body.slice(0, -tail.length) : body
+  const parts = core.split(/[\\/]+/).filter(Boolean)
+  const last = parts[parts.length - 1] ?? ''
+  const hasExt = FILE_EXT.test(last)
+  if (parts.length < 3 && hasExt) {
+    return body
+  }
+  return `[PATH]${hasExt && parts.length >= 3 ? `/${last}` : ''}${tail}`
+}
+
+export const redactPaths = (text: string): string =>
+  PATH_RULES.reduce(
+    (out, rule) => out.replace(rule, (_m: string, lead: string, body: string) => `${lead}${pathMark(body)}`),
     text
   )
+
+/** 把一段文本里可能出现的密钥 / 签名 / 设备码 / 卡密 / 卡号 / 订单号 / 手机号 / 邮箱 / 路径统一脱敏 */
+export const redact = (text: string): string => redactText(text, true)
+
+/**
+ * `withPaths=false` 给 `redactUrl` 用：URL 的 pathname（如 `/home/x`）是路由不是本机路径，
+ * 不能被路径规则改写。
+ */
+const redactText = (text: string, withPaths: boolean): string => {
+  const keyed = redactEmails(
+    REDACTION_RULES.reduce((out, rule) => out.replace(rule.pattern, rule.replacement), omitPayload(text))
+  )
   // 日志与错误页口径：账号 / 资损字段**留尾 4 位**（与 maskCard / maskDeviceId 一致）
-  return replaceSensitiveValues(withoutSecrets, (_kind, value) => maskTail(value, 4))
+  return replaceSensitiveValues(withPaths ? redactPaths(keyed) : keyed, (_kind, value) =>
+    maskTail(value, 4)
+  )
 }
 
 /**
@@ -166,9 +248,9 @@ export const markSensitiveValues = (text: string): string =>
 export const redactUrl = (value: string): string => {
   try {
     const url = new URL(value, 'http://redacted.local')
-    return redact(url.pathname) || '/'
+    return redactText(url.pathname, false) || '/'
   } catch {
-    return redact(value.split(/[?#]/)[0] ?? value) || '/'
+    return redactText(value.split(/[?#]/)[0] ?? value, false) || '/'
   }
 }
 

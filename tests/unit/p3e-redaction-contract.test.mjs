@@ -1,12 +1,12 @@
 // [layer: unit | 纯 Node，零浏览器，不发网络请求 | 耗时: <1s]
 //
-// P3-e 脱敏合同：对**现有** diagnostics 脱敏实现（未改一行）钉住「什么必须脱、什么不许动」。
+// P3-e 脱敏合同：对 diagnostics 脱敏实现钉住「什么必须脱、什么不许动」。
 // 三个文本入口（边界不同，已知缺口不同）：
 //   log    = redact()              日志 / meta 字符串值
 //   report = scrubReportText()     错误页「复制诊断信息」
 //   export = redactExportText()    反馈导出文件
-// 已知缺口（KNOWN_DEFECTS）按**现状**登记，不在本 WP 修：缺口被修好后对应用例会变红
-// （fixedDefects 非空），提示把它从清单里删掉 —— 清单只减不增。
+// P3-e2：P3-e 登记的 known-defect 已全部修复并转为正式断言（泄漏样本必须被脱敏），
+// KNOWN_DEFECTS 清空；以后任何入口再泄漏样本表里的任一样本，对应用例直接红。
 //   node --import ./tests/helpers/injected.mjs tests/unit/p3e-redaction-contract.test.mjs
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
@@ -24,16 +24,8 @@ const { buildFeedbackExport, redactExportText } = await loadTsModule(
 )
 const { sanitizeMeta } = await loadTsModule('src/services/diagnostics/fields.ts')
 
-const PATHS = [
-  'path-windows', 'path-windows-slash', 'path-posix-home',
-  'path-posix-users', 'path-content-uri', 'path-file-uri',
-]
-const TEXT_GAPS = ['access-token-eq', 'jwt', 'apikey-eq', 'password-eq', 'email', ...PATHS]
-const KNOWN_DEFECTS = {
-  log: [...TEXT_GAPS, 'url-query-apikey'],
-  report: TEXT_GAPS,
-  export: PATHS,
-}
+// P3-e2：已无已知缺口（清单只减不增，且已减到空）
+const KNOWN_DEFECTS = { log: [], report: [], export: [] }
 const TARGETS = { log: redact, report: scrubReportText, export: redactExportText }
 
 for (const [name, redactor] of Object.entries(TARGETS)) {
@@ -67,12 +59,8 @@ test('负控: 只脱 sk- 的 redactor → 其余样本红，sk- 样本绿', () =
   assert.ok(!unexpectedLeaks.includes('api-key-sk'))
 })
 
-test('负控: 把真实 redactor 的已知缺口清单置空 → 合同红（清单不是摆设）', () => {
-  assert.ok(checkContract(redact, []).unexpectedLeaks.length > 0)
-})
-
-test('负控: 清单里多登记一个已脱敏样本 → fixedDefects 非空（清单只减不增）', () => {
-  assert.deepEqual(checkContract(redact, [...KNOWN_DEFECTS.log, 'api-key-sk']).fixedDefects, ['api-key-sk'])
+test('负控: 清单里登记一个已脱敏样本 → fixedDefects 非空（清单只减不增）', () => {
+  assert.deepEqual(checkContract(redact, ['api-key-sk']).fixedDefects, ['api-key-sk'])
 })
 
 // ── 幂等 / 不误伤 ──
