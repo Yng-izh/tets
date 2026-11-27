@@ -20,6 +20,13 @@ import {
   installDiagnosticsDebugHandle,
 } from './services/diagnostics/index.js'
 import { ensureKatex } from './services/markdown/katex.js'
+import { runChatBoot, type ChatBootOutcome } from './services/chat/db.js'
+import {
+  describeLaunchDecision,
+  refuseBoot,
+  type LaunchDecision,
+  type RecoveryOption,
+} from './services/chat/storage/migration/index.js'
 import './app/theme.css'
 import './styles/reading.css'
 import './app/global.css'
@@ -92,9 +99,75 @@ setCustomerIdProvider(async () => {
   })
 })
 
-// 根部包一层错误边界：渲染期异常不再是整屏白屏，而是一张可读的错误页（issue #28）
-createRoot(document.getElementById('root') as HTMLElement).render(
-  <ErrorBoundary>
-    <App />
-  </ErrorBoundary>
+/**
+ * 只读恢复入口的文案（10 §5.8「提供恢复入口」）。只说明**当前状态**与**人工路径**，不承诺本页
+ * 能做恢复动作：快照回滚 / 重试迁移都还在后续 WP 里，所以两条都写死「本次启动不执行」——
+ * 10 §5.9 DS05/DS10 不允许在没有证据（已验证快照）时画「可恢复」的饼。
+ */
+const RECOVERY_OPTION_TEXT: Readonly<Record<RecoveryOption, string>> = {
+  'read-only-mode': '只读模式：应用没有打开会话库，也没有写入、删除或重置任何数据。',
+  'restore-verified-snapshot': '从已验证的快照恢复：需要人工执行，本次启动不会自动回滚。',
+  'retry-migration': '重试迁移：需要人工确认后执行，本次启动不会自动重试。',
+  'export-and-contact-support': '导出日志并联系支持：设置 → 意见反馈里可以附上下面这行判定码。',
+}
+
+/**
+ * 只读恢复入口：判成 `state-unknown` / `migration-failed` 时**唯一**渲染的东西。
+ * 刻意不渲染 <App />：应用一挂载就会读写会话库，那等于把「拒启动」变成「先启动再说」。
+ */
+const RecoveryEntry = ({ decision }: { decision: LaunchDecision }) => (
+  <main role="alert" style={{ fontFamily: 'inherit', lineHeight: 1.6, padding: '24px' }}>
+    <h1 style={{ fontSize: '18px', margin: '0 0 12px' }}>需要人工确认后才能启动</h1>
+    <p style={{ margin: '0 0 12px' }}>
+      应用没有打开会话库，也没有删除、重置或迁移任何数据。下面是这次判定的结果码与可变通的人工路径。
+    </p>
+    <p style={{ fontFamily: 'monospace', margin: '0 0 12px', wordBreak: 'break-all' }}>
+      {describeLaunchDecision(decision)}
+    </p>
+    <ul style={{ margin: '0 0 16px', paddingLeft: '20px' }}>
+      {decision.recovery.options.map((option) => (
+        <li key={option}>{RECOVERY_OPTION_TEXT[option]}</li>
+      ))}
+    </ul>
+    <button
+      type="button"
+      onClick={() => {
+        window.location.reload()
+      }}
+    >
+      重新检查一次
+    </button>
+  </main>
 )
+
+const root = createRoot(document.getElementById('root') as HTMLElement)
+
+/**
+ * 启动闸门（P3-i / W5-3）：**先判定 F15 四态，再决定是否继续启动**。
+ * 判定与「能不能建空库」由 services/chat/db.ts 的 runChatBoot 负责（那里要求 state 必须是
+ * fresh-install 才允许初始化），这里只负责把结论落到界面上：
+ *   · 首次安装 / 发现旧数据 / 已迁移 → 正常渲染应用；
+ *   · 状态未知 / 迁移失败 → 只读恢复入口（不渲染应用、不碰数据，10 §5.8）。
+ */
+const boot = async (): Promise<void> => {
+  let outcome: ChatBootOutcome
+  try {
+    outcome = await runChatBoot()
+  } catch (error) {
+    // runChatBoot 内部已经 fail-closed；这一层只兜「连判定都没跑起来」的情况。
+    const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+    outcome = { decision: refuseBoot(`boot-gate-threw:${detail}`), initialized: false, continuation: 'recovery' }
+  }
+  if (outcome.continuation === 'recovery') {
+    root.render(<RecoveryEntry decision={outcome.decision} />)
+    return
+  }
+  // 根部包一层错误边界：渲染期异常不再是整屏白屏，而是一张可读的错误页（issue #28）
+  root.render(
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
+  )
+}
+
+void boot()
