@@ -29,6 +29,11 @@ export const LIMITS = {
   requestTimeoutMs: 15000,
   /** 流式正文的空闲超时：响应头到手后连多久没新数据算卡死（#150）。这是空闲口径，不是总时长 */
   streamIdleTimeoutMs: 45000,
+  /**
+   * SSE 单行上限（UTF-16 码元，W4-D 的 C3）：未完成行累计超过它按协议错误失败关闭，不静默截断。
+   * 1MiB 而不是更小，是为了不去碰「一个 data 行装整段 JSON」这类合法大包。
+   */
+  streamMaxLineLength: 1024 * 1024,
   /** 自动重试的最多次数（不含首次请求）：附件补传、断网、5xx、超时共用这一个上限（#105） */
   streamRetryLimit: 2,
   /** 退避基数，第 n 次重试等待 2^n 倍 */

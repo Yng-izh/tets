@@ -11,6 +11,8 @@
  * - 复杂度：未完成行按**分片数组**累积，只在遇到换行时 join 一次（小分片喂长行曾是二次方）。
  */
 
+import { LIMITS } from '../limits.js'
+
 export type ServerSentEvent = {
   /** `event` 字段，缺省为 `message` */
   event: string
@@ -24,11 +26,10 @@ export type ServerSentEvent = {
  * 单行上限（UTF-16 码元）。超限按协议错误失败关闭 —— 恶意 / 损坏的超长单行不许吃满内存。
  *
  * 口径：只约束**尚未遇到换行的当前行**；正常 SSE 行（含流式 JSON 的单个 `data:` 行）远小于它。
- * 1MiB 而不是更小，是为了不去碰「一个 data 行装整段 JSON」这类合法大包。
- * 注意：这个数按 #275 的纪律本应搬进 `src/services/limits.ts`（唯一允许写阈值的地方），
- * 该文件不在 W4-D 写集内，故先落在本文件并在此标注，接线时搬走。
+ * 数值的单一来源是 `src/services/limits.ts` 的 `LIMITS.streamMaxLineLength`（#275 的纪律：
+ * 阈值只在那一处写数字）；这里只做转出，保持本模块对外的 `MAX_LINE_LENGTH` 不变。
  */
-export const MAX_LINE_LENGTH = 1024 * 1024
+export const MAX_LINE_LENGTH = LIMITS.streamMaxLineLength
 
 export type StreamProtocolErrorKind = 'line-too-long'
 

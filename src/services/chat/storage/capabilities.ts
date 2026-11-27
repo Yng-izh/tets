@@ -22,7 +22,13 @@ export const IDB_SESSION_REPOSITORY_CAPABILITIES: RepositoryCapabilities = {
 }
 
 /** 已登记的已知缺陷编号（合同套件里同名 KD-* 用例断言现状；修复后须同步删除登记）。 */
-export type KnownDefectId = 'KD-FILE-ORPHAN-ON-REPLACE'
+export type KnownDefectId = never
 
-/** `chat/db.ts` 当前登记的已知缺陷。 */
-export const IDB_KNOWN_DEFECTS: readonly KnownDefectId[] = ['KD-FILE-ORPHAN-ON-REPLACE']
+/**
+ * `chat/db.ts` 当前登记的已知缺陷：**无**。
+ * `KD-FILE-ORPHAN-ON-REPLACE`（替换会话时旧附件变孤儿）已在 W4-D 修复——
+ * `saveSession` 在同一事务内对「旧 fileIds − 新 fileIds」逐个用 `fileIds` 多值索引
+ * `count(id)` 确认无其他会话引用后才删原件，共用引用一个不删。案例见
+ * `tests/unit/w4d-file-orphan-gc.test.mjs`。
+ */
+export const IDB_KNOWN_DEFECTS: readonly KnownDefectId[] = []
