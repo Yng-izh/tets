@@ -25,6 +25,10 @@ W8-09。改动必须同步 `tests/unit/w8-09-feat-assets-history.test.mjs` 的�
 | 上传 | `uploadAttachment(deps, id, options)` / `isUploading(id)` | 同一份原件**单飞**；失败/取消不落 `serverId` |
 | 释放 | `releaseAttachments(deps, input)` | 引用归零且无进行中的解析才删原件，返回删了什么 |
 | 引用计数 | `fromRefs` / `toRefs` / `addRefs` / `removeRefs` / `removeMessageRefs` / `removeSessionRefs` / `countRefs` / `refsOf` / `attachmentIds` / `diffRefs` / `assertRefInvariants` / `EMPTY_REF_STATE` / `refKey` | 纯函数，计数状态由这里算，端口只负责持久化 |
+| **上下文注入计划**（W13-04 A） | `buildContextPlan({attachments, budget})` / `renderContextText(plan)` / `estimateTokens` / `truncateToTokens` / `TRUNCATION_MARKER` | 纯函数：给定附件正文与 token 预算，产出「注入哪些 / 截到多少 / 谁没进去及原因」的确定性计划。超预算的取舍**可见**（`dropped[]` + `notices[]`），同内容按 `sha256`（退回 `attachmentId`）去重，解析中的进 `pending[]` |
+| **渠道能力闸门**（W13-04 B） | `gateAttachmentSend({providerKind, drafts})` / `removeBlockedAttachments` / `channelKindOf` / `supportsDocumentAttachments` | #813/#978：官方渠道（`deepseek`）不支持文档附件 → `blocked` + `recovery: 'remove'` + `removableIds`（**必须给出移除出路**）；未知渠道失败关闭。读不出来的附件只进 `degraded`，永不拦截（#955） |
+| **缺失附件降级**（W13-04 B） | `degradeUnavailable({attachments, availableIds, text})` | 渲染用视图：缺失项标「<文件名>（附件不可用）」，正文原样返回 —— 不得拖死整条消息（#955） |
+| **解析器端口**（W13-04 C 的端口面） | `ParserPort` / `ParserInput` / `ParserOutput` / `ParsedDocument` / `ParserCachePort` / `parseCacheKey` / `selectParser` / `assertWithinParserLimits` / `AttachmentParseError` / `parserFail` / `isAttachmentParseError` / `DEFAULT_PARSER_LIMITS` | 缓存键恒为 `sha256 + parserVersion`；失败分类为 `encrypted` / `corrupt` / `unsupported` / `too-large` / `no-capability`（不折叠成「解析失败」）。实现位于 `src/infrastructure/attachments/parsers/**`（`txt` / `docx` 真实现，`pdf` 当前无能力 → 明确失败） |
 | 错误 | `AttachmentError` / `attachmentFail(code, detail)` / `isAttachmentError` | 机器可读 `code`（超限、摘要不符、缺原件、解析未完成…） + `detail` |
 | 类型 | `AttachmentMeta` / `AttachmentRef` / `ParseProgress` / `ResolvedAttachment` / `AttachmentLimits` / `DEFAULT_ATTACHMENT_LIMITS` / `AttachmentPorts` / `AttachmentRefPort` / `AttachmentDeps` | 端口与 DTO |
 
@@ -52,6 +56,14 @@ W8-09。改动必须同步 `tests/unit/w8-09-feat-assets-history.test.mjs` 的�
 任何 `../../*/internal/*` 深层路径、任何运行时直接调 `crypto.subtle` / `setTimeout`（`yieldTo` 与 `hash` 都注入）。
 
 ## 测试映射
+
+W13-04 新增（`tests/unit/w13-04-*.test.mjs`）：
+
+- `w13-04-parsers.test.mjs`：TXT（UTF-8 / BOM / CRLF / 空文件 / 超长 / 坏字节）、DOCX（现场 `fflate` 打最小 zip 抽正文 / 损坏 zip / 非 zip / 加密 CFB / 缺正文部件）、PDF（`no-capability` 而非空正文）、缓存键（同 sha256+版本命中、版本变化重算）；
+- `w13-04-attachment-gate.test.mjs`：预算截断可见 / 去重 / 解析中标记 / 预算耗尽；官方渠道拦截 + `recovery=remove` + 移除后可重发；缺失附件降级（正文照常）；
+- `w13-04-repository.test.mjs`：三表仓储往返（元数据 / 原件 / `serverId` / 解析进度 / 解析文本缓存，含「`writeMeta` 不得抹掉 `server_id`」）+ 外部导入端口 fake。
+
+存量：
 
 `tests/unit/w8-09-feat-assets-history.test.mjs`：
 
