@@ -224,3 +224,78 @@ test('③ 补传的 serverId 只写回引用同一 file.id 的消息', async () 
   assert.deepEqual(serverIdOf(SHARED, 's2'), [first], '引用同一 f1 的 s2 同步写回')
   assert.deepEqual(serverIdOf(SHARED, 's3'), [null], '无关附件 f2 不被改动')
 })
+
+// ---- 纯函数层（搬运后新增）：pure/attachmentPlan.ts 的数据变换，不经 store ----
+const plan = await import('../../src/services/chat/pure/attachmentPlan.ts')
+
+const planMessages = () => [
+  user('p1', [file('x', 'file-api-X'), file('y', 'file-api-Y')], 'pa1'),
+  assistant('pa1', 'p2'),
+  user('p2', [file('x', 'file-api-X')], 'pa2'),
+  assistant('pa2'),
+]
+
+test('纯 ① invalidateFiles：点名只清点名的 serverId，并登记 recovering', () => {
+  const messages = planMessages()
+  const out = plan.invalidateFiles(messages, new Set(['file-api-X']))
+  assert.deepEqual(out.localIds, ['x', 'x'], '两条消息引用同一 x，都被清')
+  assert.deepEqual(out.messages[0].files.map((f) => f.serverId), [null, 'file-api-Y'])
+  assert.deepEqual(out.messages[2].files.map((f) => f.serverId), [null])
+  assert.deepEqual([...out.recovering.keys()], ['x'])
+  assert.equal(out.recovering.get('x').serverId, null)
+  assert.equal(out.messages[1], messages[1], '助手消息保持原引用')
+  assert.equal(messages[0].files[0].serverId, 'file-api-X', '入参不被改写')
+})
+
+test('纯 ② invalidateFiles：targets 覆盖全部（未点名时 store 传入全部 id）则全清；无命中保持引用', () => {
+  const messages = planMessages()
+  const all = plan.invalidateFiles(messages, new Set(['file-api-X', 'file-api-Y']))
+  assert.deepEqual(all.localIds, ['x', 'y', 'x'])
+  assert.deepEqual([...all.recovering.keys()].sort(), ['x', 'y'])
+  const none = plan.invalidateFiles(messages, new Set(['file-api-Z']))
+  assert.deepEqual(none.localIds, [])
+  assert.equal(none.recovering.size, 0)
+  assert.equal(none.messages[0], messages[0])
+})
+
+test('纯 ③ applyServerIds：只改引用同一 file.id 的消息，空映射原样返回内容', () => {
+  const messages = [
+    user('q1', [file('f1', null)], 'qa1'),
+    assistant('qa1', 'q2'),
+    user('q2', [file('f1', null), file('f2', null)], 'qa2'),
+    assistant('qa2', 'q3'),
+    user('q3', [file('f3', null)], null),
+  ]
+  const out = plan.applyServerIds(messages, new Map([['f1', 'file-api-1']]))
+  assert.deepEqual(out[0].files.map((f) => f.serverId), ['file-api-1'])
+  assert.deepEqual(out[2].files.map((f) => f.serverId), ['file-api-1', null])
+  assert.equal(out[4], messages[4], '无关消息保持原引用')
+  assert.equal(out[1], messages[1])
+  assert.deepEqual(plan.applyServerIds(messages, new Map()), messages)
+})
+
+test('纯 ④ collectServerFileIds：本轮提问 + 上下文历史提问，空 serverId 忽略', () => {
+  const question = user('cq', [file('c', 'file-api-C'), file('d', null)], null)
+  const ids = plan.collectServerFileIds({ question }, [
+    user('h1', [file('x', 'file-api-X')], null),
+    user('h2', [file('c', 'file-api-C')], null),
+  ])
+  assert.deepEqual([...ids].sort(), ['file-api-C', 'file-api-X'])
+  assert.equal(plan.collectServerFileIds({ question }, []).size, 1)
+})
+
+test('纯 ⑤ refreshRequest：按 id 换成会话里的最新消息，找不到的保留快照，prefix 原样', () => {
+  const stale = user('r1', [file('x', 'file-api-X')], 'ra1')
+  const fresh = { ...stale, files: [file('x', null)] }
+  const prefix = assistant('rp')
+  const request = {
+    history: [stale, assistant('ra1')],
+    question: user('rq', [], null),
+    prefix,
+  }
+  const out = plan.refreshRequest([fresh], request)
+  assert.equal(out.history[0], fresh)
+  assert.equal(out.history[1], request.history[1], '会话里没有的消息保留快照')
+  assert.equal(out.question, request.question)
+  assert.equal(out.prefix, prefix)
+})
