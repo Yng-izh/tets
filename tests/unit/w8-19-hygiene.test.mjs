@@ -15,7 +15,7 @@
 // ①② 用「命令本身必须能返回非空结果」验证不是「命令没跑成 → 空 → 通过」的假绿。
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -43,12 +43,33 @@ test('台账区 02-交付台账/ 不得留在 git 索引里', () => {
   assert.equal(ledger.status, 0, `git ls-files 台账区失败：${ledger.stderr}`)
   assert.equal(ledger.stdout, '', `台账区文件又进了索引（台账按设计不入库）：\n${ledger.stdout}`)
 
-  // 磁盘上的证据必须还在：`git rm --cached` 只移出索引，误删就是丢交付证据。
-  // 下限取 7 = 本包动手时盘上的实际数量（w4-f + w5-1…w5-5、w5-7），写死下限而不是「非空」，
-  // 是为了让「只剩一两份还在」这种删了一半的情况也红。
+  // ② 磁盘上的证据必须还在：`git rm --cached` 只移出索引，误删就是丢交付证据。
+  //
+  // 判据是「HEAD 里仍跟踪的台账文件 → 磁盘」的逐一核对，不再写死份数。
+  // 旧版是 `reports.length >= 7`，那个 7 = W8-19 动手时**那台盘面**的数量（当时分支上跟踪 13 份）。
+  // 但 worktree 只检出**版本库跟踪的东西**：基线 8c7bbf52 上 `02-交付台账/` 只剩 1 份
+  // （merge wp/w8-20 带进来的 w8-20-report.md），从基线开出来的每个 worktree 都只有 1 份。
+  // 写死 7 于是把「worktree 环境差异」判成「证据被误删」——假红，且只能靠往盘上补造历史证据来修，
+  // 那等于伪造交付记录。换成下面这种两端都在 git/磁盘上可核的写法：谁用 `git rm`（漏了 --cached）
+  // 把盘上文件一起删掉，这里立刻红；台账按设计不入库，跟踪清单会自然收敛到空。
   const evidenceDir = abs('02-交付台账/refactor-deliverables/evidence')
-  const reports = readdirSync(evidenceDir).filter((name) => /^w\d+-.*-report\.md$/.test(name))
-  assert.ok(reports.length >= 7, `台账 evidence/ 下的报告少于 7 份，疑似被误删：${reports.join(', ')}`)
+  assert.ok(statSync(evidenceDir).isDirectory(), `台账 evidence/ 目录不见了：${evidenceDir}`)
+  assert.ok(readdirSync(evidenceDir).length > 0, `台账 evidence/ 目录被清空了：${evidenceDir}`)
+
+  const trackedLedger = git(['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', 'HEAD', '--', '02-交付台账/'])
+  assert.equal(trackedLedger.status, 0, `git ls-tree 台账失败：${trackedLedger.stderr}`)
+  const trackedPaths = trackedLedger.stdout === '' ? [] : trackedLedger.stdout.split('\n')
+
+  // 负向对照：探针是一个**故意不存在**的台账路径。它必须被判据抓出来，
+  // 否则「跟踪清单一份没少」可能只是 existsSync 恒真（例如 rel 拼错了、根目录算错了）。
+  const PROBE = '02-交付台账/refactor-deliverables/evidence/__w9-01-missing-probe__.md'
+  const missingPaths = [PROBE, ...trackedPaths].filter((rel) => !existsSync(abs(rel)))
+  assert.ok(missingPaths.includes(PROBE), '负向对照失败：existsSync 判据抓不到不存在的台账路径（判据恒真）')
+  assert.deepEqual(
+    missingPaths.filter((rel) => rel !== PROBE),
+    [],
+    `这些台账文件被移出索引后从磁盘上消失了（该用 git rm --cached，不是 git rm）：\n${missingPaths.filter((rel) => rel !== PROBE).join('\n')}`
+  )
 
   // 并且确实被 .gitignore 挡住（否则下一次 `git add -A` 又会把它加回来）
   const ignored = git(['check-ignore', '-q', '02-交付台账/refactor-deliverables/evidence/w5-1-report.md'])
