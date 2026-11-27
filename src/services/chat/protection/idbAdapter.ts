@@ -8,8 +8,13 @@
  *     显式登记（D6/F1）；未登记的悬空引用仍由 verifySnapshot 报 dangling-reference。
  *   - readObject 从存储读回（与 capture 写入路径独立）；commit / discard 转交存储。
  *   - 范围：sessions + files（历史覆盖导入 / 清空历史会替换的两个存储）；appAssets 不被这些操作触碰，不纳入。
+ *
+ * W10-04：`manifest.scopeId` 不再写死。capture 通过注入的 `scope` 端口问"现在是谁"，把**实际用到的**
+ * scope 写进 manifest；没有账号体系时退化到 `DEVICE_SCOPE_ID`（退化决定由 `activeScope.resolveActiveScope`
+ * 记进诊断，不静默）。恢复侧读同一个字段判归属（`restoreFromIdb` → `evaluateRestoreAdmission`）。
  */
 
+import { DEVICE_SCOPE_ID, resolveActiveScope, type ActiveScopePort } from './activeScope.js'
 import { canonicalBytes } from './canonical.js'
 import type {
   HashFn,
@@ -58,11 +63,22 @@ export type IdbSnapshotPortDeps = {
    * 取不到（端口故障）就照原样上抛 —— 那一代 capture 失败并被丢弃，不会写下一份说谎的 manifest。
    */
   encryption?: SnapshotManifest['encryption'] | (() => Promise<SnapshotManifest['encryption']>)
+  /**
+   * W10-04：活动账号 scope 的来源端口（账号层落地后由调用方注入）。
+   *
+   * 不传 = 走 `activeScope.resolveActiveScope()`：没有账号体系 ⇒ `DEVICE_SCOPE_ID`，并把这次退化
+   * 写进诊断（`reason` 字段说明是"没有端口"还是"端口给了未知值 / 抛错"）。capture 把实际用到的
+   * scope 写进 `manifest.scopeId` —— 恢复判定与墓碑都按这个字段判归属，所以它必须是**据实**的。
+   */
+  scope?: ActiveScopePort | null
 }
 
 export const IDB_SCHEMA_VERSION = 12
-/** 旧客户端没有账号概念，数据按设备全局。 */
-export const DEVICE_SCOPE_ID = 'device-global'
+/**
+ * 旧客户端没有账号概念，数据按设备全局。常量本体在 `activeScope.ts`（本文件与恢复入口共用；
+ * 放这里会与 `activeScope` 形成 import 环），这里 re-export 保持既有 import 点不变。
+ */
+export { DEVICE_SCOPE_ID }
 
 const asIdList = (value: unknown, what: string): string[] => {
   if (!Array.isArray(value) || value.some((id) => typeof id !== 'string' || id === '')) {
@@ -180,13 +196,15 @@ export const createIdbSnapshotPort = (deps: IdbSnapshotPortDeps): SnapshotPort =
         missingFiles: missingObjects.length,
       }
       const encryption = await resolveEncryption()
+      // W10-04：归属也要**在开代之后、写 manifest 之前**确定（取不到就退化并留诊断）。
+      const scope = await resolveActiveScope(deps.scope, 'snapshot-capture')
       const unsealed: SnapshotManifest = {
         formatVersion: SNAPSHOT_FORMAT_VERSION,
         schemaVersion: deps.schemaVersion ?? IDB_SCHEMA_VERSION,
         backupId,
         parentBackupId,
         generation,
-        scopeId: DEVICE_SCOPE_ID,
+        scopeId: scope.scopeId,
         sourceAppVersion: deps.appVersion ?? 'unknown',
         createdAt: now(),
         snapshotRevision: generation,

@@ -11,16 +11,19 @@ import type { CryptoPort } from './history/encryptedArchive.js'
 import { createHistoryCommitGuard, type HistoryCommitGuard } from './protection/guard.js'
 import { createMergeCommitGuard } from './protection/mergeGuard.js'
 import { openIdbLiveSource, type LiveSourceHandle } from './protection/idbBackends.js'
+import { resolveActiveScope, type ActiveScopePort } from './protection/activeScope.js'
 import { listSnapshots } from './protection/restoreList.js'
 import { previewRestore, type RestorePreview } from './protection/restorePreview.js'
 import {
   openIdbRestoreTarget,
   openIdbSnapshotCatalog,
   openRetentionGuardBackends,
+  restoreFromIdb,
   type TargetHandle,
 } from './protection/restoreIdb.js'
-import { restoreSnapshot } from './protection/restoreSnapshot.js'
+import { RestoreError } from './protection/restoreTypes.js'
 import type { SnapshotInfo } from './protection/restoreTypes.js'
+import { readPersistedTombstones } from './protection/tombstoneStore.js'
 import { openSnapshotCryptoOptions, type SnapshotCryptoProvisionOptions } from './protection/snapshotKeyManager.js'
 import { DEFAULT_SNAPSHOT_LIMITS } from './protection/types.js'
 import { webCryptoSha256 } from './protection/canonical.js'
@@ -494,13 +497,51 @@ const describeRestoreError = (
 }
 
 /**
- * 装配真实恢复端口：快照目录（只读）+ 现场写入目标（staging → 原子提交）+ 现场只读视图（预览差异 / 提交后对账）
- * + `pre-restore` 回滚点守卫（B07：受保护点存活、按配额淘汰）。
+ * 恢复用的判定上下文（W10-04）：**归属 + 墓碑**，两样都必须显式取到。
+ *
+ * 接线前这里根本没有这道门：`restoreSnapshot` 拿不到 `protection` 就退回目录自带的默认值
+ * （`device-global` + 空墓碑集），等于"谁登录都算设备全局、本机从没永久删过东西" —— 被永久删除的
+ * 会话只要还在旧快照里就会被装回来（B12 的失效形态）。
+ *
+ * 现在的取值口径：
+ *   - 归属：先问 `activeScope` 的端口（账号层落地后由它回答）；取不到就退化成 `device-global`，
+ *     **并且这次退化会被写进诊断**（`resolveActiveScope` 负责，不静默）；
+ *   - 墓碑：从落盘后端读（`tombstoneStore`），逐条重校验。**读不出来 ≠ 没有墓碑** ——
+ *     读失败一律折成 `tombstones-unavailable` 拒绝恢复，绝不折成空集放行。
+ */
+const restoreProtectionFor = async (
+  scope?: ActiveScopePort | null
+): Promise<{ activeScopeId: string; tombstones: readonly unknown[] }> => {
+  const resolution = await resolveActiveScope(scope, 'restore')
+  try {
+    return { activeScopeId: resolution.scopeId, tombstones: await readPersistedTombstones() }
+  } catch (error) {
+    const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+    throw new RestoreError('preview', 'tombstones-unavailable', `deletion tombstone store unreadable (${detail})`.slice(0, 400))
+  }
+}
+
+/**
+ * 装配真实恢复端口：快照目录（只读）+ 现场只读视图（预览差异）+ 落盘的删除墓碑（W10-04）。
  *
  * 打开失败一律抛出（界面显示「读不到本机快照」并保持只读态），**不**降级成「没有快照」。
- * 调用方必须 `close()`；三个连接受同一生命周期约束，谁打开失败就关掉已打开的。
+ * 调用方必须 `close()`；连接受同一生命周期约束，谁打开失败就关掉已打开的。
+ *
+ * W10-04 接线口径：
+ *   - 恢复**改走 `restoreFromIdb`**（W9-03 的判定入口），并把 `activeScopeId` 与落盘墓碑传进去；
+ *     不是"再写一套恢复"，判定仍由 `restoreSnapshot` 的第 0 阶段执行。
+ *   - 这里打开 `target` 只为**开运行时就把"现场库不可恢复"暴露出来**（早失败，界面进只读态），
+ *     真正写回由 `restoreFromIdb` 自己开一套句柄并在结束时关掉。
  */
-export const openRestoreRuntime = async (options: SnapshotGuardOptions = {}): Promise<RestoreRuntime> => {
+export type RestoreRuntimeOptions = SnapshotGuardOptions & {
+  /**
+   * 活动账号 scope 端口。不传 = 用 `activeScope` 注册的那个；都没有 ⇒ 退化 `device-global` 并记诊断。
+   * 单测用它注入假账号层，证明"有真账号时按真账号写 / 判"。
+   */
+  scope?: ActiveScopePort | null
+}
+
+export const openRestoreRuntime = async (options: RestoreRuntimeOptions = {}): Promise<RestoreRuntime> => {
   // W7-1：目录也要走同一套密钥端口，否则开机后写下的密封代次在这里会读不出来（缺密封副本 ⇒ manifest-unreadable）。
   const crypto = await openSnapshotCryptoOptions(options.crypto)
   const catalog = await openIdbSnapshotCatalog(crypto)
@@ -520,7 +561,6 @@ export const openRestoreRuntime = async (options: SnapshotGuardOptions = {}): Pr
     throw error
   }
   const hash = webCryptoSha256
-  const guard = createPreRestoreSnapshotGuard(options)
   const close = (): void => {
     target.close()
     live.close()
@@ -532,7 +572,8 @@ export const openRestoreRuntime = async (options: SnapshotGuardOptions = {}): Pr
     setProtected: (snapshotId, value) => catalog.setProtected(snapshotId, value),
     restore: async (snapshotId) => {
       try {
-        const result = await restoreSnapshot(snapshotId, { catalog, target, hash, guard, live })
+        const protection = await restoreProtectionFor(options.scope)
+        const result = await restoreFromIdb(snapshotId, { protection, crypto })
         return { ok: true, rollbackPointIds: result.rollbackPointIds, restored: result.restored }
       } catch (error) {
         return { ok: false, ...describeRestoreError(error) }
