@@ -11,6 +11,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
+import { installTsResolve } from '../helpers/dom-env.mjs'
+
+// P2-4：branches.ts 现为 pureMessages.ts 的 re-export（运行时 `./pureMessages.js` 导入），
+// 裸 node 不会把 `.js` 换成 `.ts`，所以动态 import 之前先装解析 hook。断言一字未动。
+installTsResolve()
+
 const { normalizeSession } = await import('../../src/services/chat/branches.ts')
 
 const attachment = (id) => ({
