@@ -56,13 +56,14 @@ import {
   refreshRequest as planRefreshRequest,
 } from './pure/attachmentPlan.js'
 import { assembleRequest, buildMessageBody, SYSTEM_PROMPT } from './requestBody.js'
-import { STREAM_NOTICE_TIERS } from './streamNotice.js'
 import {
   classifyFailure,
   createStreamRetryDecider,
   isCompletedInterruption,
 } from './pure/streamOutcome.js'
-import { composeWaitNotice, needsUpload, type WaitHint, type WaitStage } from './waitStage.js'
+import { applyWaitHint } from './pure/hintSignature.js'
+import { createWaitHintController } from './waitHintController.js'
+import { needsUpload, type WaitHint, type WaitStage } from './waitStage.js'
 import type { MergePlan, ImportMode } from './history/mergeSessions.js'
 import type { ImportSkip } from './history/toLocal.js'
 import {
@@ -149,78 +150,32 @@ const getStreamController = (id: string) => {
 }
 
 /**
- * 同一档提示重复写入时保持引用不变，避免组件无谓重渲染。
- * 阶段与分档也要进签名：只换了阶段/档位（文案 key 恰好没变，例如重试期升到 30s）时，
- * 组件仍需要拿到新的 `tier` / `actions`。
+ * 换掉/清掉某个会话的等待提示：同签名不换引用、清掉时不留空壳（规则见 pure/hintSignature）。
+ * 这是等待提示控制器的 publish 端口。
  */
-const hintSignature = (hint: WaitHint) =>
-  [
-    hint.key,
-    hint.params ? JSON.stringify(hint.params) : '',
-    hint.stage ?? '',
-    hint.tier?.afterMs ?? '',
-    hint.actions ? '1' : '0',
-  ].join('|')
-
-/** 换掉/清掉某个会话的等待提示；清掉时不留空壳，组件订阅的是 key 本身 */
 const setWaitHint = (sessionId: string, hint?: WaitHint) => {
   set((state) => {
-    const current = state.waitHints[sessionId]
-    if (hint) {
-      return current && hintSignature(current) === hintSignature(hint)
-        ? {}
-        : { waitHints: { ...state.waitHints, [sessionId]: hint } }
-    }
-    if (!current) {
-      return {}
-    }
-    const waitHints: Record<string, WaitHint> = {}
-    for (const [id, hint] of Object.entries(state.waitHints)) {
-      if (id !== sessionId) {
-        waitHints[id] = hint
-      }
-    }
-    return { waitHints }
+    const waitHints = applyWaitHint(state.waitHints, sessionId, hint)
+    return waitHints === state.waitHints ? {} : { waitHints }
   })
 }
 
 /**
- * 本轮的等待阶段（按会话）。`startedAt` 只在这里存一份：
+ * 本轮的等待阶段（按会话）由控制器持有：`startedAt` 只存一份，
  * 附件补齐 → 建连 → 等首字 → 思考，阶段变了只重算提示，**累计秒数不归零**（重试也不归零）。
+ * 5s/30s/60s 分档规则在 streamNotice（经 waitDeadlines 算到点时刻），控制器只负责挂表与清表。
+ * 时间与定时器经端口注入；`Date.now` / `setTimeout` 必须调用时才取，假时钟才生效。
  */
-const waitStates = new Map<
-  string,
-  { startedAt: number; stage: WaitStage | null; retry?: { attempt: number; limit: number } }
->()
+const waitHintController = createWaitHintController<ReturnType<typeof setTimeout>>({
+  now: () => Date.now(),
+  setTimer: (fn, ms) => setTimeout(fn, ms),
+  clearTimer: (handle) => clearTimeout(handle),
+  publish: setWaitHint,
+})
 
-/** 按当前阶段与已等待时长重算提示；不足 5s（且不在重试）时什么都不显示 */
-const syncWaitHint = (sessionId: string) => {
-  const current = waitStates.get(sessionId)
-  if (!current) {
-    return
-  }
-  const hint = composeWaitNotice({
-    stage: current.stage,
-    startedAt: current.startedAt,
-    now: Date.now(),
-    retry: current.retry,
-  })
-  setWaitHint(sessionId, hint ?? undefined)
-}
-
-/**
- * 从点发送那一刻开始等待：三档定时器按「离 startedAt 还剩多久」挂，
- * 所以阶段切换（含附件补齐耗时）不会把 5s/30s/60s 重新计一遍（#328 G1/G6）。
- */
+/** 从点发送那一刻开始等待（三档定时器按「离 startedAt 还剩多久」挂，见控制器） */
 const armWaitHints = (sessionId: string, startedAt: number) => {
-  clearWaitHints(sessionId)
-  waitStates.set(sessionId, { startedAt, stage: null })
-  waitHintTimers.set(
-    sessionId,
-    STREAM_NOTICE_TIERS.map((tier) =>
-      setTimeout(() => syncWaitHint(sessionId), Math.max(0, startedAt + tier.afterMs - Date.now()))
-    )
-  )
+  waitHintController.arm(sessionId, startedAt)
 }
 
 /** 切换阶段（不重置 startedAt）；未 armed 时是 no-op，不会凭空造出提示 */
@@ -229,23 +184,12 @@ const setWaitStage = (
   stage: WaitStage | null,
   retry?: { attempt: number; limit: number }
 ) => {
-  const current = waitStates.get(sessionId)
-  if (!current) {
-    return
-  }
-  current.stage = stage
-  current.retry = retry
-  syncWaitHint(sessionId)
+  waitHintController.setStage(sessionId, stage, retry)
 }
 
 /** 收到首字或本轮结束：撤下提示并停掉没到点的定时器 */
 const clearWaitHints = (sessionId: string) => {
-  for (const timer of waitHintTimers.get(sessionId) ?? []) {
-    clearTimeout(timer)
-  }
-  waitHintTimers.delete(sessionId)
-  waitStates.delete(sessionId)
-  setWaitHint(sessionId)
+  waitHintController.clear(sessionId)
 }
 
 /**
@@ -272,8 +216,6 @@ const recoveringFiles = new Map<string, FileAttachment>()
 const deletingSessions = new Set<string>()
 const deletionTasks = new Set<Promise<boolean>>()
 const streamFlushes = new Map<string, () => void>()
-/** 首字等待提示的升级定时器（按会话）：收到首字、本轮收尾或重开一轮时统一清掉 */
-const waitHintTimers = new Map<string, ReturnType<typeof setTimeout>[]>()
 let accessSequence = 0
 let historyEpoch = 0
 let initTask: Promise<void> | undefined
