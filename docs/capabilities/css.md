@@ -12,8 +12,8 @@
 
 | 项 | 值 |
 | --- | --- |
-| 扫描范围 | `src/**` 全部源文件 **332** 个（`.css` **45** 个，其中 `*.module.css` **38** 个；其余 `.ts / .tsx / .html` 共 **287** 个） |
-| 口径拆分 | 45 `.css` + 228 `.ts` + 58 `.tsx` + 1 `.html` = 332 |
+| 扫描范围 | `src/**` 全部源文件 **511** 个（`.css` **45** 个，其中 `*.module.css` **38** 个；其余 `.ts / .tsx / .html` 共 **466** 个） |
+| 口径拆分 | 45 `.css` + 407 `.ts` + 58 `.tsx` + 1 `.html` = 511 |
 | 命中总数 | **355** 处，分布在 **39** 个文件 |
 | 运行时下限 | WebView **83**（Chromium 83）。**首支持 ≤ 83 的特性一律记「无风险」，与有没有兜底无关** |
 | 构建期因素 | `rspack.config.ts` 用 `builtin:lightningcss-loader`，`targets` 取自 `package.json` 的 `browserslist`（强制含 `chrome >= 83`）。**已被构建期翻译掉的写法不算运行时假设** |
@@ -178,7 +178,7 @@
 
 | 文件:行 | 假设内容 | 类别 | 风险 | 处置 |
 | --- | --- | --- | --- | --- |
-| 38 个 `*.module.css` + `markdown.css` 共 120 处 | flex 容器上的 `gap` / `row-gap` | 2 | 低 | 已有兜底（`html[data-flex-gap-fallback]` + `margin` 块，由 `pnpm run check:gap` 逐条产出清单） |
+| 全部 `*.module.css` + `markdown.css`（处数见 §1 的 flex `gap` 行；逐条清单由 `pnpm run check:gap` 产出） | flex 容器上的 `gap` / `row-gap` | 2 | 低 | 已有兜底（`html[data-flex-gap-fallback]` + `margin` 块，由 `pnpm run check:gap` 逐条产出清单） |
 | `components/markdown/markdown.css:370` | `.md-code-block-switch { display:flex; gap:4px }`，文件不是 CSS Module、原先不在 `check:gap` 扫描范围 | 2 | 低 | **#217 已补**：裸写 `html[data-flex-gap-fallback]` 兜底块（` :global()` 在非 module 文件里非法），扫描范围同时扩到全部 `.css` |
 | `components/messages/ReplyArea.module.css:224` | `.toolBody { display:flex; flex-wrap:wrap; row-gap:6px }`，原先被 `flex-wrap` 排除规则放过 | 2 | 低 | **#217 已补**：`margin-bottom: 6px`；排除规则改为「交叉轴 gap 只在**不换行**时才不需要兜底」 |
 | `components/messages/AssistantMessage.module.css:21,27` | `.waiting { display:flex; flex-wrap:wrap; column-gap:6px; row-gap:2px }`（#328 等待提示可能出现第二行） | 2 | 低 | **#328 已补**：`margin-right: 6px` + `margin-bottom: 2px`，由 `pnpm run check:gap` 生成 |
@@ -336,3 +336,4 @@ node --test tests/unit/css-assumption-audit.test.mjs
 - 复核（2026-11-27，P3 合入后 `integration/p3` @ `e8613657`）：只动了扫描范围——306 → **313** 个源文件（其余 `.ts / .tsx / .html` 261 → **268**，`.css` 仍是 45 个、`*.module.css` 38）；`§0` 的「口径拆分」一行同步为 45 + 211 + 56 + 1 = 313。命中总数仍是 **355 处 / 39 个文件**，逐特性表、合计行（已兜底 310 / 无风险 39 / 可接受降级 1 / 真实缺陷 5 / 假阳性 0）与 §2 明细的 `文件:行` 复算无变化。
 - 复核（2026-11-27，WP W5-7 `docs/capabilities/*` 终态重算，基线 `integration/p3` @ `0f6ff34`）：Wave 4 / Wave 5 十四个分支合入后只动了扫描范围 —— 313 → **327** 个源文件（其余 `.ts / .tsx / .html` 268 → **282**；`.css` 仍是 45 个、`*.module.css` 38）；`§0` 的「口径拆分」同步为 45 + 225 + 56 + 1 = 327。命中总数仍是 **355 处 / 39 个文件**，逐特性表、合计行（已兜底 310 / 无风险 39 / 可接受降级 1 / 真实缺陷 5 / 假阳性 0）与 §2 明细的 `文件:行` 复算无变化（本轮新增的 `src/**` 文件全是 `.ts`，一处 CSS 特性都没有）。
 - 复核（2026-11-27，W6-DOC 按 `d35285cc` 终态重算，基线 `integration/p3` @ `d35285cc`）：W6-A/B/C 合入后新增 5 个源文件（3 个 `.ts` + 2 个 `.tsx`），其中**没有一个是 `.css`**，所以只动了扫描范围 —— 327 → **332** 个源文件（其余 `.ts / .tsx / .html` 282 → **287**；`.css` 仍是 45 个、`*.module.css` 38）；`§0` 的「口径拆分」同步为 45 + 228 + 58 + 1 = 332。**命中总数仍是 355 处 / 39 个文件**，§1 逐特性表与合计行（已兜底 310 / 无风险 39 / 可接受降级 1 / 真实缺陷 5 / 假阳性 0）均未变。**但 §2 明细里有 12 处行号早已落后于代码**（`Settings.module.css` 10 处、`OursServices.module.css` 1 处、`Sider.module.css` 1 处、`PaymentTrailDialog.module.css` 1 处 —— 前两者是更早几轮加代码时下移的，`check:gap` 口径不受影响）：本轮按实跑命中清单逐条改正（`OursServices:256` → **`:245`**、`Settings:804/842/861` → **`:907/945/964`**、`PaymentTrailDialog:113` → **`:107`**、`Sider:282` → **`:343`**、`Settings` 的 `min()/max()` `846/860/862` → **`949/963/965`**、`overscroll-behavior:866` → **`:969`**、`env() 689/846` → **`699/949`**、`touch-action:875` → **`:968`**），§5 的 3 处散文行号（`urlImport.ts:813` → `:822`、`collector.ts:689/:718` → `:694/:723`）一并校正；附录 A 的 3 个文件行号按复算重生成（`OursServices` / `Settings` / `Sider`，仍是 22 文件 / 141 行）。判定规则与 §4 的人工判定一个字未动。
+- 复核（2026-11-27，W9-07「能力台账自动复算器」，基线 `integration/p3` @ `8c7bbf52`）：本轮起 §0 的扫描范围 / 口径拆分 / 命中总数与 §1 逐特性表的六列计数由 `scripts/sync-capabilities-docs.mjs` 复算后重写（数据源仍是 `scripts/lib/cssAssumptionAudit.mjs`，`--check` 只比对、不一致 exit 1）。本次只有扫描范围真的动了：332 → **511** 个源文件（`.css` **45** 个其中 `*.module.css` **38** 个未变，`.ts` 228 → **407**、`.tsx` **58**、`.html` **1**），口径拆分同步为 45 + 407 + 58 + 1 = 511。**命中总数仍是 355 处 / 39 个文件**，§1 每一行（嵌套 `&` 141、flex `gap` 126、`min()/max()` 21、`:focus-visible` 13、`@supports` 11、`overscroll-behavior` 6、`env()` 5、`getComputedStyle` 3、`touch-action` 5、`backdrop-filter` 2、`inset` 16、`scrollbar-gutter` 5、`:where()/:is()` 1）与合计行（355 / 310 / 39 / 1 / 5 / 0）**一格都没变**，所以这次 diff 只有那两行范围。§2.1–§2.8 的明细表**不重生成、只校验**：重算器把第一列引用的每个 `文件:行` 拿去和实时命中对，对不上就失败关闭（历史快照表按 `修前/修后` 表头跳过）——本轮 0 处对不上，`#216`–`#236` 那批人工结论（含 `fallback = null` 的口径说明）一个字没动。附录 A 按实跑清单重生成，仍是 22 文件 / 141 行、逐行内容与原来一致。另把 §2.6 汇总行里写死的「38 个 `*.module.css` + `markdown.css` 共 120 处」改成不写处数（那 120 早已不是实跑值：flex `gap` 现在 126 处、分布在 21 个 `*.module.css` + `markdown.css`），处数只保留 §1 里那个由复算生成的数。
