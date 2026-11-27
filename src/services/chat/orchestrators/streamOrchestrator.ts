@@ -47,10 +47,7 @@ import {
 } from '../reply.js'
 import { assembleRequest, buildMessageBody, SYSTEM_PROMPT } from '../requestBody.js'
 import { utf8 } from '../protection/canonical.js'
-import type {
-  StreamCheckpointPorts,
-  StreamCheckpointSink,
-} from '../protection/streamCheckpointWiring.js'
+import type { StreamCheckpointSink } from '../protection/streamCheckpointWiring.js'
 import type { SessionRepositoryWithFiles } from '../storage/sessionRepository.js'
 import {
   toSessionSummary,
@@ -96,6 +93,17 @@ export type StreamWaitPorts = {
   clear: (sessionId: string) => void
 }
 
+/**
+ * 编排器眼里的检查点端口（W10-03）：只有「一轮开一个句柄」这一件事。
+ *
+ * `open` 允许返回 `null`：装配处此刻没接检查点（`store.ts` 的 `configureStreamCheckpoint(null)`），
+ * 此时本轮**不落盘、也不声称已保存**。加这个返回值是为了让「整条链路不接」成为一种真的运行期状态，
+ * 而不是靠「装配处别传这个字段」——后者在组合根只有一个实例时做不到按需切换。
+ */
+export type StreamCheckpointPort = {
+  open(input: { readonly messageId: string }): StreamCheckpointSink | null
+}
+
 export type StreamOrchestratorPorts = {
   get: StoreGet
   set: StoreSet
@@ -117,7 +125,7 @@ export type StreamOrchestratorPorts = {
    * （不伪造 `savedChars`、不写终态）。真正的失败关闭在端口内部：一旦落盘失败就抛错，
    * 编排器让整轮按 error 收尾，不会静默继续往后吐字。
    */
-  checkpoint?: StreamCheckpointPorts
+  checkpoint?: StreamCheckpointPort
 }
 
 /**
@@ -604,6 +612,28 @@ export const createStreamOrchestrator = (ports: StreamOrchestratorPorts) => {
         },
       })
     }
+    /**
+     * 完成路径的提交（W10-03 接线时补）：**先让可见状态落地，再把提交交给受管 promise**。
+     *
+     * 为什么不 await：主记录写可能很慢（IDB 卡住 / 存储排队），把本轮收尾押在它上面，界面就一直停在
+     * 「流式中」，等于拿「卡住」冒充「保存中」。顺序与失败关闭一点不放松：`journal.commitWith`
+     * 保证「先主记录、后清检查点」，提交没确认完成就**不清**检查点；一旦失败，这里把这一轮翻成
+     * error 并留「未保存」诊断（09 §5.4）。停在半截的那条检查点由启动恢复认领。
+     */
+    const commitInBackground = (sink: StreamCheckpointSink, settled: AssistantMessage): void => {
+      // 可见状态先落地（`writeMainRecord` 里还会再 apply 一次，幂等）
+      messages.applyReply(sessionId, settled)
+      void commitCheckpoint(sink, settled).catch((error: unknown) => {
+        const failed = settleReply(settled, 'error', Date.now())
+        messages.applyReply(sessionId, failed)
+        runtime.persist(sessionId)
+        record('chat_send', 'error', 'stream checkpoint commit failed', {
+          reason: 'main-record-write-failed',
+          'checkpoint.unsaved': true,
+          'error.msg': error instanceof Error ? error.message : 'unknown',
+        })
+      })
+    }
     // 等待提示从「点发送」就开始计时（#328）：附件补齐也在这段里，不再等请求发出才挂表
     wait.arm(sessionId, startedAt)
 
@@ -760,13 +790,12 @@ export const createStreamOrchestrator = (ports: StreamOrchestratorPorts) => {
             }
           }
           const settledDone = settleReply(reply, 'done', Date.now())
+          reply = settledDone
           if (checkpoint) {
-            // 正常结束（路径①）：补落最后一笔，并与主记录同事务提交。
-            // 抛错就冒到下面的 catch ⇒ 整轮按 error 收尾（落盘失败不许显示成完成）。
-            await commitCheckpoint(checkpoint, settledDone)
+            // 正常结束（路径①）：补落最后一笔，再按「主记录 → 清检查点」的顺序提交（见 commitInBackground）
+            commitInBackground(checkpoint, settledDone)
             checkpointSettled = true
           }
-          reply = settledDone
           const timing = meter.snapshot()
           recordEvent('chat_done', `chat done in ${Date.now() - startedAt}ms`, {
             ...buildMeta({
@@ -920,22 +949,11 @@ export const createStreamOrchestrator = (ports: StreamOrchestratorPorts) => {
           if (isCompletedInterruption(error, reply.stopReason, isApiError)) {
             // 已收到 message_delta 的结束原因，只是缺了结尾的 message_stop：这是完成
             const settledDone = settleReply(reply, 'done', Date.now())
+            reply = settledDone
             if (checkpoint) {
-              try {
-                await commitCheckpoint(checkpoint, settledDone)
-                reply = settledDone
-              } catch (commitError) {
-                // 正文没能落进主记录：不许显示成完成（09 §5.4「失败显示未保存状态」）
-                reply = settleReply(reply, 'error', Date.now())
-                record('chat_send', 'error', 'stream checkpoint commit failed', {
-                  reason: 'completed-interruption',
-                  'checkpoint.unsaved': true,
-                  'error.msg': commitError instanceof Error ? commitError.message : 'unknown',
-                })
-              }
+              // 提交失败由 commitInBackground 翻成 error（09 §5.4「失败显示未保存状态」）
+              commitInBackground(checkpoint, settledDone)
               checkpointSettled = true
-            } else {
-              reply = settledDone
             }
           } else {
             reply = settleReply(reply, 'error', Date.now(), replyError)
