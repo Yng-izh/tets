@@ -133,6 +133,16 @@ export type ChatEvent =
       readonly text: string
     }
   | { readonly type: 'tick'; readonly nowMs: number }
+  /**
+   * W11-06：一轮落定后，用**盘上那条回复**的正文覆盖界面正文（增量的合并刷新只负责“看着在长”，
+   * 终态文字以落盘为准）。只在消息存在时生效，不改状态机、不改任何位置字段。
+   */
+  | { readonly type: 'replyText'; readonly messageId: string; readonly text: string }
+  /**
+   * W11-06：占用一次请求但不新建消息（重新生成 / 重试走这条：新回答版本由用例落盘后整段重灌）。
+   * 与 submit 的区别只有“有没有先插两条消息”，占用与世代推进的语义完全一致。
+   */
+  | { readonly type: 'beginRound'; readonly requestId: string; readonly epoch: number }
   | {
       readonly type: 'finish'
       readonly nowMs: number
@@ -313,6 +323,32 @@ export const reduceChat = (state: ChatState, event: ChatEvent): ChatState => {
 
     case 'tick': {
       return shouldFlushStream(state.stream, event.nowMs) ? commitStream(state, event.nowMs) : state
+    }
+
+    case 'replyText': {
+      // 落盘正文是权威值：把消息正文改成它，并清掉同一条消息里还没提交的增量
+      // （否则收尾时会把同一段文字再拼一遍）。消息不存在时不猜，计入丢弃数。
+      const target = state.messages.find((message) => message.id === event.messageId)
+      if (target === undefined) {
+        return ignoreEvent(state)
+      }
+      const stream =
+        state.stream !== null && state.stream.messageId === event.messageId
+          ? { ...state.stream, text: '' }
+          : state.stream
+      return {
+        ...state,
+        messages: replaceMessage(state.messages, event.messageId, (message) => ({ ...message, text: event.text })),
+        stream,
+      }
+    }
+
+    case 'beginRound': {
+      // 已经有一轮在跑就不占用（与 submit 的并发口径一致），不许覆盖别人的请求
+      if (state.activeRequestId !== null) {
+        return ignoreEvent(state)
+      }
+      return { ...state, activeRequestId: event.requestId, epoch: event.epoch, stream: null, error: null }
     }
 
     case 'finish': {
