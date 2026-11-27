@@ -36,7 +36,7 @@
 
 ## 盘点表
 
-**总计 139 条命中**（`已有兜底` 74 / `无风险` 52 / `真实漏洞` 5 / `需动态验证` 8）；风险分布：高 4、中 9、低 126。
+**总计 142 条命中**（`已有兜底` 74 / `无风险` 55 / `真实漏洞` 5 / `需动态验证` 8）；风险分布：高 4、中 9、低 129。
 
 | 文件:行 | 假设内容 | 类别 | 风险(高/中/低) | 处置(已有兜底/需探测/需动态验证/拆单) |
 | --- | --- | --- | --- | --- |
@@ -109,12 +109,15 @@
 | `src/services/chat/history/zipReader.ts:70` | Body.text/arrayBuffer 引入于 Chrome 76，83 必有 | 3 | 低 | 已有兜底 |
 | `src/services/chat/history/zipWriter.ts:142` | blob.stream() 引入于 Chrome 76，83 必有 | 3 | 低 | 已有兜底 |
 | `src/services/chat/history/zipWriter.ts:142` | ReadableStream.getReader 引入于 Chrome 43，83 必有；真正要防的是 body 为 null | 3 | 低 | 已有兜底 |
-| `src/services/chat/orchestrators/streamOrchestrator.ts:554` | AbortController 引入于 Chrome 66，83 必有（启动守卫也把它列进 REQUIRED）（启动守卫也把它列进 REQUIRED） | 3 | 低 | 已有兜底 |
-| `src/services/chat/orchestrators/streamOrchestrator.ts:588` | AbortController 引入于 Chrome 66，83 必有（启动守卫也把它列进 REQUIRED）（启动守卫也把它列进 REQUIRED） | 3 | 低 | 已有兜底 |
+| `src/services/chat/orchestrators/streamOrchestrator.ts:562` | AbortController 引入于 Chrome 66，83 必有（启动守卫也把它列进 REQUIRED）（启动守卫也把它列进 REQUIRED） | 3 | 低 | 已有兜底 |
+| `src/services/chat/orchestrators/streamOrchestrator.ts:596` | AbortController 引入于 Chrome 66，83 必有（启动守卫也把它列进 REQUIRED）（启动守卫也把它列进 REQUIRED） | 3 | 低 | 已有兜底 |
 | `src/services/chat/protection/idbBackends.ts:84` | Body.text/arrayBuffer 引入于 Chrome 76，83 必有 | 3 | 低 | 已有兜底 |
 | `src/services/chat/protection/restoreIdb.ts:321` | Body.text/arrayBuffer 引入于 Chrome 76，83 必有 | 3 | 低 | 已有兜底 |
 | `src/services/chat/protection/restoreIdb.ts:356` | 配额溢出只能靠捕获 QuotaExceededError 区分「满了」和「不可用」 | 3 | 低 | 已有兜底 |
 | `src/services/chat/protection/snapshotKeyManager.ts:261` | localStorage 在无痕 / 配额满 / 分区存储受限时抛错，写入必须自带 try…catch | 3 | 低 | 已有兜底 |
+| `src/services/chat/store.ts:255` | localStorage 在无痕 / 配额满 / 分区存储受限时抛错，写入必须自带 try…catch | 3 | 低 | 已有兜底 |
+| `src/services/chat/store.ts:259` | localStorage 在无痕 / 配额满 / 分区存储受限时抛错，写入必须自带 try…catch | 3 | 低 | 已有兜底 |
+| `src/services/chat/store.ts:298` | localStorage 在无痕 / 配额满 / 分区存储受限时抛错，写入必须自带 try…catch | 3 | 低 | 已有兜底 |
 | `src/services/diagnostics/capabilityTruth.ts:73` | visualViewport 引入于 Chrome 61，83 必有；键盘弹出后的行为仍需真机确认 | 3 | 低 | 已有兜底 |
 | `src/services/diagnostics/capabilityTruth.ts:77` | navigator.clipboard 非安全上下文下整体为 undefined（局域网 http 打开就不是安全上下文） | 3 | 低 | 已有兜底 |
 | `src/services/diagnostics/capabilityTruth.ts:80` | Intl.DisplayNames 引入于 Chrome 81，勉强在 83 之内，但语言数据（ICU）齐不齐要实测 | 3 | 中 | 需动态验证 |
@@ -245,14 +248,14 @@
 
 **本轮复算推翻了上一版的一条结论**：上一版把 `Capacitor.isPluginAvailable` 记进这张 0 命中清单，写「插件存在性没有任何正面探测」。复算现在有 **2 处命中**（`src/utils/capabilities.ts:218` 的 `typeof capacitor.isPluginAvailable !== 'function'` 记为 `无风险`、`:223` 的调用点记为 `已有兜底`）——`#212` 统一探测口时补上的。所以它从 0 命中清单里挪走了，见「各能力命中数」表。
 
-`QuotaExceededError` 本轮从这张清单里挪走了：复算在 `src/services/chat/protection/restoreIdb.ts` 的 `SnapshotQuotaError` 里有 **1 处**命中（`this.name = 'QuotaExceededError'` 那一行），但那是它自己的名字字面量，不是 DOMException 那个 API（扫描器按字面量匹配，记 `无风险`）。所以坏消息还在：`localStorage` 的写入**绝大多数**都自带 `try…catch`，但**没有一处**区分「配额满了」和「存储不可用」，配额满时用户看到的现象与隐私模式一致；而且按补全后的规则看，还有两处写入本地根本没有 `try…catch` —— `src/services/chat/db.ts:484`（迁移快照的 `migrationTextStore().write` 直接 `globalThis.localStorage.setItem`）与 `src/services/chat/protection/snapshotKeyManager.ts:261`（取到宿主对象后交给端口），失败会把异常抛给调用方，判定器按「调用点自己没有探测」记 `无风险`。这条不修，只记录：配额溢出与隐私模式的区分要等一个统一的存储端口。
+`QuotaExceededError` 本轮从这张清单里挪走了：复算在 `src/services/chat/protection/restoreIdb.ts` 的 `SnapshotQuotaError` 里有 **1 处**命中（`this.name = 'QuotaExceededError'` 那一行），但那是它自己的名字字面量，不是 DOMException 那个 API（扫描器按字面量匹配，记 `无风险`）。所以坏消息还在：`localStorage` 的写入**绝大多数**都自带 `try…catch`，但**没有一处**区分「配额满了」和「存储不可用」，配额满时用户看到的现象与隐私模式一致；而且按补全后的规则看，还有两处写入本地根本没有 `try…catch` —— `src/services/chat/db.ts:507`（迁移快照的 `migrationTextStore().write` 直接 `globalThis.localStorage.setItem`）与 `src/services/chat/protection/snapshotKeyManager.ts:261`（取到宿主对象后交给端口），失败会把异常抛给调用方，判定器按「调用点自己没有探测」记 `无风险`。这条不修，只记录：配额溢出与隐私模式的区分要等一个统一的存储端口。
 
 ## 各能力命中数
 
 | 能力 | 命中 | 已有兜底 | 无风险 | 真实漏洞 | 需动态验证 |
 | --- | --- | --- | --- | --- | --- |
+| `localStorage` | 26 | 18 | 8 | 0 | 0 |
 | `Body.text/arrayBuffer` | 24 | 11 | 13 | 0 | 0 |
-| `localStorage` | 23 | 18 | 5 | 0 | 0 |
 | `AbortController` | 14 | 14 | 0 | 0 | 0 |
 | `Capacitor.isNativePlatform` | 9 | 2 | 7 | 0 | 0 |
 | `ReadableStream.getReader` | 7 | 3 | 4 | 0 | 0 |
@@ -278,7 +281,7 @@
 | `canvas.toDataURL` | 1 | 0 | 1 | 0 | 0 |
 | `fetch 响应体 clone` | 1 | 0 | 0 | 1 | 0 |
 
-**总计 139 条命中**（`已有兜底` 74 / `无风险` 52 / `真实漏洞` 5 / `需动态验证` 8）；风险分布：高 4、中 9、低 126。
+**总计 142 条命中**（`已有兜底` 74 / `无风险` 55 / `真实漏洞` 5 / `需动态验证` 8）；风险分布：高 4、中 9、低 129。
 
 ## 未覆盖的边界
 
@@ -308,6 +311,6 @@
 - 复核（2026-11-27，C6-fix，P2 统一复审 §8-5）：扫描范围 219 → **242** 个源文件。命中总数 123 → **124**（`无风险` 38 → **39**，风险分布低 109 → **110**；`已有兜底` 71、`真实漏洞` 5、`需动态验证` 9 不变），差额是 `Body.text/arrayBuffer` 16 → **17**（新增 `src/services/chat/protection/idbBackends.ts:64` 的 `blob.arrayBuffer()`，无风险）。注意：本表 §明细里的部分 `文件:行` 已落后于代码（P2 抽离后行号位移，测试只钉统计数字不钉 host 明细行号），不在本次范围，需要时另开单按实跑命中清单重生成。
 
 - 复核（2026-11-27，P3 合入后 `integration/p3` @ `e8613657`）：按 `tests/unit/capabilities-docs-sync.test.mjs` 的口径重算（`src/**` 去 vendored，`.ts / .tsx / .html` 全量 268 个文件）：扫描范围 242 → **268**，命中总数 124 → **130**（`无风险` 39 → **43**，风险分布低 110 → **116**；`已有兜底` 73、`真实漏洞` 5、`需动态验证` 9、风险高 4 / 中 10 不变）。两处差额：`Body.text/arrayBuffer` 17 → **18**（新增 `src/services/chat/protection/restoreIdb.ts` 的 `readStagedFile` 里 `row.blob.arrayBuffer()`，无风险）、`QuotaExceededError` 0 → **1**（`restoreIdb.ts` 的 `SnapshotQuotaError` 里 `this.name = 'QuotaExceededError'` 字面量，无风险，已从「0 命中清单」移出并记进「各能力命中数」表）。注意：§明细「盘点表」里的部分 `文件:行` 仍落后于代码（测试只钉统计数字与各能力计数，不钉明细行号），本次不动，需要时另开单按实跑命中清单重生成。
-- 复核（2026-11-27，WP W5-7 `docs/capabilities/*` 终态重算，基线 `integration/p3` @ `0f6ff34`）：Wave 4 / Wave 5 十四个分支全部合入后重算。扫描范围 268 → **282**（`.ts` 211 → **225**，`.tsx` 56 / `.html` 1 未变）；命中总数 130 → **135**（`已有兜底` 73 → **72** / `无风险` 43 → **49** / `真实漏洞` **5** 不变 / `需动态验证` **9** 不变；风险分布 低 116 → **121**，高 4 / 中 10 不变）。差额集中在三处：`Body.text/arrayBuffer` 18 → **22**（`src/services/chat/backup.ts:197/:239/:251`、`src/services/chat/history/zipReader.ts:52/:70` 这些 `arrayBuffer()` / `blob.text()` 调用点）、`localStorage` 16 → **18**、`AbortController` 15 → **14**。**本次把 §盘点表的 135 行 `文件:行` 全部按实跑命中清单重生成**（上一版长期落后于代码，见上一条复核写明的「本次不动」），并同步重锚 §高危结论、§真实漏洞与拆单、§需动态验证 里引用的行号：`inNativeHttp` `:835` → **`:857`**、`readBytesOf()` `:887-945` → **`:928-944`**、`Number('') === 0` 注释 `:846` → **`:903`**、`typeof window.fetch !== 'function'` `:1037` → **`:1046`**、`window.fetch.bind(window)` `:1038` → **`:1060`**、`bytes: await readBytesOf(response)` `:1078` → **`:1093`**、`window.fetch = patched` `:1108` → **`:1146`**、`installCapacitorHttpHook()` `:1171-1241` → **`:1208`**、`installHooks()` `:1385-1399` → **`:1437`**、`src/main.tsx:68` → **`:75`**、`collector.ts:1459` → **`:1509`**、`appUpdate.ts:34` → **`:40`**、`src/index.html:120`（「为什么不检查 `Intl.DisplayNames`」那段注释，原记 `:17`）。
+- 复核（2026-11-27，WP W5-7 `docs/capabilities/*` 终态重算，基线 `integration/p3` @ `0f6ff34`）：Wave 4 / Wave 5 十四个分支全部合入后重算。扫描范围 268 → **282**（`.ts` 211 → **225**，`.tsx` 56 / `.html` 1 未变）；命中总数 130 → **135**（`已有兜底` 73 → **72** / `无风险` 43 → **49** / `真实漏洞` **5** 不变 / `需动态验证` **9** 不变；风险分布 低 116 → **121**，高 4 / 中 10 不变）。差额集中在三处：`Body.text/arrayBuffer` 18 → **22**（`src/services/chat/backup.ts:268/:310/:322`、`src/services/chat/history/zipReader.ts:52/:70` 这些 `arrayBuffer()` / `blob.text()` 调用点）、`localStorage` 16 → **18**、`AbortController` 15 → **14**。**本次把 §盘点表的 135 行 `文件:行` 全部按实跑命中清单重生成**（上一版长期落后于代码，见上一条复核写明的「本次不动」），并同步重锚 §高危结论、§真实漏洞与拆单、§需动态验证 里引用的行号：`inNativeHttp` `:835` → **`:857`**、`readBytesOf()` `:887-945` → **`:928-944`**、`Number('') === 0` 注释 `:846` → **`:903`**、`typeof window.fetch !== 'function'` `:1037` → **`:1046`**、`window.fetch.bind(window)` `:1038` → **`:1060`**、`bytes: await readBytesOf(response)` `:1078` → **`:1093`**、`window.fetch = patched` `:1108` → **`:1146`**、`installCapacitorHttpHook()` `:1171-1241` → **`:1208`**、`installHooks()` `:1385-1399` → **`:1437`**、`src/main.tsx:68` → **`:75`**、`collector.ts:1459` → **`:1509`**、`appUpdate.ts:34` → **`:40`**、`src/index.html:120`（「为什么不检查 `Intl.DisplayNames`」那段注释，原记 `:17`）。
 - 复核（2026-11-27，W6-DOC 按 `d35285cc` 终态重算，基线 `integration/p3` @ `d35285cc`）：W6-A/B/C 合入后新增 5 个源文件（3 个 `.ts` + 2 个 `.tsx`），扫描范围 282 → **287**（`.ts` 225 → **228**，`.tsx` 56 → **58**，`.html` 1 未变）。命中总数仍是 **135**，但分布动了：`已有兜底` 72 → **70**、`无风险` 49 → **51**（风险分布 高 4 / 中 10 / 低 121 未变）。三处变化：① 新增 `src/services/net/probe.ts:227` 的 `stream.getReader()`（`无风险`）—— W6-c 把探测搬进 NetProbe 端口后，新文件里唯一的一条命中；② `src/services/api/client.ts` 少了 2 处（`:800` 的 `AbortController`、`:831` 的 `response.text()`，随 W6-c 改接口消失），`:225` / `:254` 下移到 **`:226` / `:255`**；③ `src/services/chat/backup.ts` 的 `Body.text/arrayBuffer` 从 3 处变 **4 处**（`:197/:239/:251` → **`:153/:250/:292/:304`**，W6-B 重写了快照恢复那一段），其中后三处没有 `try…catch` 探测 → 记 `无风险`，于是这条能力从 10 / 12 变 **9 / 13**。连带：`AbortController` 14 处 → **13 处**（13 / 0 / 0 / 0）、`ReadableStream.getReader` 6 处 → **7 处**（3 / 4 / 0 / 0）。**本次把 §盘点表 135 行 `文件:行` 全部按实跑命中清单重生成**（上一版有 11 处行号落后：`SettingsDialog.tsx:1076` → **`:1123`**、`client.ts:225/:254/:800/:811/:831` → **`:226/:255/:804`（另两处不再命中）**、`backup.ts` 3 处、`idbBackends.ts:64` → **`:79`**、`restoreIdb.ts` 的 `arrayBuffer()` 与 `SnapshotQuotaError`（原记 `:138` / `:173`，当时重锚为 `:210` / `:245`）），并同步了 0 命中清单里的 `SnapshotQuotaError`（原记 `:173`，当时重锚为 `:245`） 与高危结论里的 `src/main.tsx:75` → **`:77`**。判定口径与「#211 已修」「规则不删」这两处人工判定一个字未动。
 - 复核（2026-11-27，W9-07「能力台账自动复算器」+ localStorage 规则补全，基线 `integration/p3` @ `8c7bbf52`）：本轮起扫描范围行、「总计 … 条命中」行（两处）、§盘点表（整表重生成）与「各能力命中数」表全部由 `scripts/sync-capabilities-docs.mjs` 从 `scripts/lib/hostCapabilityAudit.mjs` 的实跑结果重写，`--check` 只比对、不一致 exit 1。扫描范围 287 → **466** 个源文件（`.ts` 228 → **407**、`.tsx` **58**、`.html` **1**，与 api/css 两篇同源）。命中总数 135 → **141**（`已有兜底` **76** / `无风险` **52** / `真实漏洞` **5** / `需动态验证` **8**；风险分布 高 **4** / 中 **9** / 低 **128**），差额分两块：① 扫描范围扩大本身带来 1 条（`src/services/net/probe.ts` 一类的 W6 之后新增文件）；② **`localStorage` 规则补全带来 5 条** —— 原规则只认 `localStorage.getItem/setItem/removeItem/clear` 这种方法调用，漏掉了两种同样在假定宿主存储的形态：可用性探测 `typeof localStorage === 'undefined' ? … : localStorage`（`src/services/api/apiConfig.ts:135`、`src/services/ours/storage.ts:22`、`src/services/updateManifest.ts:319`，都在 `try…catch` 里 → `已有兜底`）与「把宿主对象整体取出来交给端口」（`src/infrastructure/platform/deviceIdentityPortWeb.ts:46` 取到后先探 `getItem`/`setItem` 是否可调、`src/services/chat/protection/snapshotKeyManager.ts:261` 交给快照密钥介质 → 判 `无风险`）。`localStorage` 因此 18 → **23** 处，这也是 `无风险` 49 → 52 与「中」10 → **9** 的来源之一（`AppUpdateField.tsx:103` 的 `registerPlugin('Browser')` 随旧支付链路删除，`需动态验证` 9 → 8、该能力 5 处 → 4 处）。规则改动写在 `scripts/lib/hostCapabilityAudit.mjs` 的 `localStorage` 条目里（含为什么算「碰了宿主存储」的注释），判定链、风险口径、`DISPOSITIONS` 一个字没动，`tests/unit/host-capability-audit.test.mjs` 17 例全绿。§需动态验证 的四条清单按实跑重算（`Intl.DisplayNames` 2 处、`registerPlugin` 4 处、`canvas.toBlob` 1 处、`AudioContext` 1 处），「以上 9 条」→ **「以上 8 条」**。本轮**没有**上真机，结论仍只覆盖「代码里有没有探测」这一层。
