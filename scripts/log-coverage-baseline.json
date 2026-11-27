@@ -5,7 +5,6 @@
   "metaDebt": [
     "src/components/settings/settingsDialogState.ts::nav::close-settings#1",
     "src/components/settings/settingsDialogState.ts::nav::open-settings#1",
-    "src/services/chat/store.ts::nav::select-session#1",
     "src/services/chat/backup.ts::import_stage::import: write staging stores#1",
     "src/services/diagnostics/collector.ts::warning::#1",
     "src/services/diagnostics/collector.ts::error::#4"

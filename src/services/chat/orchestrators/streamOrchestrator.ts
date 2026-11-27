@@ -18,8 +18,8 @@ import { classifyApiError, extractFileIds, getFileErrorCode, isRetryableApiError
 import { classifyKeyFailure } from '../../api/keyFailure.js'
 import { requestGates } from '../../api/providers.js'
 import { cancelUpload, describeUploadError, uploadAttachment, useUploads } from '../../attachments.js'
-import { buildMeta, endpointKeyFromUrl } from '../../diagnostics/fields.js'
-import { createStreamMeter, streamTimingMeta } from '../../diagnostics/timing.js'
+import { buildMeta, endpointKeyFromUrl, type EndpointKey } from '../../diagnostics/fields.js'
+import { createStreamMeter, streamTimingMeta, type StreamTiming } from '../../diagnostics/timing.js'
 import { generateSessionTitle } from '../autoTitle.js'
 import {
   collectServerFileIds as planCollectServerFileIds,
@@ -96,6 +96,33 @@ export type StreamWaitPorts = {
   clear: (sessionId: string) => void
 }
 
+/**
+ * 首字埋点的上报载荷（母单 #301 / 维度 1「发送 → 首字」关键链路）。
+ *
+ * 为什么把数字算在这里、把日志写在装配处：`durationMs` 只有在**首 token 到达的那一刻**
+ * 才知道（`Date.now() - startedAt`，startedAt 是点发送那一刻），这个时刻只有编排器看得到；
+ * 而写日志必须只有一处入口（`store.ts` 是唯一 import 采集器的文件，见 `ChatDiagnostics`）。
+ * 于是编排器只报「首字到了、从点发送到现在花了多少毫秒」，字段拼装与 `recordEvent` 留在装配处。
+ *
+ * `durationMs` 必须是真实差值：恒等于 0 / 常量的耗时字段比没有更糟——它让「首字慢」永远查不出来，
+ * 却看起来有数据。
+ */
+export type FirstTokenReport = {
+  /** 点发送 → 首个内容块的真实毫秒差值（不许写 0 或常量） */
+  durationMs: number
+  /** 本轮是第几次尝试（重试会递增）：第一次就慢 与 重试后才成 必须分得开 */
+  attempt: number
+  /** 端点键（只写 config/endpoints.json 的键，不写完整 URL） */
+  endpointKey: EndpointKey
+  /** 分段计时快照（prepMs / ttfbMs / firstTokenMs / chunks，取不到的为 null） */
+  timing: StreamTiming
+  /** 本轮模型名（可切片：按模型比首字耗时） */
+  model: string
+}
+
+/** 首字耗时的埋点写入口（装配在 store.ts，见 `FirstTokenReport` 的说明） */
+export type StreamFirstTokenReporter = (report: FirstTokenReport) => void
+
 export type StreamOrchestratorPorts = {
   get: StoreGet
   set: StoreSet
@@ -108,6 +135,11 @@ export type StreamOrchestratorPorts = {
   repository: () => SessionRepositoryWithFiles
   /** 诊断写入口（注入，见 slices/types.ts 的 ChatDiagnostics） */
   diagnostics: ChatDiagnostics
+  /**
+   * 首字耗时埋点（母单 #301 / 维度 1）：编排器只报「首字到了、从点发送到现在多久」，
+   * 写日志留在装配处（`store.ts` 是唯一 import 采集器的地方）。见 `FirstTokenReport`。
+   */
+  firstToken: StreamFirstTokenReporter
   /** 重试阈值（装配处从 limits.ts 取出后传入） */
   retry: StreamRetryConfig
   /**
@@ -141,6 +173,7 @@ const isApiError = (error: unknown): error is ApiError => error instanceof ApiEr
 export const createStreamOrchestrator = (ports: StreamOrchestratorPorts) => {
   const { get, set, runtime, messages, drafts, settings, wait, repository, diagnostics } = ports
   const { record, recordEvent, recordAction, captureStateSnapshot, errorMeta } = diagnostics
+  const reportFirstToken = ports.firstToken
   const retryLimit = ports.retry.limit
   /**
    * 重试判定的纯逻辑在 pure/streamOutcome.ts；这里只把「上限」与「可重试分类」注入进去，
@@ -707,22 +740,16 @@ export const createStreamOrchestrator = (ports: StreamOrchestratorPorts) => {
               } else {
                 wait.clear(sessionId)
               }
-              const firstToken = meter.snapshot()
-              recordEvent('chat_first_token', `first token in ${Date.now() - startedAt}ms`, {
-                ...buildMeta({
-                  flow: 'chat',
-                  stage: 'chat.stream',
-                  attempt: attemptNo,
-                  status: 'ok',
-                  endpointKey: endpointKey(),
-                  durationMs: Date.now() - startedAt,
-                  ...(firstToken.prepMs === null ? {} : { prepMs: firstToken.prepMs }),
-                  ...(firstToken.ttfbMs === null ? {} : { ttfbMs: firstToken.ttfbMs }),
-                  ...(firstToken.firstTokenMs === null
-                    ? {}
-                    : { firstTokenMs: firstToken.firstTokenMs }),
-                  chunks: firstToken.chunks,
-                }),
+              /**
+               * 首字耗时埋点（母单 #301 / 维度 1）：耗时在这里算——`startedAt` 是点发送那一刻，
+               * `Date.now()` 是首 token 到达这一刻，差值是真实的「发送 → 首字」。
+               * 日志本身由装配处写（`ports.firstToken` → `store.ts` 的 `recordEvent`）。
+               */
+              reportFirstToken({
+                durationMs: Date.now() - startedAt,
+                attempt: attemptNo,
+                endpointKey: endpointKey(),
+                timing: meter.snapshot(),
                 model: initial.model ?? settings.model(),
               })
             }
