@@ -1,10 +1,25 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
+import { createId } from '../../utils/id.js'
 import {
   planMerge,
   type MergePlan,
   type MergePolicy,
   type SessionRef,
 } from './history/mergeSessions.js'
+import { utf8, webCryptoSha256 } from './protection/canonical.js'
+import {
+  bootContinuation,
+  decideBoot,
+  mayInitializeEmptyDatabase,
+  refuseBoot,
+  type BootContinuation,
+  type BootPorts,
+} from './storage/migration/boot.js'
+import { databaseExists } from './storage/migration/idbPorts.js'
+import { beginAttempt, emptyJournal, finishAttempt, writeJournal } from './storage/migration/journal.js'
+import type { Checksum, StorageWitness, TextStore } from './storage/migration/ports.js'
+import { writeStateFile } from './storage/migration/state.js'
+import type { LaunchDecision, MigrationFailure } from './storage/migration/types.js'
 import type { StoredFile } from './storage/sessionRepository.js'
 import { toSessionSummary, type Session, type SessionSummary } from './types.js'
 
@@ -400,4 +415,289 @@ export const saveAppAsset = async (key: string, blob: Blob): Promise<void> => {
 
 export const deleteAppAsset = async (key: string): Promise<void> => {
   await (await getDB()).delete('appAssets', key)
+}
+
+// ───────────────── 启动迁移 journal 与 F15 四态检查（P3-i / W5-3） ─────────────────
+//
+// 为什么只接在这一个点上：启动初始化是**唯一**「还什么都没碰」的时机。四态判定必须早于任何
+// 建库 / 写数据；而 journal 的「开始记录」又必须先于数据改动落盘（08 §5.2 第 1 步），
+// 「meta 先于状态文件」是同一条顺序的另一半（窗口方向：先有结果见证，再改进度见证）。
+// 本段之外 db.ts 不写 journal、不读状态文件 —— saveSession / loadSession / 附件逻辑不属于本 WP，
+// 一行没动。
+
+/** 与 `getDB` 里 `openDB<ChatDB>('chat-demo', DB_VERSION, …)` 的字面量必须是同一个库名。 */
+const APP_DB_NAME = 'chat-demo'
+
+/** 旧库概况只看这三张表：staging 是导入中间态、appAssets 是素材，都不算「用户创作」。 */
+const LEGACY_DATA_STORES = ['sessions', 'sessionSummaries', 'files'] as const
+
+/** journal / 状态文件在 localStorage 的前缀（单键 setItem 是原子替换，符合 TextStore 合同）。 */
+const MIGRATION_KEY_PREFIX = 'chat-demo:migration:'
+
+/**
+ * 结果见证（meta）的两个键，写在 `chat-demo.appAssets` 里。
+ *
+ * 为什么不新建一个 `meta` store：那要动 DB_VERSION，而 v12 升级路径与既有快照按任务书必须
+ * 原样保留（dp2 还有「DB_VERSION = 12」的静态钉）；appAssets 是 v12 schema 里唯一现成的
+ * key-value store，往它写两个固定键既不动结构，也不碰会话 / 摘要 / 原件。
+ */
+const WITNESS_KEYS = {
+  committedAt: 'migration.committed_at',
+  migratedFrom: 'migration.migrated_from',
+} as const
+
+const messageOf = (error: unknown): string =>
+  error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+
+/** FNV-1a 32 位（十六进制）：WebCrypto 不可用时的确定性弱校验和。 */
+const fnv1a32 = (text: string): string => {
+  let hash = 0x811c9dc5
+  for (const byte of utf8(text)) {
+    hash ^= byte
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash.toString(16).padStart(8, '0')
+}
+
+/**
+ * 校验和端口：优先 WebCrypto SHA-256（复用 protection/canonical.ts 的同一实现）。
+ *
+ * 极旧内核 / 非安全上下文没有 `crypto.subtle` 时退化成 FNV-1a —— 它的用途是「发现截断、
+ * 半截写入、旧值被覆盖」，不是抗篡改。宁可弱一点也不让首启因为拿不到哈希而永远停在恢复入口。
+ */
+const bootChecksum: Checksum = {
+  sha256: async (text) => {
+    if (globalThis.crypto?.subtle === undefined) {
+      return `fnv1a32:${fnv1a32(text)}`
+    }
+    return `sha256:${await webCryptoSha256(utf8(text))}`
+  },
+}
+
+/** journal / 状态文件的真实存储：localStorage 单键覆盖（读回 undefined = 从没写过）。 */
+const migrationTextStore = (prefix: string): TextStore => ({
+  read: async (key) => {
+    const value = globalThis.localStorage.getItem(prefix + key)
+    return value === null ? undefined : value
+  },
+  write: async (key, text) => {
+    globalThis.localStorage.setItem(prefix + key, text)
+  },
+})
+
+/** 启动判定用到的事实（一次只读探查同时给「旧库概况」与「结果见证」）。 */
+type AppDataFacts = {
+  readonly exists: boolean
+  readonly version?: number
+  readonly recordCount: number
+  readonly witness: StorageWitness
+}
+
+/** 见证值（字符串）：空串按「没有」处理 —— `writeCommitWitness` 从不写空串。 */
+const readWitnessValue = async (db: IDBPDatabase<ChatDB>, key: string): Promise<string | undefined> => {
+  const row = await db.get('appAssets', key)
+  if (row === undefined) {
+    return undefined
+  }
+  const text = await row.blob.text()
+  return text.length === 0 ? undefined : text
+}
+
+/**
+ * 只读探查 chat-demo：**不升级 schema、不建 store、不写任何东西**。
+ *
+ * 三种结论要分清（launch.ts 的判定全靠它）：
+ *  · 库不存在 → `exists:false`：这才是「首次安装」的机器事实；
+ *  · 库在但打不开 / 读不了 → `witness.unavailable`：按「读不了 ≠ 没提交」拒启动；
+ *  · 库在且读得出 → 版本 + 业务记录数 + 结果见证。
+ */
+const probeAppDatabase = async (): Promise<AppDataFacts> => {
+  const factory = globalThis.indexedDB
+  if (factory === undefined || factory === null) {
+    return { exists: false, recordCount: 0, witness: { unavailable: true, unavailableReason: 'indexedDB-unavailable' } }
+  }
+  try {
+    const known = await databaseExists(factory, APP_DB_NAME)
+    if (known === false) {
+      return { exists: false, recordCount: 0, witness: { absent: true } }
+    }
+    // 不带版本号打开 = 不触发 upgrade，不会就地建 schema。
+    // （`IDBFactory.databases()` 不可用的内核上，这一步会建出一个空库；空库的存在不影响判定，
+    //   因为下面按「有没有 store」把空库当不存在处理。）
+    const db = await openDB<ChatDB>(APP_DB_NAME)
+    try {
+      const storeNames = [...db.objectStoreNames]
+      if (storeNames.length === 0) {
+        return { exists: false, recordCount: 0, witness: { absent: true } }
+      }
+      let recordCount = 0
+      for (const name of LEGACY_DATA_STORES) {
+        if (storeNames.includes(name)) {
+          recordCount += await db.count(name)
+        }
+      }
+      const hasWitnessStore = storeNames.includes('appAssets')
+      const committedAt = hasWitnessStore ? await readWitnessValue(db, WITNESS_KEYS.committedAt) : undefined
+      const migratedFrom = hasWitnessStore ? await readWitnessValue(db, WITNESS_KEYS.migratedFrom) : undefined
+      // 刻意**不上报** `hasData`：本 WP 里源库与「目标库」是同一个 chat-demo（v15 迁移执行不在本 WP），
+      // 所以「库里有会话」只能证明有旧数据，不能像 w4-b 设想的那样当「已提交」的更强证据用。
+      // 报了它，一台有数据、从来没有 journal 的旧机器就会被判成 `migrated`（见 launch.ts 第 7 条）。
+      return {
+        exists: true,
+        version: db.version,
+        recordCount,
+        witness: {
+          ...(committedAt === undefined ? {} : { committedAt }),
+          ...(migratedFrom === undefined ? {} : { migratedFrom }),
+        },
+      }
+    } finally {
+      db.close()
+    }
+  } catch (error) {
+    return { exists: false, recordCount: 0, witness: { unavailable: true, unavailableReason: messageOf(error) } }
+  }
+}
+
+/** 提交见证（meta）：写进 chat-demo.appAssets 的两个固定键。**必须在写状态文件之前。** */
+const writeCommitWitness = async (input: { fromVersion: number; toVersion: number; at: number }): Promise<void> => {
+  const db = await getDB()
+  const tx = db.transaction('appAssets', 'readwrite')
+  await Promise.all([
+    tx.store.put({ key: WITNESS_KEYS.committedAt, blob: new Blob([String(input.at)]), updatedAt: input.at }),
+    tx.store.put({ key: WITNESS_KEYS.migratedFrom, blob: new Blob([String(input.fromVersion)]), updatedAt: input.at }),
+    tx.done,
+  ])
+}
+
+/** 用例可以从外面换掉端口（时钟 / id / 校验和 / 存储 / 「碰数据」那一步），真实启动一个都不传。 */
+export type ChatBootOverrides = {
+  readonly clock?: BootPorts['clock']
+  readonly ids?: BootPorts['ids']
+  readonly checksum?: BootPorts['checksum']
+  readonly journalStore?: BootPorts['journalStore']
+  readonly stateStore?: BootPorts['stateStore']
+  /** 「碰数据」那一步（缺省 = `getDB`，即建立 / 打开 chat-demo 的 v12 结构）。 */
+  readonly openDatabase?: () => Promise<unknown>
+}
+
+/** 启动闸门的结果：判定 + 是否真的初始化了空库 + 往哪走。 */
+export type ChatBootOutcome = {
+  readonly decision: LaunchDecision
+  readonly initialized: boolean
+  readonly continuation: BootContinuation
+}
+
+/**
+ * 启动闸门：**先判定四态，再决定是否继续启动**（`src/main.tsx` 唯一的启动入口）。
+ *
+ * 只有 `fresh-install` 会走到初始化，且顺序被钉死（08 §5.2 第 1 步 / §5.1）：
+ *   ① 写 journal 开始记录（running 落盘）→ ② 才碰数据（建 / 开库）→ ③ 写 meta（结果见证）
+ *   → ④ journal 记结果 → ⑤ 最后写状态文件。
+ * 其余状态一律不建库、不清库、不改写任何文件：`legacy-data-found` 落回既有 v12 启动路径，
+ * `state-unknown` / `migration-failed` 由调用方渲染只读恢复入口。
+ */
+export const runChatBoot = async (overrides: ChatBootOverrides = {}): Promise<ChatBootOutcome> => {
+  let probed: Promise<AppDataFacts> | undefined
+  const appFacts = async (): Promise<AppDataFacts> => (probed ??= probeAppDatabase())
+  const ports: BootPorts = {
+    clock: overrides.clock ?? { now: () => Date.now() },
+    ids: overrides.ids ?? { next: () => createId() },
+    checksum: overrides.checksum ?? bootChecksum,
+    journalStore: overrides.journalStore ?? migrationTextStore(MIGRATION_KEY_PREFIX),
+    stateStore: overrides.stateStore ?? migrationTextStore(MIGRATION_KEY_PREFIX),
+    witness: async () => (await appFacts()).witness,
+    source: async () => {
+      const facts = await appFacts()
+      if (facts.witness.unavailable === true) {
+        return { available: false, recordCount: 0, unavailableReason: facts.witness.unavailableReason ?? 'chat-demo-unreadable' }
+      }
+      return facts.version === undefined
+        ? { available: true, recordCount: facts.recordCount }
+        : { available: true, version: facts.version, recordCount: facts.recordCount }
+    },
+  }
+
+  let decision: LaunchDecision
+  try {
+    decision = await decideBoot(ports)
+  } catch (error) {
+    // 事实都读不出来就不能猜：拒启动，落只读恢复入口（不建库、不清库、不重试）。
+    const failed = refuseBoot(`boot-facts-unreadable:${messageOf(error)}`)
+    return { decision: failed, initialized: false, continuation: bootContinuation(failed) }
+  }
+
+  // 唯一的初始化分支。`mayInitializeEmptyDatabase()` 同时要求 state === 'fresh-install'，
+  // 所以这里不是「按一个布尔开关初始化」，而是「只有首次安装才可能初始化」。
+  if (!mayInitializeEmptyDatabase(decision)) {
+    return { decision, initialized: false, continuation: bootContinuation(decision) }
+  }
+
+  const started = beginAttempt(emptyJournal(), {
+    attemptId: ports.ids.next(),
+    fromVersion: 0, // 0 = 还没有库（首启没有源 schema）
+    toVersion: DB_VERSION, // 真实建立的 schema 版本；v15 迁移执行不属于本 WP
+    at: ports.clock.now(),
+  })
+  try {
+    await writeJournal(ports.journalStore, started.journal) // ① 先记开始
+    await (overrides.openDatabase ?? getDB)() // ② 再碰数据
+    const committedAt = ports.clock.now()
+    await writeCommitWitness({
+      fromVersion: started.entry.fromVersion,
+      toVersion: started.entry.toVersion,
+      at: committedAt,
+    }) // ③ meta（结果见证）先于状态文件
+    const finished = finishAttempt(started.journal, started.entry.attemptId, {
+      outcome: 'succeeded',
+      phase: 'committed',
+      at: committedAt,
+    })
+    await writeJournal(ports.journalStore, finished) // ④ journal 记结果
+    await writeStateFile(ports.stateStore, ports.checksum, {
+      phase: 'committed',
+      seq: 1,
+      attemptId: started.entry.attemptId,
+      fromVersion: started.entry.fromVersion,
+      toVersion: started.entry.toVersion,
+      updatedAt: committedAt,
+    }) // ⑤ 状态文件最后
+    return { decision, initialized: true, continuation: bootContinuation(decision) }
+  } catch (error) {
+    // 初始化失败：如实补一条 failed（写不进去也照样报错，不吞），然后按补记后的事实重新判定 ——
+    // 下次启动会看到这条记录，本此启动也落只读恢复入口。绝不清库、绝不「重来一次」。
+    const at = ports.clock.now()
+    const failure: MigrationFailure = { code: 'unknown', message: messageOf(error), at }
+    try {
+      const failedJournal = finishAttempt(started.journal, started.entry.attemptId, {
+        outcome: 'failed',
+        phase: 'failed',
+        at,
+        failure,
+      })
+      await writeJournal(ports.journalStore, failedJournal)
+      await writeStateFile(ports.stateStore, ports.checksum, {
+        phase: 'failed',
+        seq: 1,
+        attemptId: started.entry.attemptId,
+        fromVersion: started.entry.fromVersion,
+        toVersion: started.entry.toVersion,
+        updatedAt: at,
+        failure,
+      })
+    } catch (recordError) {
+      const unrecorded = refuseBoot(
+        `boot-initialization-failed:${messageOf(error)};journal-record-failed:${messageOf(recordError)}`,
+      )
+      return { decision: unrecorded, initialized: false, continuation: bootContinuation(unrecorded) }
+    }
+    probed = undefined // 事实可能已经变了（库可能建了一半），重新只读探查
+    try {
+      const after = await decideBoot(ports)
+      return { decision: after, initialized: false, continuation: bootContinuation(after) }
+    } catch (recheckError) {
+      const unverified = refuseBoot(`boot-initialization-failed:${messageOf(error)};recheck:${messageOf(recheckError)}`)
+      return { decision: unverified, initialized: false, continuation: bootContinuation(unverified) }
+    }
+  }
 }
