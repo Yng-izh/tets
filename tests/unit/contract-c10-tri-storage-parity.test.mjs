@@ -18,6 +18,15 @@
 //      断言 7 项对账全过、`verifyBridgeMigration` ok，且**迁移后的数据仍与 Fake 等价**；
 //   4. 每条等价断言都配负向对照（丢字段 / 改时间戳 / 丢原件 / 少一个分支指针必须红，还原必须绿）。
 //
+// W10-06：本文件从「如实登记三方差异」升级为「零豁免直比」。W9-06 曾把三处不一致机械登记在这里
+// （D1 显式 undefined 键、D2 摘要 pinnedAt 的 null、D3 非整数时间戳），登记让差异可见，但
+// 「三方行为不同」本身就是缺陷：同一份数据在某一侧读出来的键形状不一样，UI 就会做出不同判断。
+// 现在三处各只有一个口径（实现只有 `src/services/chat/storage/integrity.ts` 一处）：
+//   D1 显式 undefined 一律**不落盘**（三方都剥，不补 null）；
+//   D2 摘要 `pinnedAt` **缺键即未置顶**（null / undefined 都不出键）；
+//   D3 时间戳必须是非负整数毫秒，非整数**三方一致失败关闭**（抛同一个 StorageIntegrityError）。
+// 因此 C10-PARITY-4 / C10-PARITY-5 不再有任何「这一侧可以不同」的豁免，也不再靠 JSON 归一化凑相等。
+//
 // 场地照实写（不含「大概」）：
 //   · SQLite 侧是**内存 SQL 替身**（`memoryDriver.ts`），不是真 SQLite：真机驱动属 W8-16/W8-17，
 //     本文件不含任何真机结论（真机 / 掉电 / 磁盘满 / 并发进程 = NOT_RUN）。
@@ -43,11 +52,18 @@ const sqliteMemoryDriverModule = await loadTsModule('src/infrastructure/storage/
 const sqliteSchema = await loadTsModule('src/infrastructure/storage/sqlite/schema.ts')
 const sqliteRepositoryModule = await loadTsModule('src/infrastructure/storage/sqlite/repository.ts')
 const bridge = await loadTsModule('src/infrastructure/storage/bridgeMigration/index.ts')
+const integrity = await loadTsModule('src/services/chat/storage/integrity.ts')
 
 const { createMemorySqliteDriver } = sqliteMemoryDriverModule
 const { applySqliteSchema } = sqliteSchema
 const { createSqliteSessionRepository, SQLITE_SESSION_REPOSITORY_CAPABILITIES } = sqliteRepositoryModule
 const { isSqliteError } = sqliteDriverModule
+/**
+ * 三方共用的失败类（D3）：定义在 `storage/integrity.ts`，SQLite 适配器只是再导出一次。
+ * 仍然是 `sqliteRepositoryModule.StorageIntegrityError` 这一个类对象 —— 三方各抛各的类就等于三方不一致，
+ * 下方 `C10-PARITY-4` 用 `instanceof` 钉住这件事。
+ */
+const { StorageIntegrityError } = sqliteRepositoryModule
 
 // ───────────────────────── 时间刻度与 fixture ─────────────────────────
 
@@ -551,7 +567,7 @@ test('C10-PARITY-3 | 排序稳定性：摘要按能力声明（IDB/SQLite=id-asc
 
 // ───────────────────────── 4. 时间戳精度 ─────────────────────────
 
-test('C10-PARITY-4 | 时间戳精度：毫秒级 13 位数值逐位相等；非整数时间戳 SQLite 失败关闭', async () => {
+test('C10-PARITY-4 | 时间戳精度：毫秒级 13 位数值逐位相等；非整数时间戳三方一致失败关闭（D3）', async () => {
   const backends = await makeBackends()
   await seedAll(backends)
 
@@ -574,7 +590,9 @@ test('C10-PARITY-4 | 时间戳精度：毫秒级 13 位数值逐位相等；非�
   const pinned = sqliteSummaries.find((summary) => summary.id === session.id)
   assert.equal(pinned.pinnedAt, T2, 'SQLite 摘要里的 pinnedAt 也必须逐位相等')
 
-  // 负向：非整数时间戳三方里只有 SQLite 会拒（列是 INTEGER，写入前就校验），必须失败关闭而不是静默截断。
+  // ── 负向对照（D3）：非整数时间戳**三方一致失败关闭** ──
+  // 以前只有 SQLite 拒（列是 INTEGER），Fake / IDB 原样收下 T0 + 0.5 —— 同一份数据在某一侧合法、
+  // 另一侧非法，问题只会在「迁移到 SQLite」时才爆出来。现在三方走同一个校验（integrity.ts）。
   const floatSession = {
     id: 'sess-float',
     title: '非整数时间戳',
@@ -582,23 +600,81 @@ test('C10-PARITY-4 | 时间戳精度：毫秒级 13 位数值逐位相等；非�
     updatedAt: T1,
     messages: [],
   }
-  await assert.rejects(
-    backends.sqlite.saveSession(floatSession),
-    (error) => error instanceof sqliteRepositoryModule.StorageIntegrityError,
-    'SQLite 必须拒收非整数时间戳（宁可红，也不要静默截断成 T0）',
-  )
-  assert.equal(await backends.sqlite.loadSession('sess-float'), undefined, '被拒的会话不能留下任何一行')
-  // IDB / Fake 不校验（它们不做列投影），所以这里只断言它们**不会**替 SQLite 兜底：
-  // 三方口径不同这一条如实记录在 W9-06-REPORT.md（D3），不在这里假装一致。
-  await backends.idb.saveSession({ ...floatSession, messages: [] })
-  assert.equal((await backends.idb.loadSession('sess-float')).createdAt, T0 + 0.5, 'IDB 侧如实存下原值')
-  await backends.idb.deleteSession('sess-float')
+  for (const [name, repo] of [
+    ['Fake', backends.fake],
+    ['IDB', backends.idb],
+    ['SQLite', backends.sqlite],
+  ]) {
+    await assert.rejects(
+      repo.saveSession({ ...floatSession }),
+      (error) => {
+        assert.equal(
+          error instanceof StorageIntegrityError,
+          true,
+          `${name} 必须抛 storage/integrity.ts 里的那个 StorageIntegrityError（不是各自定义的同名类）`,
+        )
+        assert.equal(error.name, 'StorageIntegrityError', `${name} 的错误名必须一致`)
+        assert.match(String(error.message), /createdAt/, `${name} 的错误信息必须点名是哪一列/哪一字段`)
+        return true
+      },
+      `${name} 必须拒收非整数时间戳（宁可红，也不要静默截断成 T0）`,
+    )
+    // 失败关闭 = 库里什么都没留下（不是「留了半行」）。
+    assert.equal(await repo.loadSession('sess-float'), undefined, `${name} 被拒的会话不能留下任何行`)
+    assert.deepEqual(
+      (await repo.loadSessionSummaries()).filter((summary) => summary.id === 'sess-float'),
+      [],
+      `${name} 被拒的会话也不能留下摘要`,
+    )
+  }
+
+  // 消息级时间戳同样是三方的同一道门（不是「只校验会话头」）。
+  const floatMessage = {
+    id: 'sess-float-message',
+    title: '非整数消息时间戳',
+    createdAt: T0,
+    updatedAt: T1,
+    messages: [{ id: 'm1', role: 'user', content: 'x', files: [], createdAt: T0 + 0.25, parentId: null }],
+  }
+  for (const [name, repo] of [
+    ['Fake', backends.fake],
+    ['IDB', backends.idb],
+    ['SQLite', backends.sqlite],
+  ]) {
+    await assert.rejects(
+      repo.saveSession(structuredClone(floatMessage)),
+      (error) => error instanceof StorageIntegrityError,
+      `${name} 必须拒收非整数的消息级 createdAt`,
+    )
+  }
+
+  // 还原（必须绿）：同一个会话把时间戳改回整数 → 三方都收下并逐位读回。
+  const fixedSession = { ...floatSession, createdAt: T0 }
+  for (const [name, repo] of [
+    ['Fake', backends.fake],
+    ['IDB', backends.idb],
+    ['SQLite', backends.sqlite],
+  ]) {
+    await repo.saveSession(structuredClone(fixedSession))
+    assert.equal(
+      (await repo.loadSession('sess-float')).createdAt,
+      T0,
+      `${name}：整数时间戳必须正常写入（证明上方的拒收来自非整数，而不是把这条路径全堵死）`,
+    )
+  }
 })
 
 // ───────────────────────── 5. null / 缺键 / 显式 undefined ─────────────────────────
 
-test('C10-PARITY-5 | null vs 缺键 vs 显式 undefined：沿用相同、差异如实断言（D1/D2）', async () => {
+test('C10-PARITY-5 | 显式 undefined 不落盘、可选字段缺键即未置顶：三方零豁免直比（D1/D2）', async () => {
   const backends = await makeBackends()
+  /**
+   * 三份刻意构造的输入，合起来把 D1 / D2 的正反两面都钉住：
+   *  · `edge`：显式 `undefined` 键（一条消息的 `stopReason`、另一条的 `usage`）+ 显式 `null`
+   *    （会话 `pinnedAt` / `rootMessageId`、助手 `model`）—— 前者必须消失，后者必须留着；
+   *  · `control`：**同样的键位换成真实取值** —— 三方都必须原样保留（证明 D1 不是「把这些字段一律丢了」）；
+   *  · `noPin`：会话上根本没有 `pinnedAt` 这个属性 —— 摘要同样不出键。
+   */
   const edge = {
     id: 'sess-edge',
     title: 'null 与显式 undefined',
@@ -621,14 +697,46 @@ test('C10-PARITY-5 | null vs 缺键 vs 显式 undefined：沿用相同、差异�
       },
     ],
   }
+  const control = {
+    id: 'sess-control',
+    title: '同样的键位换成真实取值',
+    createdAt: T0,
+    updatedAt: T1,
+    pinnedAt: T2,
+    rootMessageId: 'c1',
+    messages: [
+      { id: 'c1', role: 'user', content: 'x', files: [], createdAt: T0, parentId: null, stopReason: 'end_turn' },
+      {
+        id: 'c2',
+        role: 'assistant',
+        createdAt: T1,
+        model: 'deepseek-chat',
+        prefix: false,
+        status: 'done',
+        parentId: 'c1',
+        blocks: [{ type: 'text', text: 'y', isTemplate: false }],
+        usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+      },
+    ],
+  }
+  const noPin = { id: 'sess-nopin', title: '从未置顶', createdAt: T0, updatedAt: T1, messages: [] }
+
   for (const repo of [backends.fake, backends.idb, backends.sqlite]) {
     await repo.saveSession(structuredClone(edge))
+    await repo.saveSession(structuredClone(control))
+    await repo.saveSession(structuredClone(noPin))
   }
-  const fakeDetail = await backends.fake.loadSession('sess-edge')
-  const idbDetail = await backends.idb.loadSession('sess-edge')
-  const sqliteDetail = await backends.sqlite.loadSession('sess-edge')
 
-  // ① `null` 是真实取值：会话级 pinnedAt / rootMessageId、消息级 model，三方都必须保留成 null（不是缺键）。
+  const detailOf = async (repo, id) => await repo.loadSession(id)
+  const tripleDetail = async (id) => [
+    await detailOf(backends.fake, id),
+    await detailOf(backends.idb, id),
+    await detailOf(backends.sqlite, id),
+  ]
+  const [fakeDetail, idbDetail, sqliteDetail] = await tripleDetail('sess-edge')
+
+  // ① `null` 是**真实取值**：会话级 pinnedAt / rootMessageId、消息级 model 三方都保留成 null（不是缺键）。
+  //    （详情的第一要求是 payload 保真往返：存进去是 null，读回来就得是 null。）
   for (const [name, detail] of [
     ['Fake', fakeDetail],
     ['IDB', idbDetail],
@@ -640,36 +748,64 @@ test('C10-PARITY-5 | null vs 缺键 vs 显式 undefined：沿用相同、差异�
     assert.equal(detail.rootMessageId, null, `${name} 的 rootMessageId 必须是 null`)
     assert.equal(detail.messages[1].model, null, `${name} 的 assistant.model 必须是 null`)
   }
-  // 去掉「显式 undefined」这个刻意构造的病态输入后，三方详情完全深相等。
-  assertTripleEqual('null 会话详情（按 JSON 语义归一后）', [
-    JSON.parse(JSON.stringify(fakeDetail)),
-    JSON.parse(JSON.stringify(idbDetail)),
-    JSON.parse(JSON.stringify(sqliteDetail)),
+
+  // ② D1：显式 `undefined` 的值**不落盘** —— 三方读回都**不含**这个键（不是「含 undefined」，也不是「补成 null」）。
+  for (const [name, detail] of [
+    ['Fake', fakeDetail],
+    ['IDB', idbDetail],
+    ['SQLite', sqliteDetail],
+  ]) {
+    assert.equal(hasOwn(detail.messages[0], 'stopReason'), false, `${name} 不许把显式 undefined 落成键`)
+    assert.equal(detail.messages[0].stopReason, undefined, `${name} 读回时也不许补出别的值`)
+    assert.equal(hasOwn(detail.messages[0], 'stopReason'), false, `${name}：缺键就是缺键，不是 null`)
+    assert.equal(hasOwn(detail.messages[1], 'usage'), false, `${name} 的 usage: undefined 同样不许落盘`)
+  }
+  // 零豁免直比：不再需要「按 JSON 语义归一后」再比 —— 三方详情**原样**逐字段完全相同。
+  assertTripleEqual('edge 会话详情（零豁免：含 undefined 键形状）', [fakeDetail, idbDetail, sqliteDetail])
+
+  // 反向对照（必须绿）：同样的键位换成真实取值 → 三方都保留，且值逐位相等。
+  const [fakeControl, idbControl, sqliteControl] = await tripleDetail('sess-control')
+  for (const [name, detail] of [
+    ['Fake', fakeControl],
+    ['IDB', idbControl],
+    ['SQLite', sqliteControl],
+  ]) {
+    assert.equal(hasOwn(detail.messages[0], 'stopReason'), true, `${name} 必须保留真实的 stopReason 键`)
+    assert.equal(detail.messages[0].stopReason, 'end_turn', `${name} 的 stopReason 必须原值往返`)
+    assert.equal(hasOwn(detail.messages[1], 'usage'), true, `${name} 必须保留真实的 usage 键`)
+    assert.deepEqual(
+      detail.messages[1].usage,
+      { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+      `${name} 的 usage 必须逐字段往返`,
+    )
+  }
+  assertTripleEqual('control 会话详情（零豁免）', [fakeControl, idbControl, sqliteControl])
+
+  // ③ D2：摘要的 `pinnedAt` 是「缺键即未置顶」—— null / undefined 三方**都不出键**；数字三方都出键。
+  //    为什么必须剥掉 null：列表 UI 用 `'pinnedAt' in summary` / `!== undefined` 判定置顶，
+  //    留一个 `pinnedAt: null` 会被读成「置顶于 null」（未置顶的会话被画上置顶图标、排序挪到最上面）。
+  const summariesOf = async (repo) => new Map((await repo.loadSessionSummaries()).map((summary) => [summary.id, summary]))
+  const fakeSummaries = await summariesOf(backends.fake)
+  const idbSummaries = await summariesOf(backends.idb)
+  const sqliteSummaries = await summariesOf(backends.sqlite)
+  for (const [name, summaries] of [
+    ['Fake', fakeSummaries],
+    ['IDB', idbSummaries],
+    ['SQLite', sqliteSummaries],
+  ]) {
+    assert.equal(hasOwn(summaries.get('sess-edge'), 'pinnedAt'), false, `${name}：pinnedAt=null 不许在摘要里留键`)
+    assert.equal(hasOwn(summaries.get('sess-nopin'), 'pinnedAt'), false, `${name}：从未置顶同样不许出键`)
+    assert.equal(hasOwn(summaries.get('sess-control'), 'pinnedAt'), true, `${name}：置顶必须出键`)
+    assert.equal(summaries.get('sess-control').pinnedAt, T2, `${name}：置顶时间戳必须原值`)
+  }
+  // 三方摘要集合逐字段相等（含「有没有 pinnedAt 这个键」这件事）。
+  assertTripleEqual('摘要集合（含 pinnedAt 键形状）', [
+    byId([...fakeSummaries.values()]),
+    byId([...idbSummaries.values()]),
+    byId([...sqliteSummaries.values()]),
   ])
 
-  // ② 显式 `undefined` 属性：Fake / IDB（structured clone）保留键，SQLite（payload 是 JSON 文本）丢键。
-  //    这是**真实差异**，不是本用例写错 —— 见 W9-06-REPORT.md 的 D1。
-  assert.equal(hasOwn(fakeDetail.messages[0], 'stopReason'), true, 'Fake 保留显式 undefined 键')
-  assert.equal(hasOwn(idbDetail.messages[0], 'stopReason'), true, 'IDB 保留显式 undefined 键')
-  assert.equal(hasOwn(sqliteDetail.messages[0], 'stopReason'), false, 'SQLite 的 payload 是 JSON 文本，undefined 键会被丢掉（D1）')
-  assert.equal(hasOwn(fakeDetail.messages[1], 'usage'), true)
-  assert.equal(hasOwn(sqliteDetail.messages[1], 'usage'), false, '（D1 同上）')
-
-  // ③ 摘要：pinnedAt=null 时 Fake/IDB 保留 `pinnedAt: null`，SQLite 直接省略这个键（D2）。
-  //    语义等价（都是「未置顶」），但**键形状不同**，UI 用 `'pinnedAt' in summary` 判定时会有分歧。
-  const fakeSummary = (await backends.fake.loadSessionSummaries())[0]
-  const idbSummary = (await backends.idb.loadSessionSummaries())[0]
-  const sqliteSummary = (await backends.sqlite.loadSessionSummaries())[0]
-  assert.equal(fakeSummary.pinnedAt, null, 'Fake 摘要保留 null')
-  assert.equal(idbSummary.pinnedAt, null, 'IDB 摘要保留 null')
-  assert.equal(hasOwn(sqliteSummary, 'pinnedAt'), false, 'SQLite 摘要省略 null 的 pinnedAt（D2）')
-  assert.deepEqual(
-    [hasOwn(fakeSummary, 'pinnedAt'), hasOwn(idbSummary, 'pinnedAt'), hasOwn(sqliteSummary, 'pinnedAt')],
-    [true, true, false],
-    '三方在「null 是否留键」上的实测口径（差异登记在报告 D2）',
-  )
-
-  // ④ 缺键（真的没这个属性）：三方一致地不出现。
+  // ④ 真的没这个属性：三方一致地不出现（不许凭空造字段）。
   for (const [name, detail] of [
     ['Fake', fakeDetail],
     ['IDB', idbDetail],
@@ -1350,5 +1486,62 @@ test('NEG-AUDIT | 逐字段审计能分辨 null / 缺键 / undefined / 类型 / 
     auditDiff({ a: { b: [1, { c: 2 }] } }, { a: { b: [1, { c: 3 }] } }).map((diff) => diff.path),
     ['.a.b[1].c'],
     '深层差异必须定位到具体路径',
+  )
+})
+
+// ───────────────────────── 负向对照：三方共用的落盘口径本身有鉴别力 ─────────────────────────
+
+/**
+ * D1 / D2 / D3 的实现只有 `src/services/chat/storage/integrity.ts` 一处，三方都调它 ——
+ * 所以这一条直接钉那个实现：它要是把 `null` 一起剥掉、或者把 `1.5` 放过去，三方的「一致」
+ * 就只是「一起错」。每一条断言都配一条反向对照（剥掉 undefined 的另一半是保留真实取值）。
+ */
+test('NEG-TRIPLE-NORMALIZER | 落盘口径有鉴别力：undefined 剥掉、null/0/false/"" 保留、非整数时间戳抛错', () => {
+  const { withoutUndefined, requireIntegerTimestamp, assertSessionTimestamps } = integrity
+  assert.equal(integrity.StorageIntegrityError, StorageIntegrityError, '共享模块导出的类必须是 SQLite 适配器再导出的那一个')
+
+  // ① 只剥 undefined：一遍就够，不允许「顺手也剥掉别的假值」。
+  assert.deepEqual(withoutUndefined({ a: 1, b: undefined }), { a: 1 })
+  assert.equal('b' in withoutUndefined({ a: 1, b: undefined }), false, 'undefined 键必须消失')
+  const kept = withoutUndefined({
+    n: null,
+    z: 0,
+    f: false,
+    s: '',
+    nested: { deep: undefined, keep: 1 },
+    list: [1, { x: undefined, y: 2 }],
+  })
+  assert.deepEqual(
+    kept,
+    { n: null, z: 0, f: false, s: '', nested: { keep: 1 }, list: [1, { y: 2 }] },
+    'null / 0 / false / 空串都是真实取值，必须保留；undefined 在嵌套对象与数组元素里同样剥掉',
+  )
+  // 反向对照：把 nested.deep 换成真实值 → 必须留下（证明上一条不是「整块丢了」）。
+  assert.equal('deep' in withoutUndefined({ nested: { deep: 0 } }).nested, true)
+
+  // ② 时间戳校验：0 合法（pinnedAt: 0 = 置顶于 1970），非整数 / 负数 / 缺键 / 字符串一律抛。
+  assert.equal(requireIntegerTimestamp(0, 'x'), 0, '0 是合法时间戳，不许当成缺键')
+  for (const bad of [T0 + 0.5, -1, Number.NaN, Number.POSITIVE_INFINITY, undefined, null, '123']) {
+    assert.throws(
+      () => requireIntegerTimestamp(bad, '测试字段'),
+      (error) => error instanceof StorageIntegrityError && /测试字段/.test(error.message),
+      `requireIntegerTimestamp 必须拒收 ${String(bad)}`,
+    )
+  }
+  // 会话级：消息时间戳也要查（不是只看会话头）；同一份数据把 0.5 改回整数必须通过。
+  assert.doesNotThrow(() => assertSessionTimestamps({ id: 'ok', createdAt: T0, updatedAt: T1, messages: [] }))
+  assert.throws(
+    () => assertSessionTimestamps({ id: 'bad', createdAt: T0, updatedAt: T1, messages: [{ createdAt: T0 + 0.5 }] }),
+    (error) => error instanceof StorageIntegrityError && /消息 createdAt/.test(error.message),
+    '消息级非整数时间戳必须被拒',
+  )
+  assert.doesNotThrow(
+    () => assertSessionTimestamps({ id: 'bad', createdAt: T0, updatedAt: T1, messages: [{ createdAt: T0 }] }),
+    '还原成整数后必须通过（负向对照）',
+  )
+  assert.throws(
+    () => assertSessionTimestamps({ id: 'bad', createdAt: T0, updatedAt: T1, pinnedAt: T2 + 0.5, messages: [] }),
+    (error) => error instanceof StorageIntegrityError && /pinnedAt/.test(error.message),
+    'pinnedAt 非整数同样必须被拒（置顶时间戳也是时间戳）',
   )
 })

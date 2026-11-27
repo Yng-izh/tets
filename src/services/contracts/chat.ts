@@ -229,11 +229,20 @@ export type Session = {
 /** 会话列表元数据；消息只在打开会话时加载。 */
 export type SessionSummary = Pick<Session, 'id' | 'title' | 'createdAt' | 'updatedAt' | 'pinnedAt'>
 
-/** 显式提取字段，避免将完整会话的消息带进列表。 */
-export const toSessionSummary = (session: SessionSummary): SessionSummary => ({
-  id: session.id,
-  title: session.title,
-  createdAt: session.createdAt,
-  updatedAt: session.updatedAt,
-  ...(session.pinnedAt === undefined ? {} : { pinnedAt: session.pinnedAt }),
-})
+/**
+ * 显式提取字段，避免将完整会话的消息带进列表。
+ *
+ * `pinnedAt` 的口径（W10-06 D2，见 `src/services/chat/storage/README.md`）：**缺键即未置顶**。
+ * 只有数字才出键 —— `null` 与 `undefined` 一律不出键。为什么 `null` 也剥掉：
+ * 列表 UI 用 `'pinnedAt' in summary` / `session.pinnedAt !== undefined` 判定置顶，
+ * 留一个 `pinnedAt: null` 会被读成「置顶于 null」，未置顶的会话被画上置顶图标、排序按 `?? 0` 挪到最上面。
+ */
+export const toSessionSummary = (session: SessionSummary): SessionSummary => {
+  const summary: SessionSummary = {
+    id: session.id,
+    title: session.title,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+  }
+  return typeof session.pinnedAt === 'number' ? { ...summary, pinnedAt: session.pinnedAt } : summary
+}

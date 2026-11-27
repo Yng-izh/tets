@@ -20,6 +20,7 @@ import { beginAttempt, emptyJournal, finishAttempt, writeJournal } from './stora
 import type { Checksum, StorageWitness, TextStore } from './storage/migration/ports.js'
 import { writeStateFile } from './storage/migration/state.js'
 import type { LaunchDecision, MigrationFailure } from './storage/migration/types.js'
+import { assertSessionTimestamps, requireIntegerTimestamp, withoutUndefined } from './storage/integrity.js'
 import type { StoredFile } from './storage/sessionRepository.js'
 import { toSessionSummary, type Session, type SessionSummary } from './types.js'
 
@@ -71,6 +72,21 @@ const storedSummary = (session: Session): StoredSessionSummary => ({
   fileIds: referencedFileIds(session),
 })
 
+/**
+ * 落盘前的统一归一化（W10-06 D1/D3，口径见 `storage/integrity.ts`，与 SQLite / 内存 fake 同一处实现）：
+ *
+ *  1. 时间戳必须是非负整数毫秒 —— 非整数直接 `StorageIntegrityError`（不静默截断）；
+ *  2. 深剥显式 `undefined` 键 —— structured clone 本来会把 `{ a: 1, b: undefined }` 原样存成带 `b`
+ *     的对象，而 SQLite 的 payload 是 JSON 文本（自己就会丢这个键）。两边都按「不落盘」办，
+ *     读回来才是同一份形状。
+ *
+ * 归一化在**开事务之前**做：校验失败时库里一个字节都没动（与 `SAVE-ATOMIC` 同一口径）。
+ */
+const storableSession = (session: Session): Session => {
+  assertSessionTimestamps(session)
+  return withoutUndefined(session)
+}
+
 const abortTransaction = (tx: { abort(): void }) => {
   try {
     tx.abort()
@@ -121,7 +137,8 @@ export const loadSession = async (id: string): Promise<Session | undefined> =>
  * 新摘要已经写入，所以本会话自己的引用不会把自己算进去。
  */
 export const saveSession = async (session: Session, files: StoredFile[] = []): Promise<void> => {
-  const summary = storedSummary(session)
+  const storable = storableSession(session)
+  const summary = storedSummary(storable)
   const tx = (await getDB()).transaction(['sessions', 'sessionSummaries', 'files'], 'readwrite')
   await Promise.all([
     (async () => {
@@ -132,7 +149,7 @@ export const saveSession = async (session: Session, files: StoredFile[] = []): P
         for (const file of files) {
           await tx.objectStore('files').put(file)
         }
-        await tx.objectStore('sessions').put(session)
+        await tx.objectStore('sessions').put(storable)
         await summaries.put(summary)
         const kept = new Set(summary.fileIds)
         for (const id of previous?.fileIds ?? []) {
@@ -155,6 +172,10 @@ export const saveSession = async (session: Session, files: StoredFile[] = []): P
 
 /** 未打开的会话也可重命名，只读取该会话，原子更新详情和列表。 */
 export const pinSession = async (id: string, pinnedAt: number | undefined): Promise<void> => {
+  // W10-06 D3：置顶时间戳与其它时间戳同一口径（非整数失败关闭，不许把 1.5 存成列里的 REAL）。
+  if (pinnedAt !== undefined) {
+    requireIntegerTimestamp(pinnedAt, 'pinSession 的 pinnedAt')
+  }
   const tx = (await getDB()).transaction(['sessions', 'sessionSummaries'], 'readwrite')
   await Promise.all([
     (async () => {
@@ -299,9 +320,11 @@ export const commitStaging = async (): Promise<SessionSummary[]> => {
         cursor;
         cursor = await cursor.continue()
       ) {
-        await target.put(cursor.value)
+        // 暂存里的会话搬进正式库同样走落盘归一化（同一套口径，避免「导入回来的数据形状不一样」）。
+        const value = to === 'sessions' ? storableSession(cursor.value as Session) : cursor.value
+        await target.put(value)
         if (to === 'sessions') {
-          const summary = storedSummary(cursor.value as Session)
+          const summary = storedSummary(value as Session)
           await tx.objectStore('sessionSummaries').put(summary)
           summaries.push(toSessionSummary(summary))
         }
