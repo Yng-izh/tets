@@ -12,6 +12,7 @@
  */
 
 import { canonicalBytes } from './canonical.js'
+import { SNAPSHOT_ENCRYPTION_ALGORITHMS } from './snapshotCrypto.js'
 import type {
   RecordCounts,
   SnapshotManifest,
@@ -140,9 +141,14 @@ export const verifySnapshot = async (
     return { ok: false, failures, checkedObjects: 0 }
   }
 
-  // ── 4. encryption: only 'none' in DP-1 scope ───────────────────────────
-  if (manifest.encryption.algorithm !== 'none') {
+  // ── 4. encryption: `none`（明文）或 `AES-256-GCM`（W7-1 开机后的密封代次）─────
+  // 只放行清单里的算法，且密封算法必须带密钥版本号；其他写法（大小写不符、空版本、未来算法）照旧
+  // 记 `encryption-unsupported` —— 清单与写入侧共用 `snapshotCrypto.SNAPSHOT_ENCRYPTION_ALGORITHMS`，
+  // 改一侧就会被另一侧打红。
+  if (!SNAPSHOT_ENCRYPTION_ALGORITHMS.includes(manifest.encryption.algorithm)) {
     failures.push(fail('encryption-unsupported', manifest.encryption.algorithm))
+  } else if (manifest.encryption.algorithm !== 'none' && typeof manifest.encryption.keyVersion !== 'string') {
+    failures.push(fail('encryption-unsupported', `${manifest.encryption.algorithm} without keyVersion`))
   }
 
   // ── 5. limits ───────────────────────────────────────────────────────────

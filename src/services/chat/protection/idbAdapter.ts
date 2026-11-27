@@ -49,6 +49,15 @@ export type IdbSnapshotPortDeps = {
   appVersion?: string
   now?: () => number
   newId?: () => string
+  /**
+   * W7-1：这一代 manifest 的加密声明（**据实**写，不是装饰）。
+   *
+   * 缺省 = `{ algorithm: 'none', keyVersion: null }`，即"接线前"的明文口径（`w6a` 用例 2 钉着它）;
+   * 接上密钥环后由 `snapshotKeyManager.snapshotEncryptionDeclaration` 惰性提供
+   * `{ algorithm: 'AES-256-GCM', keyVersion }`。取的是承诺，因为这个值要在 capture 里 await；
+   * 取不到（端口故障）就照原样上抛 —— 那一代 capture 失败并被丢弃，不会写下一份说谎的 manifest。
+   */
+  encryption?: SnapshotManifest['encryption'] | (() => Promise<SnapshotManifest['encryption']>)
 }
 
 export const IDB_SCHEMA_VERSION = 12
@@ -124,6 +133,12 @@ export const createIdbSnapshotPort = (deps: IdbSnapshotPortDeps): SnapshotPort =
   const { live, store, hash } = deps
   const now = deps.now ?? Date.now
   const newId = deps.newId ?? defaultNewId
+  const resolveEncryption = async (): Promise<SnapshotManifest['encryption']> => {
+    if (typeof deps.encryption === 'function') {
+      return await deps.encryption()
+    }
+    return deps.encryption ?? { algorithm: 'none', keyVersion: null }
+  }
 
   const capture: SnapshotPort['capture'] = async () => {
     // 先枚举再开代：枚举失败时没有任何暂存可清理。
@@ -164,6 +179,7 @@ export const createIdbSnapshotPort = (deps: IdbSnapshotPortDeps): SnapshotPort =
         assets: 0,
         missingFiles: missingObjects.length,
       }
+      const encryption = await resolveEncryption()
       const unsealed: SnapshotManifest = {
         formatVersion: SNAPSHOT_FORMAT_VERSION,
         schemaVersion: deps.schemaVersion ?? IDB_SCHEMA_VERSION,
@@ -178,7 +194,7 @@ export const createIdbSnapshotPort = (deps: IdbSnapshotPortDeps): SnapshotPort =
         recordCounts,
         objects,
         missingObjects,
-        encryption: { algorithm: 'none', keyVersion: null },
+        encryption,
         verification: { state: 'unverified' },
         manifestSha256: '',
       }

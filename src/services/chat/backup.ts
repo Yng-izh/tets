@@ -21,6 +21,7 @@ import {
 } from './protection/restoreIdb.js'
 import { restoreSnapshot } from './protection/restoreSnapshot.js'
 import type { SnapshotInfo } from './protection/restoreTypes.js'
+import { openSnapshotCryptoOptions, type SnapshotCryptoProvisionOptions } from './protection/snapshotKeyManager.js'
 import { DEFAULT_SNAPSHOT_LIMITS } from './protection/types.js'
 import { webCryptoSha256 } from './protection/canonical.js'
 import type { ImportMode } from './history/mergeSessions.js'
@@ -72,6 +73,14 @@ export const SNAPSHOT_QUOTA_BYTES = DEFAULT_SNAPSHOT_LIMITS.maxTotalBytes
 export type SnapshotGuardOptions = {
   /** 配额（字节）；不传用 `SNAPSHOT_QUOTA_BYTES`。 */
   quotaBytes?: number
+  /**
+   * W7-1：快照密钥端口。不传 = **生产默认**（宿主存储 + WebCrypto + 密钥版本 `v1`，见
+   * `snapshotKeyManager.openSnapshotCryptoOptions`）；单测用替身塞 `{ store, crypto, keyVersion }`。
+   *
+   * 注意：**没有**「传 null 关掉加密」这个口子。开机之后唯一的关闭方式是密钥环里没有密钥，
+   * 而生产默认永远会先 `ensureKey()`，所以"静默明文"这条历史路径在生产上不再存在。
+   */
+  crypto?: SnapshotCryptoProvisionOptions
 }
 
 /** 三个生产快照守卫共用的后端开法：认受保护点、按配额淘汰（B07）。
@@ -81,9 +90,15 @@ export type SnapshotGuardOptions = {
  * 接线后：换成 `restoreIdb.openRetentionGuardBackends`，提交走 `commitWithRetention` →
  * `planRetention`（最近 N 代 ∪ 最近一代非空 ∪ 受保护点；配额淘汰只从「可淘汰点」里挑）。
  * 打开失败一律向上抛，守卫照旧失败关闭（不跑破坏性操作）。
+ *
+ * W7-1：这里同时是"开机"的地方 —— 先 `openSnapshotCryptoOptions()` 拿（或首次生成）密钥，再交给
+ * `openRetentionGuardBackends({ crypto })`。拿不到密钥就抛错 ⇒ 破坏性操作不执行（失败关闭）。
  */
-const openRetentionBackends = (options: SnapshotGuardOptions) => () =>
-  openRetentionGuardBackends({ quotaBytes: options.quotaBytes ?? SNAPSHOT_QUOTA_BYTES })
+const openRetentionBackends = (options: SnapshotGuardOptions) => async () =>
+  openRetentionGuardBackends({
+    quotaBytes: options.quotaBytes ?? SNAPSHOT_QUOTA_BYTES,
+    crypto: await openSnapshotCryptoOptions(options.crypto),
+  })
 
 /**
  * 覆盖导入前的保护点（操作名 `'import-overwrite'`）。
@@ -486,7 +501,9 @@ const describeRestoreError = (
  * 调用方必须 `close()`；三个连接受同一生命周期约束，谁打开失败就关掉已打开的。
  */
 export const openRestoreRuntime = async (options: SnapshotGuardOptions = {}): Promise<RestoreRuntime> => {
-  const catalog = await openIdbSnapshotCatalog()
+  // W7-1：目录也要走同一套密钥端口，否则开机后写下的密封代次在这里会读不出来（缺密封副本 ⇒ manifest-unreadable）。
+  const crypto = await openSnapshotCryptoOptions(options.crypto)
+  const catalog = await openIdbSnapshotCatalog(crypto)
   let live: LiveSourceHandle
   try {
     live = await openIdbLiveSource()

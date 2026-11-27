@@ -125,6 +125,25 @@ const MAX_HEADER_LENGTH = headerLengthFor(MAX_KEY_ID_LENGTH, MAX_SUBJECT_LENGTH)
 export const SNAPSHOT_KEY_VERSION_STORE_KEY = 'snapshot.keyVersion'
 export const SNAPSHOT_KEY_MATERIAL_PREFIX = 'snapshot.keyMaterial.'
 
+/**
+ * W7-1：密钥"首次可用"的时间点（毫秒）。由 `snapshotKeyManager` 的 `ensureKey()` 写入，本层只读。
+ *
+ * 为什么需要它：开机之后，一个代次**没有**密封副本有两种完全不同的解释 ——
+ *   1. 它是开机**之前**写下的明文代次（迁移期兼容，必须还能读）；
+ *   2. 它是开机之后写的，密封副本被攻击者删掉了（必须失败关闭，否则「删字段」就能把读取降级回 sha256-only）。
+ * 两者只能靠时间区分：早于本标记 = 1，晚于本标记 = 2。口径的边界写在 `snapshotKeyManager.ts` 的文件头。
+ */
+export const SNAPSHOT_SEALED_FROM_STORE_KEY = 'snapshot.sealedFrom'
+
+/** 密封代次写进 `manifest.encryption.algorithm` 的值（明文代次仍写 `none`）。 */
+export const SNAPSHOT_SEALED_ALGORITHM = 'AES-256-GCM'
+
+/**
+ * `manifest.encryption.algorithm` 的合法集合：明文 `none` 与密封 {@link SNAPSHOT_SEALED_ALGORITHM}。
+ * `verifySnapshot` 与写入侧共用这一份清单（只改一侧会立刻被对账打红）。
+ */
+export const SNAPSHOT_ENCRYPTION_ALGORITHMS: readonly string[] = ['none', SNAPSHOT_SEALED_ALGORITHM]
+
 const isBytes = (value: unknown): value is Uint8Array => value instanceof Uint8Array
 
 const concat = (...parts: Uint8Array[]): Uint8Array => {
@@ -715,7 +734,7 @@ export const MAX_SEAL_SESSIONS = 4
 export const createSnapshotSealSession = async (
   generation: number,
   deps: SnapshotCryptoDeps,
-  options: { keyVersion?: string; iterations?: number } = {}
+  options: { keyVersion?: string; iterations?: number; requireSealed?: boolean } = {}
 ): Promise<SnapshotSealSession> => {
   const gen = checkGeneration(generation)
   const ring = createSnapshotKeyRing(deps.store)
@@ -731,16 +750,33 @@ export const createSnapshotSealSession = async (
     }
   }
   const salt = deps.crypto.getRandomBytes(SALT_LENGTH)
+  // W7-1：`requireSealed` 缺省 true（这一代既然有密钥就必须是信封）。接线层在**明确知道**这一代是
+  // 迁移前的明文代次（早于 `snapshot.sealedFrom`）时传 false —— 那时代里没有信封是正常的，
+  // 不是被剥掉了。反过来，晚于标记的代次一律 true，删字段的降级路径照旧失败关闭。
+  const requireSealed = options.requireSealed ?? true
   return {
     generation: gen,
     keyVersion,
     salt,
-    requireSealed: true,
+    requireSealed,
     seal: (plain, subject) =>
       sealSnapshotBlob(plain, subject, { generation: gen, keyVersion, iterations: options.iterations, salt }, deps),
-    open: (bytes, subject) => openSnapshotBlob(bytes, subject, { expectedGeneration: gen, requireSealed: true }, deps),
+    open: (bytes, subject) =>
+      openSnapshotBlob(bytes, subject, { expectedGeneration: gen, requireSealed }, deps),
   }
 }
+
+/**
+ * 从接线选项造出封装依赖（与 `createSnapshotCryptoWiring` 用同一个 KEK 缓存实例）。
+ *
+ * 接线层为什么要它：除了走 wiring 的会话封/解之外，「迁移期明文代次」的读回也必须有同一对端口
+ * （那一代不该再跑一次 PBKDF2，更不该另建一份缓存）。
+ */
+export const snapshotCryptoDeps = (options: SnapshotCryptoOptions): SnapshotCryptoDeps => ({
+  store: options.store,
+  crypto: options.crypto,
+  kekCache: options.kekCache ?? createSnapshotKekCache({ maxEntries: options.kekCacheEntries }),
+})
 
 /**
  * 接线层用的入口：把"注入密钥端口"变成"按代取会话"。

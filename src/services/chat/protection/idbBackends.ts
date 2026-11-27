@@ -17,9 +17,14 @@ import { openDB, type IDBPDatabase } from 'idb'
 import { referencedFileIds, type LiveSource, type SnapshotStore } from './idbAdapter.js'
 import {
   createSnapshotCryptoWiring,
+  createSnapshotKekCache,
+  openSnapshotBlob,
   openSnapshotManifest,
   sealSnapshotManifest,
+  SNAPSHOT_SEALED_FROM_STORE_KEY,
+  snapshotCryptoDeps,
   SnapshotCryptoError,
+  type SnapshotCryptoDeps,
   type SnapshotCryptoOptions,
   type SnapshotSealSession,
 } from './snapshotCrypto.js'
@@ -111,8 +116,17 @@ const openProtectionDb = (): Promise<IDBPDatabase> => {
 
 export const openIdbSnapshotStore = async (cryptoPorts?: SnapshotCryptoOptions): Promise<SnapshotStoreHandle> => {
   const db = await openProtectionDb()
-  /** 不注入密钥端口 = 不启用加密（与接线前完全一致）。 */
-  const wiring = createSnapshotCryptoWiring(cryptoPorts)
+  /**
+   * 不注入密钥端口 = 不启用加密（与接线前完全一致）。
+   * 注入时把 KEK 缓存做成**一个实例**给两处用：wiring（封/解会话）与 `cryptoDeps`（迁移期明文代次的读回），
+   * 否则同一代会派生两次 KEK。
+   */
+  const cryptoOptions =
+    cryptoPorts === undefined
+      ? undefined
+      : { ...cryptoPorts, kekCache: cryptoPorts.kekCache ?? createSnapshotKekCache({ maxEntries: cryptoPorts.kekCacheEntries }) }
+  const wiring = createSnapshotCryptoWiring(cryptoOptions)
+  const cryptoDeps: SnapshotCryptoDeps | undefined = cryptoOptions === undefined ? undefined : snapshotCryptoDeps(cryptoOptions)
   /** backupId → 代数。只缓存元数据，不缓存对象内容；putObject 只有 backupId，必须靠它算 AAD 里的代数。 */
   const generations = new Map<string, number>()
   const generationOf = async (backupId: string): Promise<number> => {
@@ -127,23 +141,62 @@ export const openIdbSnapshotStore = async (cryptoPorts?: SnapshotCryptoOptions):
     generations.set(backupId, rec.generation)
     return rec.generation
   }
+  /**
+   * W7-1：密钥"首次可用"的时间点（毫秒），一个连接读一次。
+   * 缺省（没写标记）= 不做迁移期兼容，口径回到"凡是没有密封副本就是被剥掉"（W6-A 的既有行为）。
+   */
+  let sealEpoch: number | null | undefined
+  const sealedFrom = async (): Promise<number | null> => {
+    if (sealEpoch !== undefined) {
+      return sealEpoch
+    }
+    if (cryptoOptions === undefined) {
+      sealEpoch = null
+      return null
+    }
+    const raw = await cryptoOptions.store.get(SNAPSHOT_SEALED_FROM_STORE_KEY)
+    const value = raw === null || raw === '' ? Number.NaN : Number(raw)
+    sealEpoch = Number.isFinite(value) && value > 0 ? value : null
+    return sealEpoch
+  }
+  const recordOf = async (backupId: string): Promise<GenerationRecord | undefined> =>
+    (await db.get('generations', backupId)) as GenerationRecord | undefined
+  /**
+   * 这一代是不是"开机之前写下的明文代次"：没有密封副本 **且** 早于密钥首次可用时间。
+   *
+   * 少了这条，开机后所有历史明文快照都会变成 `manifest-unreadable`（老用户升级即丢快照）；
+   * 放宽成"没有密封副本就按明文读"，则"删掉 manifestSealed"又能把读取降级成 sha256-only。
+   * 时间戳是能同时满足两者的唯一判据（记录里的 `createdAt` 在密封副本被删后仍然在）。
+   */
+  const isLegacyPlaintext = async (backupId: string): Promise<boolean> => {
+    const rec = await recordOf(backupId)
+    if (rec === undefined || rec.manifestSealed !== undefined) {
+      return false
+    }
+    const epoch = await sealedFrom()
+    return epoch !== null && rec.createdAt < epoch
+  }
   const sessionFor = async (backupId: string): Promise<SnapshotSealSession> =>
     wiring.session(backupId, await generationOf(backupId))
   /**
-   * manifest 的认证读取（W6-A）：
+   * manifest 的认证读取（W6-A + W7-1）：
    *   - 有密封副本 ⇒ 以它为准，并要求与明文副本逐字节一致（明文被改过 = 整代不可信）；
+   *   - 没有密封副本但是"开机前的明文代次"（早于 `snapshot.sealedFrom`）⇒ 按明文读，兼容历史快照；
    *   - 没有密封副本但这一代本该密封（密钥环有当前版本）⇒ 有人把认证字段剥掉了，失败关闭，
    *     否则"删掉 manifestSealed"就能把读取打回 sha256-only 路径（与"删魔数降级"同一类攻击）。
    */
   const authenticatedManifest = async (rec: GenerationRecord): Promise<SnapshotManifest | undefined> => {
-    const session = await sessionFor(rec.backupId)
     if (rec.manifestSealed === undefined) {
+      if (await isLegacyPlaintext(rec.backupId)) {
+        return rec.manifest
+      }
+      const session = await sessionFor(rec.backupId)
       if (session.requireSealed) {
         throw new SnapshotCryptoError('wrong-key-or-corrupt')
       }
       return rec.manifest
     }
-    return openSnapshotManifest(rec.manifestSealed, session, rec.manifest)
+    return openSnapshotManifest(rec.manifestSealed, await sessionFor(rec.backupId), rec.manifest)
   }
   const dropGeneration = async (tx: DropTx, backupId: string) => {
     await tx.objectStore('generations').delete(backupId)
@@ -195,6 +248,19 @@ export const openIdbSnapshotStore = async (cryptoPorts?: SnapshotCryptoOptions):
       const value: unknown = await db.get('objects', objectKey(backupId, objectId))
       if (value === undefined || !wiring.enabled) {
         return value === undefined ? undefined : (value as Uint8Array)
+      }
+      // 迁移期的明文代次：字节不是信封，`requireSealed:false` 下原样返回（这是模块既有语义）。
+      // 这一代不派生 KEK，也不进会话缓存。
+      if (await isLegacyPlaintext(backupId)) {
+        if (cryptoDeps === undefined) {
+          return value as Uint8Array
+        }
+        return openSnapshotBlob(
+          value as Uint8Array,
+          objectId,
+          { expectedGeneration: await generationOf(backupId), requireSealed: false },
+          cryptoDeps
+        )
       }
       return (await sessionFor(backupId)).open(value as Uint8Array, objectId)
     },
