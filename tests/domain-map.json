@@ -98,6 +98,7 @@
         "src/services/chat/drafts.ts": ["tests/unit/attachment-endpoint-303.test.mjs", "tests/unit/chat-context-budget-long-session.test.mjs", "tests/integration/feedback-draft.test.mjs"],
         "src/services/chat/autoTitle*.ts": ["tests/unit/auto-title-*.test.mjs", "tests/integration/auto-title.test.mjs"],
         "src/services/chat/requestBody.ts": ["tests/unit/thinking-*.test.mjs", "tests/integration/request-body.test.mjs", "tests/integration/provider-channels.test.mjs"],
+        "src/services/chat/pure/chatPlans.ts": ["tests/unit/p2-7e-chat-plans.test.mjs", "tests/unit/p2-7e-chat-usecases-store.test.mjs", "tests/unit/chat-store-edit-branch.test.mjs", "tests/unit/p2-chat-pure-no-platform.test.mjs"],
         "src/services/chat/pure/requestBody.ts": ["tests/unit/thinking-*.test.mjs", "tests/integration/request-body.test.mjs", "tests/integration/provider-channels.test.mjs", "tests/unit/p2-chat-pure-no-platform.test.mjs"],
         "src/components/messages/**": [
           "tests/unit/message-list-virtual.test.mjs",
