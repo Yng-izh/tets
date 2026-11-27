@@ -17,9 +17,10 @@ import type {
   NetworkStreamResponse,
 } from '../net/port.js'
 import { createWebNetworkPort } from '../net/web.js'
+import { resolveNetProbe } from '../net/probe.js'
+import type { NetProbeResult } from '../net/probe.js'
 import { OpenAIStreamError, toOpenAIRequest, translateOpenAIStream } from './openaiAdapter.js'
 import type { ProviderSpec } from './providers.js'
-import { parseModelPayload } from './modelPayload.js'
 export { parseModelPayload, pickModelIds } from './modelPayload.js'
 import { readMessageEvent } from './parseEvent.js'
 import { StreamIdleTimeoutError, readServerSentEvents } from './sse.js'
@@ -254,7 +255,8 @@ const htmlResponseDetail = async (response: Response): Promise<string> =>
   htmlSnippetDetail(response.headers.get('Content-Type') ?? '', await response.text().catch(() => ''))
 
 /**
- * 请求默认超时：与 probeProvider 的连通性探测同一口径（15 秒）。
+ * 请求默认超时：与 probeProvider 的连通性探测同一口径（15 秒）—— 探测的默认预算就是这个数，
+ * 由 `net/probe.ts` 的 NetProbe 端口计时（与 request() 走的是同一份 `call.ts` 预算实现）。
  * 只约束「拿到响应头」这一段——流式回答可能合法地持续很久，不在这里掐；
  * 正文读到一半断掉仍由 stream_interrupted 那条路负责（#41）。
  */
@@ -769,25 +771,20 @@ export async function* streamMessage(
 }
 
 /** 连通性测试结果；失败时 reason 区分非法地址、超时、网络（含跨域）、HTTP 错误、非 JSON */
-export type ProviderProbeResult = {
-  ok: boolean
-  /** HTTP 状态码，未收到响应时缺省 */
-  status?: number
-  /** 解析出的模型 id；空数组表示接口通但没给列表 */
-  models: string[]
-  reason?: 'invalid' | 'timeout' | 'network' | 'http' | 'json' | 'html'
-  /** 原始错误信息（HTTP 与 JSON 情形） */
-  message?: string
-}
+export type ProviderProbeResult = NetProbeResult
 
 /**
  * 连通性测试：GET {baseUrl}{paths.models}，鉴权头按当前 spec。
  * 超时、断网/跨域、非 2xx、返回网页、非 JSON 分别给出可读原因，不抛异常。
  *
- * **为什么这条不走 NetworkPort（P3-i 的边界，别顺手改）**：探测在原生端必须走 CapacitorHttp
- * （WebView 里 fetch 跨域会被拦，见下面的 native 分支），端口只有 Web 适配器；改成端口会直接
- * 把原生端的探测打回 CORS。它的 401 副作用（`markKeyRejected('probe')`）本来就在这一层，
- * 与 `request()` 的 401 记账同属「端口外层」，所以 G2 关心的记账在两条链路上都成立。
+ * **传输走 `NetProbe` 端口（W6-c）**：探测在原生端必须走原生桥（WebView 里 fetch 跨域会被拦），
+ * 这条平台分叉现在是 `net/probe.ts` 里的两个适配器（web / native），本函数不再自己拼请求、
+ * 不再自己判平台做传输 —— 它只把平台的两个零件（`isNativePlatform()` 与原生 HTTP 桥）**注入**给端口。
+ * 本层剩下的还是那三件「端口外侧」的事：① 地址规范化与非法地址；② 路径与鉴权头**同源解析一次 spec**；
+ * ③ 401 的 `markKeyRejected('probe')` 副作用（端口无副作用，见 net/port.ts 的分层约定）。
+ *
+ * 失败分类与 `request()` 同口径：端口把传输失败归一成 `NetworkErrorKind` 五档，探测的 `reason`
+ * 是同一套五档的投影（`net/probe.ts` 的 `PROBE_REASON_OF_NETWORK_KIND`），不是另一套错误词汇。
  */
 export const probeProvider = async (
   config: { baseUrl: string; apiKey: string },
@@ -797,96 +794,33 @@ export const probeProvider = async (
   if (!baseUrl) {
     return { ok: false, models: [], reason: 'invalid' }
   }
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
   // 路径与鉴权头只解析一次 spec：两者必须同源，不能各读一遍当前渠道
   const spec = getCurrentSpec()
-  const headers = authHeaders(config.apiKey, { baseUrl, spec })
+  const probe = resolveNetProbe({
+    modelsPath: spec.paths.models,
+    headers: (input) => authHeaders(input.apiKey, { baseUrl: input.baseUrl, spec }),
+    // 平台的两个零件在这里注入（组合根知道宿主，net/ 不知道）：判定「是不是原生」+ 原生 HTTP 桥。
+    // 传输本身在 net/probe.ts 的适配器里，本函数不再直接调 fetch / 原生桥。
+    isNative: () => Capacitor.isNativePlatform(),
+    http: CapacitorHttp,
+  })
+  let result: ProviderProbeResult
   try {
-    const url = `${baseUrl}${spec.paths.models}`
-    let status: number
-    let text: string
-    let statusText = ''
-    let contentType = ''
-    if (Capacitor.isNativePlatform()) {
-      const response = await Promise.race([
-        CapacitorHttp.get({ url, headers }),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new DOMException('Timed out', 'AbortError')), timeoutMs)
-        ),
-      ])
-      status = response.status
-      text = typeof response.data === 'string' ? response.data : JSON.stringify(response.data ?? '')
-      statusText = response.status.toString()
-      contentType = 'application/json'
-    } else {
-      const response = await fetch(url, {
-        method: 'GET',
-        headers,
-        signal: controller.signal,
-      })
-      status = response.status
-      statusText = response.statusText
-      contentType = response.headers.get('content-type') ?? ''
-      text = await response.text().catch(() => '')
-      if (isHtmlResponse(response)) {
-        return { ok: false, status, models: [], reason: 'html' }
-      }
-    }
-    const responseLike = {
-      status,
-      statusText,
-      headers: {
-        get: (name: string) => (name.toLowerCase() === 'content-type' ? contentType : null),
-      },
-    }
-    if (isHtmlResponse(responseLike as Response)) {
-      return { ok: false, status, models: [], reason: 'html' }
-    }
-    if (status < 200 || status >= 300) {
-      // 探测走的是这条独立的小路（原生用 CapacitorHttp），401 同样要记一次「Key 判死」：
-      // 否则「打开设置页 → 自动探测」会永远打下去（#303 问题 3）
-      if (status === 401) {
-        markKeyRejected('probe')
-      }
-      let message = text || statusText
-      try {
-        const body: unknown = JSON.parse(text)
-        if (isErrorBody(body)) {
-          message = body.error.message
-        }
-      } catch {
-        // 非 JSON 错误体直接展示原文
-      }
-      return { ok: false, status, models: [], reason: 'http', message }
-    }
-    let body: unknown
-    try {
-      body = text
-      if (typeof body === 'string') {
-        body = JSON.parse(body)
-      }
-    } catch {
-      return {
-        ok: false,
-        status,
-        models: [],
-        reason: 'json',
-        message: text.slice(0, 200),
-      }
-    }
-    return { ok: true, status, models: parseModelPayload(body) }
+    result = await probe.probe({ baseUrl, apiKey: config.apiKey, timeoutMs })
   } catch (error) {
-    if (controller.signal.aborted) {
-      return { ok: false, models: [], reason: 'timeout' }
-    }
+    // 端口契约里失败都以结果返回；这里只兜「端口自己炸了」（与接线前 probeProvider 的 catch 同档）
     return {
       ok: false,
       models: [],
       reason: 'network',
       message: error instanceof Error ? error.message : String(error),
     }
-  } finally {
-    clearTimeout(timer)
   }
+  // 401 = 上游明确说这把 Key 不行：探测与 request() 的 401 记账同属「端口外层」，
+  // 否则「打开设置页 → 自动探测」会永远打下去（#303 问题 3）。
+  // 注意只有 reason 落在 http 档才记：401 + HTML 报错页说的是「地址配错了」，不算 Key 失效（#434）。
+  if (result.reason === 'http' && result.status === 401) {
+    markKeyRejected('probe')
+  }
+  return result
 }
