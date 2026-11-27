@@ -15,7 +15,7 @@
 // ①② 用「命令本身必须能返回非空结果」验证不是「命令没跑成 → 空 → 通过」的假绿。
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import fs, { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -32,6 +32,18 @@ const git = (args) => {
 const abs = (relative) => path.join(ROOT, relative)
 
 // ───────────────────────── ① 台账区不入库 ─────────────────────────
+
+
+/** 台账区在**仓库根**（worktree 之外）。向上找含 refactor-deliverables/acceptance-report.md 的那层。 */
+const ledgerRoot = (() => {
+  let dir = ROOT
+  for (let i = 0; i < 6; i += 1) {
+    const cand = path.join(dir, '02-交付台账', 'refactor-deliverables')
+    if (fs.existsSync(path.join(cand, 'acceptance-report.md'))) return path.join(dir, '02-交付台账')
+    dir = path.dirname(dir)
+  }
+  throw new Error('找不到台账区 02-交付台账/refactor-deliverables/acceptance-report.md')
+})()
 
 test('台账区 02-交付台账/ 不得留在 git 索引里', () => {
   // 负向对照先跑：如果 git 没跑起来 / cwd 不对，`src` 也会是空 —— 那样下面的「空」就成了假绿。
@@ -52,7 +64,7 @@ test('台账区 02-交付台账/ 不得留在 git 索引里', () => {
   // 写死 7 于是把「worktree 环境差异」判成「证据被误删」——假红，且只能靠往盘上补造历史证据来修，
   // 那等于伪造交付记录。换成下面这种两端都在 git/磁盘上可核的写法：谁用 `git rm`（漏了 --cached）
   // 把盘上文件一起删掉，这里立刻红；台账按设计不入库，跟踪清单会自然收敛到空。
-  const evidenceDir = abs('02-交付台账/refactor-deliverables/evidence')
+  const evidenceDir = path.join(ledgerRoot, 'refactor-deliverables', 'evidence')
   assert.ok(statSync(evidenceDir).isDirectory(), `台账 evidence/ 目录不见了：${evidenceDir}`)
   assert.ok(readdirSync(evidenceDir).length > 0, `台账 evidence/ 目录被清空了：${evidenceDir}`)
 

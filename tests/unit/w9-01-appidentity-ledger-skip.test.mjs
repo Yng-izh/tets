@@ -14,7 +14,7 @@
 //   ② 真实仓库层：`scanIdentityLiterals(REPO_ROOT)` 不返回任何台账区命中，且台账区确实有可扫的
 //      文本文件（否则那条断言是空跑）。
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import fs, { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -32,6 +32,18 @@ const makeFixtureRoot = (identitySource) => {
   writeFileSync(path.join(root, 'config', 'appIdentity.json'), identitySource, 'utf8')
   return root
 }
+
+
+/** 台账区在**仓库根**（worktree 之外）。向上找含 refactor-deliverables/acceptance-report.md 的那层。 */
+const ledgerRoot = (() => {
+  let dir = REPO_ROOT
+  for (let i = 0; i < 6; i += 1) {
+    const cand = path.join(dir, '02-交付台账', 'refactor-deliverables')
+    if (fs.existsSync(path.join(cand, 'acceptance-report.md'))) return path.join(dir, '02-交付台账')
+    dir = path.dirname(dir)
+  }
+  throw new Error('找不到台账区 02-交付台账/refactor-deliverables/acceptance-report.md')
+})()
 
 test('身份扫描跳过 02-交付台账/：同内容换目录名，台账里漏不掉、对照目录照样被抓', () => {
   // 身份配置用真仓库那一份：既保证字段齐全，也让「要扫的字面量」与生产完全同源。
@@ -77,7 +89,7 @@ test('身份扫描跳过 02-交付台账/：同内容换目录名，台账里漏
 test('真实仓库：台账区没有一条身份命中，且该区域确实有可扫文本文件（不是空跑）', () => {
   // 空跑防护：台账目录必须真的存在、目录里确实有文本扩展名的文件 ——
   // 否则「扫描结果里没有台账文件」只说明那里没东西，跟 skip 无关。
-  const ledgerAbs = path.join(REPO_ROOT, LEDGER_DIR_NAME)
+  const ledgerAbs = ledgerRoot
   assert.ok(statSync(ledgerAbs).isDirectory(), `台账目录不存在：${ledgerAbs}（改路径了就要同步 SKIP_DIR_NAMES）`)
   const textFiles = []
   const walk = (dir) => {
