@@ -85,8 +85,13 @@ async function spawnCase(argv, { cwd, timeoutMs = 180000, env = process.env, out
     }
     const keep = (stream, chunk) => {
       const text = chunk.toString()
+      // W10-07 / D5-b：**两条路都要留一份**。
+      // 以前 `output` 为真时只转发不落账，于是 `runMergedBatch` 拿到的 `collected` 是空串，
+      // `<< FILE … PASS` 收尾行一条都解析不到 → 串行跑法（`--jobs 1`，即 lanes===1）下
+      // 整批文件全被判「批内崩溃、该文件未跑完」，然后逐个单文件重跑兜底：合批在串行模式下
+      // 从来没真正生效过。实时转发与落账本来就是两件事，不该互斥。
+      collected.push(text)
       if (output) stream.write(chunk)
-      else collected.push(text)
       scanSkips(text)
       tail.push(text)
       if (tail.length > 100) tail.shift()

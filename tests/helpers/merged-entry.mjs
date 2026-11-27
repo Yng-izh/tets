@@ -81,11 +81,24 @@ if (!files.length) {
   console.error('用法：node tests/helpers/merged-entry.mjs <测试文件…>')
   process.exit(2)
 }
+/**
+ * 批次条目 → 绝对路径。
+ *
+ * **不能只看首字符是不是 `/`**（W10-07 / D5 的真因）：run-layer 传进来的是 `path.join(layerDir, basename)`
+ * 拼出来的**绝对路径**，Windows 上是 `C:\…\tests\unit\x.test.mjs`，首字符是盘符不是斜杠；
+ * 老写法会把绝对路径又拼到 ROOT 后面（`<ROOT>\C:\…`），于是**每个**文件都被判「不存在」，
+ * 合批整批 exit 2、只能靠单文件兜底，`--only` 一筛就退化成一个文件一个进程（还白烧一遍批进程）。
+ * `path.isAbsolute` 同时认 POSIX 的 `/x` 与 Windows 的 `C:\x` / `C:/x` / UNC `\\host\share`。
+ */
+const resolveArg = (file) => (path.isAbsolute(file) ? file : path.join(ROOT, file))
+
 const resolved = []
 for (const file of files) {
-  const absolute = file.startsWith('/') ? file : path.join(ROOT, file)
+  const absolute = resolveArg(file)
+  // 登记了不存在的文件 = 批次计划本身错了（清单改名 / 打错字 / 拿别名当路径）。
+  // 必须当场炸掉并点名，不许「少跑一个文件」被静默当成通过。
   if (!existsSync(absolute)) {
-    console.error(`合并批次里登记了不存在的文件：${file}`)
+    console.error(`合并批次里登记了不存在的文件：${file}（解析为 ${absolute}）`)
     process.exit(2)
   }
   resolved.push(absolute)
