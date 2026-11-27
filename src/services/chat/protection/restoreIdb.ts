@@ -5,6 +5,12 @@
  *     不改 DB_VERSION，写入只经 sessionsStaging/filesStaging，再在一个事务里原子替换。
  * 注意：生产 guard（guard.ts）仍用 DP-2 的 openIdbSnapshotStore（固定「最近 N 代」剪枝，不认保护点）；
  * 切换到 openRetentionGuardBackends 是 P3-i 的接线工作。
+ *
+ * W6-A 接线（B13）：本文件的对象读回（`openIdbSnapshotCatalog.readObject`）与 manifest 读（`readManifest`
+ * / `listGenerations`）全部过 `openSnapshotBlob` / `openSnapshotManifest`；对象写入不经本文件 ——
+ * `commitWithRetention` 只换 commit，对象仍由同一个（已密封的）store 句柄的 `putObject` 落盘，
+ * 所以两条提交路径写出来的字节口径一致。密钥端口由调用方注入（`RetentionBackendOptions.crypto`），
+ * 不传就完全不启用（既有 dp* / p3f-* 用例行为不变）。
  */
 import { openDB, type IDBPDatabase } from 'idb'
 
@@ -13,9 +19,21 @@ import { createIdbSnapshotPort, readLiveCountsFrom, referencedFileIds } from './
 import { openIdbLiveSource, openIdbSnapshotStore, KEEP_COMMITTED_GENERATIONS, LIVE_DB_NAME, PROTECTION_DB_NAME } from './idbBackends.js'
 import { planRetention } from './restoreRetention.js'
 import type { GenerationInfo, RestoreTarget, SnapshotCatalog } from './restoreTypes.js'
-import type { SnapshotRequest } from './types.js'
+import {
+  createSnapshotCryptoWiring,
+  openSnapshotManifest,
+  SnapshotCryptoError,
+  type SnapshotCryptoOptions,
+} from './snapshotCrypto.js'
+import type { SnapshotManifest, SnapshotRequest } from './types.js'
 
 export type CatalogHandle = SnapshotCatalog & { close(): void; raw: IDBPDatabase }
+
+/**
+ * 代记录 + W6-A 的密封 manifest 副本。`GenerationInfo` 在 restoreTypes.ts（本批不动），
+ * 所以这里用交叉类型就地扩展，不改对外类型。
+ */
+type SealedGenerationInfo = GenerationInfo & { manifestSealed?: Uint8Array }
 
 const keyOf = (backupId: string, objectId: string): string => `${backupId}|${objectId}`
 
@@ -29,8 +47,9 @@ const openProtectionRaw = (): Promise<IDBPDatabase> => {
   })
 }
 
-export const openIdbSnapshotCatalog = async (): Promise<CatalogHandle> => {
+export const openIdbSnapshotCatalog = async (cryptoPorts?: SnapshotCryptoOptions): Promise<CatalogHandle> => {
   const db = await openProtectionRaw()
+  const wiring = createSnapshotCryptoWiring(cryptoPorts)
   const patch = async (backupId: string, fn: (rec: GenerationInfo) => GenerationInfo): Promise<void> => {
     const tx = db.transaction('generations', 'readwrite')
     const rec = (await tx.store.get(backupId)) as GenerationInfo | undefined
@@ -41,14 +60,67 @@ export const openIdbSnapshotCatalog = async (): Promise<CatalogHandle> => {
     await tx.store.put(fn(rec))
     await tx.done
   }
+  /**
+   * 认证 manifest：有密封副本就**只认它**（并把明文副本当"期望值"逐字节比对）；
+   * 该密封而没密封 = 认证字段被剥掉，整代不可读。
+   *
+   * 认证失败只让**这一代**变成 `manifest-unreadable`（返回 undefined，不抛）——
+   * 抛的话一代坏了整个恢复列表都打不开。但**端口故障照旧上抛**（不吞成"没有密钥"）。
+   */
+  const authenticatedManifest = async (rec: SealedGenerationInfo): Promise<SnapshotManifest | undefined> => {
+    if (!wiring.enabled) {
+      return rec.manifest
+    }
+    const session = await wiring.session(rec.backupId, rec.generation)
+    if (rec.manifestSealed === undefined) {
+      return session.requireSealed ? undefined : rec.manifest
+    }
+    try {
+      return await openSnapshotManifest(rec.manifestSealed, session, rec.manifest)
+    } catch (err) {
+      if (err instanceof SnapshotCryptoError) {
+        return undefined
+      }
+      throw err
+    }
+  }
   return {
     raw: db,
     close: () => db.close(),
-    listGenerations: async () => (await db.getAll('generations')) as GenerationInfo[],
-    readManifest: async (id) => ((await db.get('generations', id)) as GenerationInfo | undefined)?.manifest,
+    listGenerations: async () => {
+      const records = (await db.getAll('generations')) as SealedGenerationInfo[]
+      const out: GenerationInfo[] = []
+      for (const rec of records) {
+        // 认证过的 manifest 才是事实来源；认证不过就把 manifest 摘掉（列表里显示 manifest-unreadable）
+        const manifest = await authenticatedManifest(rec)
+        const next: GenerationInfo = { ...rec }
+        delete (next as SealedGenerationInfo).manifestSealed
+        if (manifest === undefined) {
+          delete next.manifest
+        } else {
+          next.manifest = manifest
+        }
+        out.push(next)
+      }
+      return out
+    },
+    readManifest: async (id) => {
+      const rec = (await db.get('generations', id)) as SealedGenerationInfo | undefined
+      if (rec === undefined) {
+        return undefined
+      }
+      return authenticatedManifest(rec)
+    },
     readObject: async (id, objectId) => {
       const v: unknown = await db.get('objects', keyOf(id, objectId))
-      return v === undefined ? undefined : (v as Uint8Array)
+      if (v === undefined || !wiring.enabled) {
+        return v === undefined ? undefined : (v as Uint8Array)
+      }
+      const rec = (await db.get('generations', id)) as GenerationInfo | undefined
+      if (rec === undefined) {
+        throw new Error(`generation ${id} not found`)
+      }
+      return (await wiring.session(id, rec.generation)).open(v as Uint8Array, objectId)
     },
     setProtected: (id, value) =>
       patch(id, (rec) => {
@@ -214,7 +286,14 @@ const commitWithRetention = async (db: IDBPDatabase, backupId: string, quotaByte
   }
 }
 
-export type RetentionBackendOptions = { quotaBytes?: number }
+export type RetentionBackendOptions = {
+  quotaBytes?: number
+  /**
+   * W6-A：注入密钥端口启用快照认证加密（SecureStorePort + CryptoPort）。
+   * 不传 = 明文（与接线前一致）；启用后对象与 manifest 都过信封，见 `openIdbSnapshotStore`。
+   */
+  crypto?: SnapshotCryptoOptions
+}
 
 /** guard.ts 的 GuardBackends 形状：快照存储换成「认保护点 + 配额」的提交，并把操作名落到代记录上。 */
 export const openRetentionGuardBackends = async (opts: RetentionBackendOptions = {}) => {
@@ -222,8 +301,9 @@ export const openRetentionGuardBackends = async (opts: RetentionBackendOptions =
   let store: Awaited<ReturnType<typeof openIdbSnapshotStore>>
   let catalog: CatalogHandle
   try {
-    store = await openIdbSnapshotStore()
-    catalog = await openIdbSnapshotCatalog()
+    // 两个后端各自建 wiring（各自一个盐 + 一个 KEK 缓存）：写走 store 的会话，读按 blob 头里的盐取。
+    store = await openIdbSnapshotStore(opts.crypto)
+    catalog = await openIdbSnapshotCatalog(opts.crypto)
   } catch (err) {
     live.close()
     throw err
