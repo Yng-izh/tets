@@ -10,6 +10,12 @@
 //   UPGRADE_APK     可选：在候选包之上 adb install -r 覆盖的另一个 APK（需同签名且版本更高才会成功），不给则该步骤 NOT_RUN
 //   FRESH_INSTALL=1 安装前先 adb uninstall（清数据、避免版本降级冲突；不会对 5554 执行，除非 ALLOW_SHARED_EMU=1）
 //   ALLOW_SHARED_EMU=1  允许对 AVD_PORT=5554（共用实例）操作；默认拒绝，避免破坏别人的会话
+//   FLUSH_WAIT_MS   localStorage 写入后到强杀的静置窗口（默认 20000；Chromium 落盘是异步的，
+//                   窗口太短会让「强杀后 localStorage 还在」变成随机红，W6-G 实测 20s 足够）
+//   RESTART_SETTLE_MS 冷启动后到连 CDP 的静置时间（默认 5000）
+//   CDP_RETRY       CDP 握手重试次数（默认 8）
+//   CDP_BACKOFF_MS  首次重试退避（默认 500ms，之后指数翻倍，单次封顶 8s）
+//   CDP_PORT        固定 host 转发端口；不设则用 adb forward tcp:0 让 adb 分配空闲端口
 //
 // 退出码：0 = 全部必选步骤 PASS；1 = 有步骤 FAIL；2 = 缺依赖 / 参数错误（未执行任何设备操作）。
 // 不会假 PASS：任何必选步骤未能执行都按 FAIL/退出码非 0 处理。stdout 最后输出一份 JSON 摘要。
@@ -89,12 +95,28 @@ mkdirSync(OUT_DIR, { recursive: true })
 const sha256 = (file) => createHash('sha256').update(readFileSync(file)).digest('hex')
 summary.apk = { path: APK, sha256: sha256(APK) }
 
-/** 极简页面级 CDP 客户端（Node 22 自带 WebSocket） */
-const connectCdp = async (url) => {
+/**
+ * 极简页面级 CDP 客户端（Node 22 自带 WebSocket）。
+ *
+ * `ws error` 这种一句 `onerror` 的报错一点信息都不给，排障时只能二分；这里保留原始 event
+ * 里的可用字段，并给握手加超时，避免假死拖满整个步骤（W6-G 报告 D-1 就是靠猜）。
+ */
+const connectCdp = async (url, timeoutMs = 15000) => {
   const socket = new WebSocket(url)
   await new Promise((resolve, reject) => {
-    socket.onopen = resolve
-    socket.onerror = () => reject(new Error('cdp ws error'))
+    const timer = setTimeout(
+      () => reject(new Error(`cdp ws 握手超时（${timeoutMs}ms）：${url}`)),
+      timeoutMs,
+    )
+    socket.onopen = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    socket.onerror = (event) => {
+      clearTimeout(timer)
+      const detail = event?.message || event?.error?.message || event?.target?.url || 'no-event-detail'
+      reject(new Error(`cdp ws error（${url}）：${detail}`))
+    }
   })
   let nextId = 0
   const pending = new Map()
@@ -106,18 +128,20 @@ const connectCdp = async (url) => {
     if (message.error) waiter.reject(new Error(JSON.stringify(message.error)))
     else waiter.resolve(message.result)
   }
+  const send = (method, params = {}) => {
+    const id = ++nextId
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject })
+      socket.send(JSON.stringify({ id, method, params }))
+    })
+  }
   return {
+    send,
     evaluate: async (expression) => {
-      const id = ++nextId
-      const result = await new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject })
-        socket.send(
-          JSON.stringify({
-            id,
-            method: 'Runtime.evaluate',
-            params: { expression, awaitPromise: true, returnByValue: true },
-          }),
-        )
+      const result = await send('Runtime.evaluate', {
+        expression,
+        awaitPromise: true,
+        returnByValue: true,
       })
       if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails))
       return result.result.value
@@ -148,41 +172,151 @@ const coldStart = () => {
   return { ok: r.ok && /Status:\s*ok/.test(r.out), totalTime: Number(totalTime), launchState, raw: r.out.trim() }
 }
 
-const withCdp = async (fn) => {
-  let pid = ''
-  for (let i = 0; i < 30 && !pid; i += 1) {
-    pid = pidOf()
-    if (!pid) await sleep(500)
+// ---------- CDP 连接：每次都对着「当前 PID」重新转发，并带指数退避重试 ----------
+// 强杀 / 重启后必须重新 adb forward：旧转发指向的是已被强杀进程的 localabstract socket，
+// 连着它的那一刻 adb 直接断链，表现就是一句 `cdp ws error`。顺序也很关键：
+//   pid 变了 → socket 名变了 → 旧 forward 一定失效 → 必须「按新 PID 重新找 socket + 重新 forward」。
+const CDP_RETRY = Number(env.CDP_RETRY || 8)
+const CDP_BACKOFF_MS = Number(env.CDP_BACKOFF_MS || 500)
+const CDP_PORT = env.CDP_PORT ? Number(env.CDP_PORT) : 0
+const cdpHandshakes = []
+
+const forwards = new Set()
+
+const addForward = (socketName) => {
+  const spec = CDP_PORT ? `tcp:${CDP_PORT}` : 'tcp:0'
+  const port = adb('forward', spec, `localabstract:${socketName}`).trim()
+  if (!/^\d+$/.test(port)) {
+    throw new Error(`adb forward ${spec} 没有返回端口（原样输出：${JSON.stringify(port)}）`)
   }
-  if (!pid) throw new Error('app 进程不存在')
-  let socketName = ''
-  for (let i = 0; i < 30 && !socketName; i += 1) {
+  forwards.add(port)
+  return port
+}
+
+const dropForward = (port) => {
+  if (!port) return
+  adbSafe('forward', '--remove', `tcp:${port}`)
+  forwards.delete(port)
+}
+
+/**
+ * 清掉本设备上所有指向 webview_devtools_remote_* 的转发。
+ * 强杀后这些转发的目标 socket 已经不在了，留着只会让下一次连接拿到一个连不通的端口。
+ * 只对本脚本自己的 SERIAL 生效（别人的模拟器一个字节都不碰）。
+ */
+const dropStaleWebviewForwards = () => {
+  for (const port of [...forwards]) dropForward(port)
+  const listed = adbSafe('forward', '--list').out
+  for (const raw of listed.split('\n')) {
+    const line = raw.trim()
+    const matched = new RegExp(`^${SERIAL}\\s+tcp:(\\d+)\\s+\\S*webview_devtools_remote`).exec(line)
+    if (matched) adbSafe('forward', '--remove', `tcp:${matched[1]}`)
+  }
+}
+
+/** 等 app 进程出现并返回 pid（冷启动/重启后进程号会变，不能用旧值） */
+const waitPid = async (timeoutMs = 20000) => {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const pid = pidOf()
+    if (pid) return pid
+    await sleep(500)
+  }
+  return ''
+}
+
+/** 在 /proc/net/unix 里找指定 pid 的 WebView 调试 socket（socket 名带 pid，进程一换就得重找） */
+const findDevtoolsSocket = async (pid, timeoutMs = 20000) => {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
     const unix = adbSafe('shell', 'cat', '/proc/net/unix').out
-    socketName = new RegExp(`@(webview_devtools_remote_${pid})\\b`).exec(unix)?.[1] ?? ''
-    if (!socketName) await sleep(1000)
+    const name = new RegExp(`@(webview_devtools_remote_${pid})\\b`).exec(unix)?.[1] ?? ''
+    if (name) return name
+    await sleep(500)
   }
-  if (!socketName) throw new Error(`找不到 webview_devtools_remote_${pid}`)
-  const port = adb('forward', 'tcp:0', `localabstract:${socketName}`).trim()
+  return ''
+}
+
+/**
+ * WebView 报出来的 webSocketDebuggerUrl 不一定和我们的转发端口一致：Chromium 按请求的 Host 头
+ * 回填 ws://<host>:<port>，经 adb localabstract 转发时 host/port 可能与实际可用端口对不上
+ * （W6-G 报告 D-1 的定位线索就是这条）。一律改写成本机实际转发端口上的同一路径。
+ */
+const normalizeWsUrl = (raw, port) => {
+  let parsed
   try {
-    let page
-    for (let i = 0; i < 20 && !page; i += 1) {
-      try {
-        const list = await (await fetch(`http://127.0.0.1:${port}/json`)).json()
-        page = list.find((item) => item.type === 'page' && item.webSocketDebuggerUrl)
-      } catch {
-        /* 重试 */
-      }
-      if (!page) await sleep(1000)
-    }
-    if (!page) throw new Error('CDP 没有 page 目标')
-    const cdp = await connectCdp(page.webSocketDebuggerUrl)
+    parsed = new URL(raw)
+  } catch {
+    throw new Error(`CDP 返回的 webSocketDebuggerUrl 不是合法 URL：${JSON.stringify(raw)}`)
+  }
+  const pathname = parsed.pathname
+  const normalized = `ws://127.0.0.1:${port}${pathname}${parsed.search}`
+  return { url: normalized, rewritten: normalized !== raw }
+}
+
+/**
+ * 打开一条可用的 CDP 会话：每次尝试都重新走「取 pid → 找 socket → adb forward → /json/list →
+ * 改写 URL → 握手 → Runtime.enable」，失败按 500ms 起指数退避重试。
+ * 任何一步失败都把该次尝试的现场记进 attempts，最后一起抛出来（不要再退化成一句 `cdp ws error`）。
+ */
+const openCdp = async () => {
+  const attempts = []
+  let lastError = null
+  for (let i = 0; i < CDP_RETRY; i += 1) {
+    const backoff = Math.min(CDP_BACKOFF_MS * 2 ** i, 8000)
+    const bookkeeping = { attempt: i + 1, pid: '', socket: '', port: '', error: '' }
+    let port = ''
     try {
-      return await fn(cdp, page)
-    } finally {
-      cdp.close()
+      const pid = await waitPid()
+      bookkeeping.pid = pid
+      if (!pid) throw new Error('app 进程不存在（force-stop 之后没起来？）')
+      const socketName = await findDevtoolsSocket(pid)
+      bookkeeping.socket = socketName
+      if (!socketName) throw new Error(`找不到 webview_devtools_remote_${pid}`)
+      port = addForward(socketName)
+      bookkeeping.port = port
+      const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
+      const page = list.find((item) => item.type === 'page' && item.webSocketDebuggerUrl)
+      if (!page) throw new Error(`CDP 没有 page 目标（targets：${list.map((t) => t.type).join(',') || '空'}）`)
+      const { url, rewritten } = normalizeWsUrl(page.webSocketDebuggerUrl, port)
+      bookkeeping.wsUrl = url
+      bookkeeping.urlRewritten = rewritten
+      const cdp = await connectCdp(url)
+      try {
+        // Runtime.enable 才算「通道真的通了」：握手通过但域名切换失败的情况也要按失败重试
+        await cdp.send('Runtime.enable')
+      } catch (error) {
+        cdp.close()
+        throw error
+      }
+      const handshake = { ok: true, attempts: i + 1, pid, port, urlRewritten: rewritten, url }
+      cdpHandshakes.push(handshake)
+      summary.cdpHandshakes = cdpHandshakes
+      return { cdp, page, port, pid, wsUrl: url, attempts: i + 1 }
+    } catch (error) {
+      bookkeeping.error = String(error?.message ?? error)
+      lastError = error
+      attempts.push(bookkeeping)
+      dropForward(port)
+      if (i < CDP_RETRY - 1) await sleep(backoff)
     }
+  }
+  cdpHandshakes.push({ ok: false, attempts: CDP_RETRY, attemptsDetail: attempts })
+  summary.cdpHandshakes = cdpHandshakes
+  const failure = new Error(
+    `CDP 连接失败（重试 ${CDP_RETRY} 次全部失败）：${lastError?.message ?? lastError}`,
+  )
+  failure.attempts = attempts
+  throw failure
+}
+
+const withCdp = async (fn) => {
+  const opened = await openCdp()
+  try {
+    return await fn(opened.cdp, opened.page, opened)
   } finally {
-    adbSafe('forward', '--remove', `tcp:${port}`)
+    opened.cdp.close()
+    dropForward(opened.port)
   }
 }
 
@@ -250,7 +384,10 @@ try {
   // 强杀后数据保留：localStorage + IndexedDB 标记（只证明 WebView 存储在强杀后保留，不涉及业务 SQLite）
   // 两个标记：flushed = 写入后等 FLUSH_WAIT_MS 再杀（必须保留）；fresh = 写入后立刻杀（localStorage 受
   // Chromium 异步落盘影响可能丢，只作观察记录 observation，不判失败；IndexedDB 事务已 complete，必须保留）。
-  const FLUSH_WAIT_MS = Number(env.FLUSH_WAIT_MS || 6000)
+  // Chromium 的 localStorage/IndexedDB 落盘是异步的：写入后没有静置就强杀，"数据还在不在"是
+  // 随机结果（W6-G 实测 20 秒足够）。这里默认拉到 20s，别为了跑得快把它调回去。
+  const FLUSH_WAIT_MS = Number(env.FLUSH_WAIT_MS || 20000)
+  const RESTART_SETTLE_MS = Number(env.RESTART_SETTLE_MS || 5000)
   const stamp = Date.now()
   const flushed = `emu-flushed-${stamp}`
   const fresh = `emu-fresh-${stamp}`
@@ -261,27 +398,46 @@ try {
           r.onsuccess=()=>{const tx=r.result.transaction('kv','readwrite');tx.objectStore('kv').put(${JSON.stringify(value)},'${tag}');tx.oncomplete=()=>{r.result.close();res()};tx.onerror=()=>rej(tx.error)};
           r.onerror=()=>rej(r.error)});
         return true})()`
+  let writePid = ''
+  let readPid = ''
+  let readAttempts = 0
   try {
-    await withCdp(async (cdp) => {
+    await withCdp(async (cdp, _page, opened) => {
+      writePid = opened.pid
       await cdp.evaluate(writeExpr('flushed', flushed))
       await sleep(FLUSH_WAIT_MS)
       await cdp.evaluate(writeExpr('fresh', fresh))
     })
+    // ① 强杀前先清掉指向「即将死掉的进程」的转发：旧 forward 留着只会指向一个连不通的 socket
+    dropStaleWebviewForwards()
     adb('shell', 'am', 'force-stop', PACKAGE)
     let afterPid = pidOf()
     for (let i = 0; i < 6 && afterPid; i += 1) { await sleep(500); afterPid = pidOf() }
+    // ② 等旧进程的 devtools socket 真的消失（socket 名带 pid，进程没了它才作废）
+    if (writePid) {
+      const goneBy = Date.now() + 10000
+      while (Date.now() < goneBy) {
+        const unix = adbSafe('shell', 'cat', '/proc/net/unix').out
+        if (!new RegExp(`@webview_devtools_remote_${writePid}\\b`).test(unix)) break
+        await sleep(500)
+      }
+    }
+    // ③ 重启后必须重新转发到**新 PID**：openCdp 每次尝试都按当前 pid 重新找 socket 再 forward
+    dropStaleWebviewForwards()
     const cold2 = coldStart()
-    await sleep(3000)
-    const readBack = await withCdp((cdp) =>
-      cdp.evaluate(`(async()=>{
+    await sleep(RESTART_SETTLE_MS)
+    const readBack = await withCdp((cdp, _page, opened) => {
+      readPid = opened.pid
+      readAttempts = opened.attempts
+      return cdp.evaluate(`(async()=>{
         const idbGet = (k) => new Promise((res,rej)=>{const r=indexedDB.open('__emu_probe_db__',1);
           r.onsuccess=()=>{const g=r.result.transaction('kv').objectStore('kv').get(k);g.onsuccess=()=>{r.result.close();res(g.result??null)};g.onerror=()=>rej(g.error)};
           r.onerror=()=>rej(r.error)});
         const out = {lsFlushed: localStorage.getItem('__emu_ls_flushed__'), lsFresh: localStorage.getItem('__emu_ls_fresh__'),
           idbFlushed: await idbGet('flushed'), idbFresh: await idbGet('fresh')};
         localStorage.removeItem('__emu_ls_flushed__'); localStorage.removeItem('__emu_ls_fresh__'); indexedDB.deleteDatabase('__emu_probe_db__');
-        return out})()`),
-    )
+        return out})()`)
+    })
     const ok =
       readBack.lsFlushed === flushed && readBack.idbFlushed === flushed && readBack.idbFresh === fresh && cold2.ok && !afterPid
     step('kill-restart-persist', ok ? 'PASS' : 'FAIL', {
@@ -290,6 +446,12 @@ try {
       coldOk: cold2.ok,
       coldLaunchState: cold2.launchState,
       pidAfterForceStop: afterPid || null,
+      writePid: writePid || null,
+      readPid: readPid || null,
+      pidChanged: Boolean(writePid && readPid && writePid !== readPid),
+      cdpRetryAttempts: readAttempts,
+      flushWaitMs: FLUSH_WAIT_MS,
+      restartSettleMs: RESTART_SETTLE_MS,
       readBack,
       observation: readBack.lsFresh === fresh ? 'localStorage 即写即杀也保留' : 'localStorage 即写即杀未保留（Chromium 异步落盘，WebView 行为，非 app 缺陷证据）',
     })

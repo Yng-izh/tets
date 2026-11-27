@@ -56,7 +56,7 @@ node tests/run-layer.mjs integration --failed-from /tmp/title-result.json --case
 | pnpm | 12+（实测 12.14.0） | 仓库用 pnpm；`npm install` 也能装，但锁文件是 `pnpm-lock.yaml` |
 | Chromium | `npx playwright install chromium` | integration / e2e / device(部分) 都要它 |
 | 静态产物 | `pnpm build`（标准包）/ `pnpm build:internal`（内测包） | 见下面第 3 节的表格，不同用例要的产物不同 |
-| Android 模拟器 | 只有 `device/` 需要 | 需要 `adb`、一个已启动的 AVD |
+| Android 模拟器 | 只有 `device/` 需要 | 需要 `adb`、一个已启动的 AVD；`adb` / APK 由脚本自己按下面的顺序探测，探测不到就 `SKIP(env)` |
 | 真 key | 只有 `e2e/` 需要 | `E2E_API_KEY` **只走环境变量**，绝不写进文件 |
 
 ## 2. 一次性安装
@@ -117,7 +117,7 @@ diagnostics-contract / auto-title）**不吃外部 `APP_URL`**，runner 会把 `
 | server | `node tests/run-layer.mjs server`（= `pnpm run test:dl-release`） | ~7s（5 个文件 / 37 条） | 无（纯 Node，不启浏览器、不读产物、不要 aapt2 —— 假 aapt2 只回放文本） |
 | integration | `npm run test:integration` | 8~15 分钟（18 个文件） | `npx playwright install chromium`；**标准构建**（`pnpm build` 后把 `dist/` 挂在 `APP_URL`，默认 `http://127.0.0.1:5181`）；内测类用例还要一份**内测构建**在 `dist/`（或 `DIST_DIR` 指定） |
 | e2e | `npm run test:e2e` | 1~2 分钟 | `E2E_API_KEY`、真上游可达、`dist/` 已部署在 `E2E_APP_URL`；`diagnostics-upload` 还要能访问反馈后端 |
-| device | `npm run test:device` | 3~8 分钟 | 已启动的 AVD（`-memory 1280`）+ `adb` + 一份装好的 APK |
+| device | `npm run test:device` | 3~8 分钟 | 已启动的 AVD（`-memory 1280`）+ `adb` + 一份已构建的 debug APK（三者都由脚本自己探测，见下面第 3 节末的设备探测顺序） |
 
 ### 单个文件单独跑（调试时最常用）
 
@@ -141,11 +141,23 @@ E2E_API_KEY=sk-xxx node tests/e2e/real-upstream.test.mjs
 | `integration/mode-switch-plain` | 两份产物：`PLAIN_URL`（当前标准构建）/ `BASELINE_URL`（改动前 baseline），默认 5191 / 5192 |
 | `e2e/real-upstream` | `E2E_API_KEY` + 真上游；**跑之前确认上游 IP 没被绑在 lo 上**（`ip addr del 140.210.13.146/32 dev lo`） |
 | `e2e/diagnostics-upload` | 真实反馈后端可达（会真的提交一条反馈） |
-| `device/url-import-device` | AVD + `adb`；脚本自己起 5227 提供 20MB 导入包 |
+| `device/url-import-device` | AVD + `adb` + 已构建的 debug APK；脚本自己起 5227 提供 20MB 导入包（要 `python3`/`python`） |
+| `device/emu-smoke` | 独立 AVD（`AVD_PORT`，默认 5570，**不许同时开两台**）+ **必须显式给 `APK`**（缺了退出码 2，不做任何设备操作） |
+
+**设备层的前置探测顺序（`url-import-device.test.mjs` 自己走，不用手工配）**
+
+- `adb`：`ADB` → `ANDROID_HOME` / `ANDROID_SDK_ROOT` 下的 `platform-tools/adb(.exe)` → 常见安装位
+  （`D:/android-sdk`、`%LOCALAPPDATA%\Android\Sdk`、`~/Android/Sdk`、`/opt/android-sdk`、`/root/android-sdk`）→ `PATH`。
+- APK：`APK` → **本工作树**的 `android/app/build/outputs/apk/debug/app-debug.apk` → **主仓库**同名路径。
+- 归档目录用 `node:os` 的 `tmpdir()`（不再写死 `/tmp`；可用 `ARCHIVE_DIR` 覆盖）。
+- **探测不到一律 `SKIP(env)`（退出码 77）并在 stdout 打 `SKIP(env) <原因>`**，不会抛错、也不会记成 FAIL：
+  显式给的 `ADB`/`APK` 指向不存在的路径同样按 77 处理（不静默回退到别的 adb）。
+- 多台设备时用 `ANDROID_SERIAL` 指定；`emulator-5554` 视为共用实例，默认拒绝，确需使用设 `ALLOW_SHARED_EMU=1`。
+- Windows 上 `tests/README.md` 里的 `cd /root/deepseek-app` 这类历史命令只适用于 Linux 容器，本机按实际仓库路径跑。
 
 ## 4. 哪些不用跑
 
-- **`device/`**：需要模拟器，CI 和日常开发都不跑，只在改动「从链接导入 / CapacitorHttp」时手动跑。
+- **`device/`**：需要模拟器，CI 和日常开发都不跑，只在改动「从链接导入 / CapacitorHttp」时手动跑。缺 adb / 缺 APK / 没接设备时用例自己 `SKIP(env)`（退出码 77），**不要为了让它"跑起来"去伪造 APK 或指向别人的模拟器**；`emulator-5554` 是共用实例，默认不碰。同时只允许开一台模拟器（内存有限）。
 - **`e2e/`**：要真 key、真上游、真后端，只在**发版前**跑；`diagnostics-upload` 会往真实后端写数据，别在联调时乱跑。
 - **`integration/` 里的 `mode-switch-plain`、`auto-title`、`diagnostics-contract`**：要临时构建/占端口，改到相关代码时才跑。
 - **`tools/`**：不是测试，是人工排障脚本（例如 `diagnostics-blind-export.mjs` 导出真实反馈 body）。
