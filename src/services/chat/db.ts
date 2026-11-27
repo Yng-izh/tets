@@ -97,17 +97,38 @@ export const loadSessionSummaries = async (): Promise<SessionSummary[]> =>
 export const loadSession = async (id: string): Promise<Session | undefined> =>
   (await getDB()).get('sessions', id)
 
+/**
+ * 保存会话（整份覆盖），并在**同一事务内**清掉「这次不再引用」的本地原件
+ * （KD-FILE-ORPHAN-ON-REPLACE：以前只写不删，去掉附件引用后原件成孤儿，之后删会话也清不掉）。
+ *
+ * 安全口径（误删比孤儿严重得多）：只删「旧引用集合 − 新引用集合」里的 id，并且在删之前
+ * 用 `sessionSummaries` 的 `fileIds` 多值索引确认**没有任何其他会话**还引用它 ——
+ * 新摘要已经写入，所以本会话自己的引用不会把自己算进去。
+ */
 export const saveSession = async (session: Session, files: StoredFile[] = []): Promise<void> => {
   const summary = storedSummary(session)
   const tx = (await getDB()).transaction(['sessions', 'sessionSummaries', 'files'], 'readwrite')
   await Promise.all([
     (async () => {
       try {
+        const summaries = tx.objectStore('sessionSummaries')
+        // 覆盖前先读旧摘要：旧引用集合只存在于这里（sessions 里的会话也会被整份覆盖）
+        const previous = await summaries.get(session.id)
         for (const file of files) {
           await tx.objectStore('files').put(file)
         }
         await tx.objectStore('sessions').put(session)
-        await tx.objectStore('sessionSummaries').put(summary)
+        await summaries.put(summary)
+        const kept = new Set(summary.fileIds)
+        for (const id of previous?.fileIds ?? []) {
+          if (kept.has(id)) {
+            continue
+          }
+          // 仍被其他会话/消息引用 → 保留（共用原件的最后一个引用消失时才清）
+          if ((await summaries.index('fileIds').count(id)) === 0) {
+            await tx.objectStore('files').delete(id)
+          }
+        }
       } catch (error) {
         abortTransaction(tx)
         throw error
