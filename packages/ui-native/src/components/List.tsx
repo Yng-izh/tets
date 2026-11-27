@@ -1,21 +1,34 @@
 /**
- * 虚拟列表（RN FlatList）。**此文件是 FlashList 的替换点**。
+ * 虚拟列表（`@shopify/flash-list` 的 FlashList）。**全库唯一认识列表实现的文件**。
  *
- * 契约（11-platform-chat §7.2）：只渲染可视窗口附近；稳定 ID；不在每个 token 时重排历史消息。
- *   · 虚拟化：FlatList 的 windowSize / initialNumToRender / maxToRenderPerBatch 全部显式给值，
- *     不吃 RN 的默认值 —— 默认值随 RN 版本变，聊天页的性能基线不能跟着漂。
+ * W11-05：这一处已从 RN 的 FlatList 换成 FlashList（真依赖，`@shopify/flash-list` 2.3.3）。
+ * 上层组件（MessageList / 屏幕）都不认识具体实现，所以这次替换的 diff 只在本文件里。
+ *
+ * 契约（11-platform-chat §7.2）：
+ *   · 回收：FlashList v2 按**实测**行高做回收，没有 `windowSize` / `maxToRenderPerBatch` /
+ *     `initialNumToRender` 这些参数（换成按像素的 `drawDistance`）。窗口参数集中在 `LIST_WINDOW`，
+ *     不在调用点各写一套 —— 聊天页的性能基线要能一处改。
  *   · 稳定 ID：`keyExtractor` 必填且**由业务主键生成**（调用方传 item.id）。禁止下标当 key：
- *     流式消息会不断变更内容，下标 key 会让 RN 把整行重新挂载，滚动位置直接跳。
- *   · 生产环境把这里换成 `@shopify/flash-list` 的 FlashList：两者本包用到的 props 同形
- *     （data / keyExtractor / renderItem / extraData / onScroll / maintainVisibleContentPosition），
- *     所以替换只改这一个文件的 import，屏幕层不用动。本仓库没装 FlashList，替换属后续包。
- *   · 锚点：`pinNewContent=false`（用户已上滑）时开 maintainVisibleContentPosition，
- *     新内容插入不会把当前可视内容顶走；是否自动滚到底由屏幕按 ViewModel 的 pinnedToBottom 决定。
+ *     流式消息会不断变更内容，下标 key 会让列表把整行重新挂载，滚动位置直接跳。
+ *   · 锚点：`pinNewContent=true`（跟随底部）时关掉 `maintainVisibleContentPosition`，
+ *     新内容把视野一起带着走；`false`（用户已上滑）时保持默认开启 —— 新内容插入不会把
+ *     当前可视内容顶走。是否自动滚到底由屏幕按 ViewModel 的 pinnedToBottom 决定，本组件不滚。
+ *   · 首屏：`startRenderingFromBottom` 让聊天进来就贴在底部，不用等一次 scrollToEnd（那一次
+ *     必然闪一帧空白）。
+ *   · 零 DOM：FlashList 的 onScroll 给的是 RN 的 NativeSyntheticEvent，本文件只取三个数字
+ *     上抛，不碰任何浏览器 API。
  */
 import type { ReactElement } from 'react'
-import { FlatList, StyleSheet, View } from 'react-native'
+import { FlashList } from '@shopify/flash-list'
+import { StyleSheet, View } from 'react-native'
 
 import { useTokens } from '../theme/useTokens.js'
+
+export interface ScrollOffsets {
+  readonly offsetY: number
+  readonly contentHeight: number
+  readonly viewportHeight: number
+}
 
 export interface ListProps<ItemT> {
   readonly items: readonly ItemT[]
@@ -27,40 +40,48 @@ export interface ListProps<ItemT> {
   readonly footer?: ReactElement | null
   /** true = 跟随底部；false = 用户已上滑，新内容不得顶走视野 */
   readonly pinNewContent: boolean
-  readonly onScrollOffsets?: (offsets: { offsetY: number; contentHeight: number; viewportHeight: number }) => void
+  readonly onScrollOffsets?: (offsets: ScrollOffsets) => void
   readonly onEndReached?: () => void
   readonly testID: string
 }
 
 /** 窗口参数的集中定义：性能基线要能一处改，不要在调用点各写一套 */
 export const LIST_WINDOW = Object.freeze({
-  initialNumToRender: 12,
-  maxToRenderPerBatch: 8,
-  windowSize: 9,
+  /** 视口外继续保留的渲染区半径（像素）。FlashList v2 用它取代 FlatList 的 windowSize */
+  drawDistance: 480,
   endReachedThreshold: 0.5,
+  /** 聊天列表进来就贴底渲染（否则首帧是空白 + 一次可见的跳到底） */
+  startRenderingFromBottom: true,
+  /** 16ms ≈ 每帧一次 scroll 采样：底部锁定的阈值判断需要这个采样率，低了会漏掉快速上滑 */
+  scrollEventThrottle: 16,
 })
 
 export function List<ItemT>(props: ListProps<ItemT>) {
   const tokens = useTokens()
   return (
-    <FlatList
+    <FlashList
       testID={props.testID}
       data={props.items}
-      keyExtractor={(item) => props.keyExtractor(item)}
+      keyExtractor={props.keyExtractor}
       renderItem={({ item, index }) => props.renderItem(item, index)}
       extraData={props.pinNewContent}
-      initialNumToRender={LIST_WINDOW.initialNumToRender}
-      maxToRenderPerBatch={LIST_WINDOW.maxToRenderPerBatch}
-      windowSize={LIST_WINDOW.windowSize}
-      removeClippedSubviews
-      maintainVisibleContentPosition={props.pinNewContent ? undefined : { minIndexForVisible: 0 }}
+      drawDistance={LIST_WINDOW.drawDistance}
+      /**
+       * FlashList 的这一项默认**开**（内容变动时保住锚点）；跟随底部时必须显式关掉，
+       * 否则新消息到达会被"保住锚点"按住，用户看到的是内容在下面长、视野不动。
+       * `startRenderingFromBottom` 同属这一项（它的类型里就在这儿），与锚点开关无关，恒开。
+       */
+      maintainVisibleContentPosition={{
+        disabled: props.pinNewContent,
+        startRenderingFromBottom: LIST_WINDOW.startRenderingFromBottom,
+      }}
       onEndReachedThreshold={LIST_WINDOW.endReachedThreshold}
       onEndReached={props.onEndReached}
-      scrollEventThrottle={16}
+      scrollEventThrottle={LIST_WINDOW.scrollEventThrottle}
       keyboardShouldPersistTaps="handled"
       keyboardDismissMode="interactive"
-      ListHeaderComponent={props.header ?? null}
-      ListFooterComponent={props.footer ?? null}
+      ListHeaderComponent={props.header ?? undefined}
+      ListFooterComponent={props.footer ?? undefined}
       ListEmptyComponent={props.empty}
       contentContainerStyle={[styles.content, { paddingVertical: tokens.space.sm }]}
       onScroll={(event) => {
