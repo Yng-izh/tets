@@ -1,0 +1,697 @@
+#!/usr/bin/env node
+/**
+ * verify-refactor.mjs —— 17 卷 §11.2 `pnpm verify:refactor` 的唯一验证入口（W6-E）。
+ *
+ * 规范依据
+ *   - 17-ci-release-gates.md §11.2「新增命令契约」：`pnpm verify:refactor` = 汇总当前 commit 全门禁证据，
+ *     生成机器可读验收报告；必需证据缺失 exit 2，失败 exit 1，全通过 exit 0。
+ *   - 17-ci-release-gates.md §11.3「最终验收判定（硬门槛）」：12 个 Gate 的顺序就是下面 GATES 的顺序
+ *     （G-ARCH / G-BUILD / G-FUNC / G-DATA / G-BACKUP / G-RECOVERY / G-SEC / G-UX / G-PERF / G-COMPAT /
+ *     G-EVOLUTION / G-RELEASE），另外单列 G-DR（原云端灾难恢复门禁）。
+ *   - 17 §11.3 状态枚举：DEFERRED_SCOPE 只用于「本期明确延期的云端 B15/B18 与原 G-DR，仅记录、不计 PASS」，
+ *     **不得扩用于其他用例** —— 本文件把这条写成代码：DEFERRED_ALLOWED 之外的 id 若声明 DEFERRED_SCOPE，
+ *     脚本直接以自己的错误退出（exit 2），不允许人工绕过。
+ *   - 18-deliverables-review.md §12.1 交付物清单 → `--only deliverables` 分组，校验清单里属于本 WP 的
+ *     15 份文件存在、JSON 可解析、且带「生成时间 / 数据来源 / 证据等级」三件套。
+ *
+ * 硬规则（写在代码里，不是写在注释里）
+ *   1. `SKIP(env)` 永远不算 PASS：它和 `NOT_RUN`/`BLOCKED` 一样让整体退出码变成 2（必需证据缺失）。
+ *      用例自己用退出码 77 表示 SKIP(env)（tests/run-layer.mjs 的 SKIP_CODE），本脚本照抄这个口径。
+ *   2. 任何 `FAIL` → 整体退出码 1。
+ *   3. 没跑的东西绝不写成 PASS：命令不存在、脚本缺失、环境缺件一律落 `NOT_RUN` / `SKIP(env)`。
+ *   4. `DEFERRED_SCOPE` 只允许出现在 B15 / B18 / G-DR；别处出现即脚本自身报错。
+ *
+ * 用法
+ *   node scripts/verify-refactor.mjs                     # 按 12 门禁顺序跑全量
+ *   node scripts/verify-refactor.mjs --only contracts    # 只跑某个分组
+ *   node scripts/verify-refactor.mjs --only deliverables # 只校验 18 §12.1 交付物
+ *   node scripts/verify-refactor.mjs --list              # 只打印分组/步骤表，不执行
+ *
+ * 分组（前六个是任务书要求的；其余是为了让每个门禁都能被单独选中而补的扩展组）
+ *   contracts | migration | backup | recovery | compatibility | deliverables
+ *   build | security | ux | perf | evolution | release | all
+ *
+ * 为什么不改 package.json：多个 WP 并发写同一仓库，改 package.json 会和他人的写集冲突。
+ * 门禁步骤全部复用 `package.json` 里**已存在**的脚本所指向的真实文件（不另造实现），
+ * 只用 `node <path>` 直接调用，不经过 pnpm/npm。
+ *
+ * 退出码：0 全通过；1 有 FAIL；2 必需证据缺失（NOT_RUN/SKIP(env)/BLOCKED）或脚本自身错误。
+ */
+import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const NODE = process.execPath
+const LOG_DIR = path.join(os.tmpdir(), `jingluo-verify-refactor-${process.pid}-${Date.now()}`)
+/**
+ * 18 §12.1 交付台账目录。默认按「本 worktree → 主仓库 → 05-工作仓库 → jingluo-rebuild」的固定层级解析；
+ * 换机器/换目录布局时用 REFACTOR_DELIVERABLES_DIR 覆盖。台账区不进 git，所以路径只能这样给默认值。
+ */
+const DELIVERABLES_DIR =
+  process.env.REFACTOR_DELIVERABLES_DIR ?? path.resolve(ROOT, '../../../02-交付台账/refactor-deliverables')
+
+// ───────────────────────────────────────────────────────── 状态枚举（17 §11.3）
+const S = {
+  PASS: 'PASS',
+  FAIL: 'FAIL',
+  SKIP_ENV: 'SKIP(env)',
+  NOT_RUN: 'NOT_RUN',
+  BLOCKED: 'BLOCKED',
+  DEFERRED: 'DEFERRED_SCOPE',
+}
+
+/** 17 §11.3：DEFERRED_SCOPE 仅允许这三个 id（B15 云备份 / B18 异地 / G-DR 灾难恢复）。 */
+const DEFERRED_ALLOWED = new Set(['B15', 'B18', 'G-DR'])
+
+/** 用例层的「环境缺件，不算失败」退出码（tests/run-layer.mjs: SKIP_CODE）。 */
+const SKIP_CODE = 77
+
+const GROUPS = [
+  'contracts',
+  'migration',
+  'backup',
+  'recovery',
+  'compatibility',
+  'deliverables',
+  'build',
+  'security',
+  'ux',
+  'perf',
+  'evolution',
+  'release',
+]
+
+// ───────────────────────────────────────────────────────── 门禁与步骤表
+// 每一项都是「真实存在的文件 + 真实参数」；status 字段只在三种情况下预置：
+//   NOT_RUN（本仓库还没有对应命令，如实记未跑）、SKIP_ENV（前置环境由外部决定，见 precheck）、
+//   DEFERRED（B15/B18/G-DR）。
+// 其余步骤不预置 status —— 必须真跑出来的退出码说了算。
+
+/** `node tests/run-layer.mjs unit --only <substring>`：按文件名子串选中同一主题的既有用例。 */
+const unit = (gate, groups, pattern, spec, timeoutMs = 900000) => ({
+  gate,
+  groups,
+  id: `unit --only ${pattern}`,
+  spec,
+  args: ['tests/run-layer.mjs', 'unit', '--only', pattern],
+  timeoutMs,
+})
+
+/** `node scripts/<x>.mjs` */
+const chk = (gate, groups, script, spec, extraArgs = [], timeoutMs = 300000) => ({
+  gate,
+  groups,
+  id: `node ${script}${extraArgs.length ? ' ' + extraArgs.join(' ') : ''}`,
+  spec,
+  args: [script, ...extraArgs],
+  timeoutMs,
+})
+
+const STEPS = [
+  // ── G-ARCH：17 §11.3「新架构违规 0、循环 0」 ──
+  chk('G-ARCH', ['contracts'], 'scripts/check-architecture.mjs', '03-architecture §2.2 / 17 G-ARCH'),
+  chk('G-ARCH', ['contracts'], 'scripts/check-duplicate-impl.mjs', '17 G-ARCH（重复实现 = 架构违规）'),
+  chk('G-ARCH', ['contracts'], 'scripts/check-test-layout.mjs', '17 G-ARCH（用例落位不得绕过层级）'),
+  chk('G-ARCH', ['contracts'], 'scripts/check-test-duplication.mjs', '17 G-ARCH（用例重复实现）'),
+
+  // ── G-BUILD：可安装、可启动、来源可追踪、生产无测试接缝 ──
+  chk('G-BUILD', ['build'], 'node_modules/typescript/bin/tsc', '17 G-BUILD（类型必须编译通过）', ['-p', 'tsconfig.json'], 600000),
+  chk('G-BUILD', ['build'], 'node_modules/oxlint/bin/oxlint', '17 G-BUILD（lint 基线）', ['src', 'rspack.config.ts'], 300000),
+  chk('G-BUILD', ['build'], 'scripts/build.mjs', '17 G-BUILD（真实生产构建，dist/ + build-info.json）', [], 600000),
+  chk('G-BUILD', ['build'], 'scripts/check-bundle-syntax.mjs', '17 G-BUILD / E-1 产物语法下限'),
+  chk('G-BUILD', ['build'], 'scripts/check-bundle-target.mjs', '17 G-BUILD / E-2 产物 DOM 单位回退'),
+  chk('G-BUILD', ['build'], 'scripts/check-identity.mjs', '17 G-BUILD（应用身份/版本一致性）'),
+  chk('G-BUILD', ['build'], 'scripts/check-i18n.mjs', '17 G-BUILD（i18n 编译期门禁）'),
+  chk('G-BUILD', ['build'], 'scripts/check-icon-edges.mjs', '17 G-BUILD（应用图标白边）'),
+  chk('G-BUILD', ['build'], 'scripts/check-guard-es5.mjs', '17 G-BUILD（守卫脚本 ES5 可达）'),
+  chk('G-BUILD', ['build'], 'scripts/check-limits.mjs', '17 G-BUILD（运行期限额常量一致）'),
+
+  // ── G-FUNC：11 域映射 + 旧基线无新增失败 ──
+  {
+    gate: 'G-FUNC',
+    groups: ['contracts'],
+    id: 'node tests/run-layer.mjs unit',
+    spec: '17 G-FUNC / §11.2 test:contracts（unit 层全量 = 合同与用例基线）',
+    args: ['tests/run-layer.mjs', 'unit'],
+    timeoutMs: 1200000,
+  },
+  {
+    gate: 'G-FUNC',
+    groups: ['contracts'],
+    id: 'node tests/run-layer.mjs regression',
+    spec: '17 G-FUNC（旧基线无新增失败）',
+    args: ['tests/run-layer.mjs', 'regression'],
+    timeoutMs: 900000,
+  },
+
+  // ── G-DATA：迁移对账 / journal / 原地升级 ──
+  unit('G-DATA', ['migration'], 'w5-boot-migration', '08 §5.2 启动状态区分（F15 四态）'),
+  unit('G-DATA', ['migration'], 'p3b-f15-launch', '08 §5.2 / 10 §5.8 启动闸门判定表'),
+  unit('G-DATA', ['migration'], 'p3b-journal', '08 §5.2 journal 五步顺序'),
+  unit('G-DATA', ['migration'], 'p3b-upgrade-drill', '08 §5.2 原地升级演练'),
+  unit('G-DATA', ['migration'], 'config-migration', '08 §5.2 配置迁移不变量'),
+  unit('G-DATA', ['migration'], 't4-archive-chain', '08 §5.4 归档链路数据保持'),
+  unit('G-DATA', ['migration'], 'archive-fixture-roundtrip', '08 §5.4 合成样本往返对账'),
+
+  // ── G-BACKUP：DS01–DS10 本地适用不变量、快照/恢复清单、保留与密钥策略 ──
+  unit('G-BACKUP', ['backup'], 'dp1-snapshot', '09 §5.3 / §5.5 快照 manifest 与对账'),
+  unit('G-BACKUP', ['backup'], 'dp2-', '09 §5.3 守卫后端 / IDB 适配 / 接线'),
+  unit('G-BACKUP', ['backup'], 'dp6-', '09 §5.3 B07 守卫必须存在 / 保留淘汰'),
+  unit('G-BACKUP', ['backup'], 'p3g-', '09 §5.5 加密归档（PBKDF2 + AES-256-GCM 二级信封）'),
+  unit('G-BACKUP', ['backup'], 'p3h-', '09 §5.5 归档导入矩阵 / 旧形态兼容'),
+  unit('G-BACKUP', ['backup'], 'import-', '09 §5.5 破坏性导入的前置拒绝与限额'),
+  unit('G-BACKUP', ['backup'], 'domain05-', '09 §5.5 域 5 归档用例（导出/导入）'),
+  {
+    gate: 'G-BACKUP',
+    groups: ['backup'],
+    id: 'B15',
+    caseId: 'B15',
+    spec: '09 §5.6 云备份：17 §11.3 明确延期（DEFERRED_SCOPE），不计 PASS',
+    deferred: true,
+    deferredReason:
+      '本期不做云端备份：任意自动异地/云存储被 06/07 卷与 ADR-011 禁止（"不得新增自动异地存储"）；未来接入点见 deferred-scope.md',
+  },
+  {
+    gate: 'G-BACKUP',
+    groups: ['backup'],
+    id: 'B18',
+    caseId: 'B18',
+    spec: '09 §5.6 异地副本：17 §11.3 明确延期（DEFERRED_SCOPE），不计 PASS',
+    deferred: true,
+    deferredReason: '本期不做异地副本：同上，禁止未经批准的新增异地存储；未来接入点见 deferred-scope.md',
+  },
+
+  // ── G-RECOVERY：本地损坏恢复、操作前固定快照、主动归档恢复 ──
+  unit('G-RECOVERY', ['recovery'], 'p3f-', '10 §5.8 恢复链路：预览→守卫→manifest 读回→暂存→原子提交 / 安全模式'),
+  unit('G-RECOVERY', ['recovery'], 't4-restore-chain', '10 §5.8 恢复链路端到端（含失败关闭）'),
+  unit('G-RECOVERY', ['recovery'], 'w5-snapshot-crypto', '10 §5.9 快照加密信封与密钥轮换'),
+  {
+    gate: 'G-DR',
+    groups: ['recovery'],
+    id: 'G-DR',
+    caseId: 'G-DR',
+    spec: '10 §5.7 灾难恢复（跨平台主动归档 + RPO/RTO）：17 §11.3「原 G-DR 云端门禁独立记录 DEFERRED_SCOPE，不计本期放行」',
+    deferred: true,
+    deferredReason:
+      '云端/异地灾难恢复属延期范围；本地损坏与手动归档恢复由 G-RECOVERY 的实测用例覆盖，不用它冒充 G-DR',
+  },
+
+  // ── G-SEC：脱敏、凭证隔离、恶意输入、发行政策 ──
+  chk('G-SEC', ['security'], 'scripts/check-redact.mjs', '10 §5.11 / 17 G-SEC（脱敏静态门禁）'),
+  chk('G-SEC', ['security'], 'scripts/check-log-coverage.mjs', '17 G-SEC（诊断覆盖，不得漏记也不得记敏感值）'),
+  chk('G-SEC', ['security'], 'scripts/check-hardcoded-ip.mjs', '17 G-SEC（硬编码地址）'),
+  chk('G-SEC', ['security'], 'scripts/check-hardcoded-ports.mjs', '17 G-SEC（硬编码端口）'),
+  chk('G-SEC', ['security'], 'scripts/check-keystore-config.mjs', '17 G-SEC（签名材料不落仓库）'),
+  chk('G-SEC', ['security'], 'scripts/check-apk-debuggable.mjs', '17 G-SEC / G-BUILD（发布包不得 debuggable）'),
+  unit('G-SEC', ['security'], 'p3d-secure-store-contract', '10 §5.11 凭据隔离（SecureStore 合同）'),
+  unit('G-SEC', ['security'], 'p3e-', '10 §5.11 脱敏合同 / sink 环形缓冲'),
+  unit('G-SEC', ['security'], 'p3e2-', '10 §5.11 脱敏泄漏负向用例'),
+
+  // ── G-UX：双端真机关键流程；无真机即 SKIP(env)，不得算 PASS ──
+  {
+    gate: 'G-UX',
+    groups: ['ux'],
+    id: 'node tests/run-layer.mjs e2e',
+    spec: '17 G-UX（关键动作可达）',
+    args: ['tests/run-layer.mjs', 'e2e'],
+    timeoutMs: 900000,
+  },
+  {
+    gate: 'G-UX',
+    groups: ['ux'],
+    id: 'node tests/run-layer.mjs device',
+    spec: '17 G-UX（双端真机；本 Worktree 无连接设备 → SKIP(env)）',
+    args: ['tests/run-layer.mjs', 'device'],
+    timeoutMs: 900000,
+    precheck: 'android-device',
+  },
+
+  // ── G-PERF：本仓库尚无 test:perf 入口，如实记 NOT_RUN ──
+  {
+    gate: 'G-PERF',
+    groups: ['perf'],
+    id: 'node scripts/perf-bench.mjs（17 §11.2 test:perf）',
+    spec: '16 §10 / 17 G-PERF：真实 release 设备原始指标与 P50/P95',
+    notRunReason:
+      '本仓库没有 test:perf / 基准夹具入口（package.json 无该脚本，scripts/ 下无实现）；16 §10 的 P50/P95 门槛无实测样本，性能证据等级见 performance.json（EMU / NOT_RUN 混合）',
+  },
+
+  // ── G-COMPAT：C01–C16、历史 fixture、最低/主流系统矩阵 ──
+  chk('G-COMPAT', ['compatibility'], 'scripts/check-compat-baseline.mjs', '04-stack-compatibility / 17 G-COMPAT（兼容下限单一来源）'),
+  chk('G-COMPAT', ['compatibility'], 'scripts/compat/check-matrix-config.mjs', '17 G-COMPAT（截图/AVD 档位覆盖）'),
+  chk('G-COMPAT', ['compatibility'], 'scripts/compat/matrix-scan.mjs', '17 G-COMPAT（四档 WebView 静态分层判定）'),
+  chk('G-COMPAT', ['compatibility'], 'scripts/check-manifest-fixtures.mjs', '17 G-COMPAT（清单 fixture）'),
+  unit('G-COMPAT', ['compatibility'], 'compat', '15 §4.1 C01–C16 兼容用例'),
+  unit('G-COMPAT', ['compatibility'], 'p3g-format-compat', '15 §4.1 归档格式兼容'),
+  unit('G-COMPAT', ['compatibility'], 'legacy-webview-compat', '15 §4.1 旧 WebView 基线'),
+
+  // ── G-EVOLUTION：E01–E12、能力矩阵、无未经批准的未来功能 ──
+  chk('G-EVOLUTION', ['evolution'], 'scripts/check-capabilities.mjs', '06/07 卷 / 17 G-EVOLUTION（能力盘点，warn 级）'),
+  unit('G-EVOLUTION', ['evolution'], 'capabilities', '17 G-EVOLUTION（能力盘点用例与文档同步）'),
+  unit('G-EVOLUTION', ['evolution'], 'p3a-', '17 G-EVOLUTION（端口合同：Repository/SecureStore/File 分层不越界）'),
+
+  // ── G-RELEASE：发布 runbook、回滚方案、签字（签字为本脚本之外的人工项） ──
+  chk('G-RELEASE', ['release'], 'scripts/release-check.mjs', '17 G-RELEASE（版本号一致性 + 产物存在）'),
+  chk('G-RELEASE', ['release'], 'scripts/check-repo-hygiene.mjs', '17 G-RELEASE（仓库卫生：无临时/敏感文件入库）'),
+  chk('G-RELEASE', ['release'], 'scripts/check-doc-refs.mjs', '17 G-RELEASE（文档引用可解析）'),
+  {
+    gate: 'G-RELEASE',
+    groups: ['release', 'deliverables'],
+    id: 'deliverables:18 §12.1',
+    spec: '18 §12.1 交付物清单（本 WP 负责的 15 份）：存在 + JSON.parse + 三件套表头',
+    internal: 'deliverables',
+  },
+]
+
+/** 17 §11.3 的 12 个硬门禁顺序（G-DR 单列在后，不属于 12 门禁之一）。 */
+const GATE_ORDER = [
+  'G-ARCH',
+  'G-BUILD',
+  'G-FUNC',
+  'G-DATA',
+  'G-BACKUP',
+  'G-RECOVERY',
+  'G-SEC',
+  'G-UX',
+  'G-PERF',
+  'G-COMPAT',
+  'G-EVOLUTION',
+  'G-RELEASE',
+  'G-DR',
+]
+
+/** 18 §12.1 里属于本 WP 的交付物（acceptance-report.md 归 W6-I 终审，不在此列）。 */
+const DELIVERABLES_MD = [
+  'architecture.md',
+  'backup-policy.md',
+  'deferred-scope.md',
+  'recovery-runbook.md',
+  'rollback-runbook.md',
+]
+const DELIVERABLES_JSON = [
+  'migration-reconciliation.json',
+  'backup-manifest-samples.json',
+  'backup-reconciliation.json',
+  'disaster-recovery-report.json',
+  'compatibility-matrix.json',
+  'compatibility-report.json',
+  'evolution-report.json',
+  'test-results.json',
+  'performance.json',
+  'build-manifest.json',
+]
+
+// ───────────────────────────────────────────────────────── 自检：DEFERRED_SCOPE 不得外溢
+/**
+ * 17 §11.3：`DEFERRED_SCOPE` 只允许 B15/B18/G-DR 三项。
+ * 这里把「谁被允许延期」和「谁真的被标成延期」对一遍；对不上就**脚本自身报错**（exit 2），
+ * 不进入执行阶段 —— 否则只要往表里加一行就能把任何 P0 悄悄降级成「延期」。
+ */
+const assertDeferredScope = () => {
+  const problems = []
+  for (const step of STEPS) {
+    const isDeferred = step.deferred === true || step.status === S.DEFERRED
+    const id = step.caseId ?? step.id
+    if (isDeferred && !DEFERRED_ALLOWED.has(id)) {
+      problems.push(`步骤 "${step.id}"（gate=${step.gate}）声明了 DEFERRED_SCOPE，但 ${id} 不在允许清单 ${[...DEFERRED_ALLOWED].join('/')} 内`)
+    }
+    if (!isDeferred && DEFERRED_ALLOWED.has(id) && step.deferred !== true) {
+      problems.push(`延期用例 ${id} 出现在表里却没有标成 deferred —— 不许把它记成 PASS`)
+    }
+  }
+  for (const id of DEFERRED_ALLOWED) {
+    const found = STEPS.filter((s) => (s.caseId ?? s.id) === id)
+    if (found.length === 0) problems.push(`允许延期的 ${id} 在步骤表里完全缺席 —— 延期范围必须显式登记，不能靠"没列"表示`)
+    if (found.length > 1) problems.push(`${id} 在步骤表里出现 ${found.length} 次（同一用例不得重复登记）`)
+  }
+  return problems
+}
+
+// ───────────────────────────────────────────────────────── 执行器
+const nowIso = () => new Date().toISOString()
+
+const hasCommand = (cmd) => {
+  const r = spawnSync(cmd, ['version'], { encoding: 'utf8', timeout: 20000, shell: process.platform === 'win32' })
+  // adb version / adb 版本两种输出都算可用；只要进程能起来、退出码为 0 就算「环境里有这个命令」。
+  return r.error === undefined && r.status === 0
+}
+
+const precheckFails = (step) => {
+  if (step.precheck !== 'android-device') return undefined
+  // G-UX device 层需要真机/模拟器。没有 adb（或 adb 起不来）就是环境缺件 → SKIP(env)，不是 PASS。
+  if (hasCommand('adb')) return undefined
+  return '环境没有可用的 adb（无 Android 真机/模拟器），device 层无法执行'
+}
+
+fs.mkdirSync(LOG_DIR, { recursive: true })
+
+/** 跑一个外部步骤：真实耗时、真实退出码 → 状态。 */
+const runExternal = (step, index, verbose) => {
+  const logFile = path.join(LOG_DIR, `${String(index).padStart(3, '0')}.log`)
+  const started = nowIso()
+  const t0 = process.hrtime.bigint()
+  const result = spawnSync(NODE, step.args, {
+    cwd: ROOT,
+    encoding: 'utf8',
+    maxBuffer: 128 * 1024 * 1024,
+    timeout: step.timeoutMs ?? 300000,
+    env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
+  })
+  const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6
+  const stdout = result.stdout ?? ''
+  const stderr = result.stderr ?? ''
+  fs.writeFileSync(logFile, `$ node ${step.args.join(' ')}\n[exit=${result.status ?? 'null'} elapsed=${Math.round(elapsedMs)}ms]\n\n${stdout}\n--- stderr ---\n${stderr}\n`, 'utf8')
+
+  let status
+  let reason
+  if (result.error && result.error.code === 'ETIMEDOUT') {
+    status = S.NOT_RUN
+    reason = `超时（>${step.timeoutMs ?? 300000}ms）被终止：没有完整证据，不能算跑过`
+  } else if (result.error) {
+    status = S.NOT_RUN
+    reason = `命令起不来：${result.error.message}`
+  } else if (result.status === 0) {
+    status = S.PASS
+  } else if (result.status === SKIP_CODE) {
+    // 用例自己声明「环境缺件」。17 §11.3：环境失败不等于产品失败，但也不能当作通过。
+    status = S.SKIP_ENV
+    reason = '用例以退出码 77 声明 SKIP(env)：前置环境缺失，未取得证据'
+  } else if (result.status === 1) {
+    status = S.FAIL
+    reason = '断言未达标（退出码 1）'
+  } else if (result.status === 2) {
+    // check:* 脚本约定：exit 2 = 工具故障（读不到/扫描范围为空/配置不合法），不是"检查通过"。
+    status = S.NOT_RUN
+    reason = `工具故障（退出码 2）：该门禁本次没有产出可用证据`
+  } else {
+    status = S.FAIL
+    reason = `退出码 ${result.status}`
+  }
+
+  const tail = (stdout + stderr).trim().split('\n').slice(-12).join('\n')
+  return {
+    id: step.id,
+    gate: step.gate,
+    spec: step.spec,
+    status,
+    reason,
+    elapsedMs: Math.round(elapsedMs),
+    startedAt: started,
+    logFile,
+    tail: verbose ? tail : undefined,
+    command: `node ${step.args.join(' ')}`,
+    exitCode: result.status ?? null,
+  }
+}
+
+/** 18 §12.1 交付物校验（不跑外部命令）。 */
+const checkDeliverables = () => {
+  const started = nowIso()
+  const t0 = process.hrtime.bigint()
+  const problems = []
+  const ok = []
+  if (!fs.existsSync(DELIVERABLES_DIR)) {
+    return {
+      id: 'deliverables:18 §12.1',
+      gate: 'G-RELEASE',
+      spec: '18 §12.1',
+      status: S.NOT_RUN,
+      reason: `交付台账目录不存在：${DELIVERABLES_DIR}`,
+      elapsedMs: Math.round(Number(process.hrtime.bigint() - t0) / 1e6),
+      startedAt: started,
+      logFile: null,
+      command: `internal:deliverables ${DELIVERABLES_DIR}`,
+      exitCode: null,
+    }
+  }
+  for (const name of DELIVERABLES_MD) {
+    const file = path.join(DELIVERABLES_DIR, name)
+    if (!fs.existsSync(file)) {
+      problems.push(`${name}: 缺失`)
+      continue
+    }
+    const text = fs.readFileSync(file, 'utf8')
+    if (!/证据等级/.test(text)) problems.push(`${name}: 缺「证据等级」标注（18 §12.1 要求可核对，不得含糊）`)
+    if (!/数据来源/.test(text)) problems.push(`${name}: 缺「数据来源」标注`)
+    if (!/生成时间|生成于/.test(text)) problems.push(`${name}: 缺「生成时间」标注`)
+    ok.push(name)
+  }
+  for (const name of DELIVERABLES_JSON) {
+    const file = path.join(DELIVERABLES_DIR, name)
+    if (!fs.existsSync(file)) {
+      problems.push(`${name}: 缺失`)
+      continue
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+    } catch (error) {
+      problems.push(`${name}: JSON.parse 失败（${error.message.slice(0, 120)}）`)
+      continue
+    }
+    if (parsed === null || typeof parsed !== 'object') {
+      problems.push(`${name}: 顶层不是对象`)
+      continue
+    }
+    for (const field of ['generatedAt', 'sources', 'evidenceTier']) {
+      if (!(field in parsed)) problems.push(`${name}: 缺字段 ${field}（18 §12.2 要求可核对来源与等级）`)
+    }
+    ok.push(name)
+  }
+  const elapsedMs = Math.round(Number(process.hrtime.bigint() - t0) / 1e6)
+  return {
+    id: 'deliverables:18 §12.1',
+    gate: 'G-RELEASE',
+    spec: `18 §12.1 交付物（${DELIVERABLES_MD.length} md + ${DELIVERABLES_JSON.length} json）`,
+    status: problems.length === 0 ? S.PASS : S.FAIL,
+    reason: problems.length === 0 ? `${ok.length} 份交付物齐备且可解析` : `${problems.length} 项问题：\n  - ${problems.join('\n  - ')}`,
+    elapsedMs,
+    startedAt: started,
+    logFile: null,
+    command: `internal:deliverables ${DELIVERABLES_DIR}`,
+    exitCode: problems.length === 0 ? 0 : 1,
+  }
+}
+
+// ───────────────────────────────────────────────────────── 汇总
+const GATE_STATUS_PRIORITY = [S.FAIL, S.BLOCKED, S.NOT_RUN, S.SKIP_ENV, S.DEFERRED, S.PASS]
+
+const gateStatus = (rows) => {
+  if (rows.length === 0) return S.NOT_RUN
+  for (const s of GATE_STATUS_PRIORITY) {
+    if (rows.some((r) => r.status === s)) {
+      // 「全延期」的门禁才叫 DEFERRED_SCOPE；只要有一条真跑过就不是。
+      if (s === S.DEFERRED && !rows.every((r) => r.status === S.DEFERRED)) continue
+      return s
+    }
+  }
+  return S.NOT_RUN
+}
+
+const pad = (text, width) => {
+  const s = String(text)
+  // 中文按 2 列宽近似，够表格对齐即可（不引第三方包）
+  const w = [...s].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2e80 ? 2 : 1), 0)
+  return s + ' '.repeat(Math.max(0, width - w))
+}
+
+const main = () => {
+  const argv = process.argv.slice(2)
+  let only = 'all'
+  let verbose = true
+  let listOnly = false
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === '--only') {
+      only = argv[++i]
+      if (!only) {
+        console.error('[verify-refactor] --only 需要一个分组名')
+        return 2
+      }
+    } else if (arg === '--list') {
+      listOnly = true
+    } else if (arg === '--quiet') {
+      verbose = false
+    } else if (arg === '--help' || arg === '-h') {
+      console.log('用法: node scripts/verify-refactor.mjs [--only <group>] [--list] [--quiet]')
+      console.log(`分组: all | ${GROUPS.join(' | ')}`)
+      return 0
+    } else {
+      console.error(`[verify-refactor] 未知参数：${arg}`)
+      return 2
+    }
+  }
+  if (only !== 'all' && !GROUPS.includes(only)) {
+    console.error(`[verify-refactor] 未知分组：${only}\n  可用：all | ${GROUPS.join(' | ')}`)
+    return 2
+  }
+
+  // ── 规则自检先于执行：DEFERRED_SCOPE 外溢 = 脚本自身错误
+  const deferredProblems = assertDeferredScope()
+  if (deferredProblems.length > 0) {
+    console.error('[verify-refactor] 规则自检失败（17 §11.3：DEFERRED_SCOPE 仅限 B15/B18/G-DR）：')
+    for (const p of deferredProblems) console.error(`  - ${p}`)
+    return 2
+  }
+
+  if (listOnly) {
+    for (const gate of GATE_ORDER) {
+      const rows = STEPS.filter((s) => s.gate === gate && (only === 'all' || s.groups.includes(only)))
+      if (rows.length === 0) continue
+      console.log(`${gate}  (${rows.length} 步)`)
+      for (const s of rows) {
+        const kind = s.deferred ? 'DEFERRED_SCOPE' : s.notRunReason ? 'NOT_RUN' : s.internal ? 'internal' : 'external'
+        console.log(`  [${kind}] ${s.id}  ← ${s.spec}`)
+      }
+    }
+    return 0
+  }
+
+  const selected = STEPS.filter((step) => only === 'all' || step.groups.includes(only))
+  if (selected.length === 0) {
+    console.error(`[verify-refactor] 分组 ${only} 没有步骤`)
+    return 2
+  }
+
+  console.log(`[verify-refactor] 17 §11.2 verify:refactor —— commit=${spawnSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).stdout?.trim() ?? 'unknown'}`)
+  console.log(`[verify-refactor] root=${ROOT}`)
+  console.log(`[verify-refactor] 分组=${only}  步骤数=${selected.length}  日志目录=${LOG_DIR}`)
+  console.log(`[verify-refactor] 开始 ${nowIso()}\n`)
+
+  const rows = []
+  const t0 = Date.now()
+  let index = 0
+  for (const step of STEPS) {
+    if (!selected.includes(step)) continue
+    index += 1
+    const label = `${String(index).padStart(2, '0')}/${selected.length} ${step.gate} ${step.id}`
+
+    // 预置状态优先：延期、未实现、环境缺件都不进入执行
+    if (step.deferred) {
+      const row = {
+        id: step.id,
+        gate: step.gate,
+        spec: step.spec,
+        status: S.DEFERRED,
+        reason: step.deferredReason,
+        elapsedMs: 0,
+        startedAt: nowIso(),
+        logFile: null,
+        command: '（不执行：17 §11.3 DEFERRED_SCOPE）',
+        exitCode: null,
+      }
+      rows.push(row)
+      console.log(`${pad(label, 62)} ${pad(S.DEFERRED, 14)} ${pad('0ms', 8)} 不计 PASS：${step.deferredReason.split('；')[0]}`)
+      continue
+    }
+    if (step.notRunReason) {
+      const row = {
+        id: step.id,
+        gate: step.gate,
+        spec: step.spec,
+        status: S.NOT_RUN,
+        reason: step.notRunReason,
+        elapsedMs: 0,
+        startedAt: nowIso(),
+        logFile: null,
+        command: '（不执行：本仓库无此入口）',
+        exitCode: null,
+      }
+      rows.push(row)
+      console.log(`${pad(label, 62)} ${pad(S.NOT_RUN, 14)} ${pad('0ms', 8)} ${step.notRunReason.split('；')[0]}`)
+      continue
+    }
+    const envProblem = precheckFails(step)
+    if (envProblem) {
+      const row = {
+        id: step.id,
+        gate: step.gate,
+        spec: step.spec,
+        status: S.SKIP_ENV,
+        reason: envProblem,
+        elapsedMs: 0,
+        startedAt: nowIso(),
+        logFile: null,
+        command: `（不执行：${envProblem}）`,
+        exitCode: null,
+      }
+      rows.push(row)
+      console.log(`${pad(label, 62)} ${pad(S.SKIP_ENV, 14)} ${pad('0ms', 8)} ${envProblem}`)
+      continue
+    }
+
+    let row
+    if (step.internal === 'deliverables') {
+      row = checkDeliverables()
+    } else {
+      console.log(`${pad(label, 62)} … running`)
+      row = runExternal(step, index, verbose)
+      // 用 \r 覆盖 running 行会与 Windows 控制台混排；直接再打印一行结果（日志里顺序更清楚）
+    }
+    rows.push(row)
+    console.log(`${pad(label, 62)} ${pad(row.status, 14)} ${pad(`${row.elapsedMs}ms`, 8)} ${row.reason ? row.reason.split('\n')[0] : ''}`)
+    if (row.status === S.FAIL && row.tail) {
+      for (const line of row.tail.split('\n')) console.log(`    │ ${line}`)
+    }
+  }
+
+  const totalMs = Date.now() - t0
+
+  // ── 汇总表
+  console.log(`\n${'═'.repeat(96)}`)
+  console.log('门禁汇总（17 §11.3）')
+  console.log(`${'═'.repeat(96)}`)
+  console.log(`${pad('Gate', 14)}${pad('状态', 16)}${pad('步数', 6)}${pad('PASS', 6)}${pad('FAIL', 6)}${pad('SKIP(env)', 11)}${pad('NOT_RUN', 9)}${pad('DEFERRED', 10)}${pad('耗时', 10)}`)
+  const summary = []
+  for (const gate of GATE_ORDER) {
+    const gateRows = rows.filter((r) => r.gate === gate)
+    if (gateRows.length === 0) continue
+    const count = (s) => gateRows.filter((r) => r.status === s).length
+    const elapsed = gateRows.reduce((sum, r) => sum + r.elapsedMs, 0)
+    const status = gateStatus(gateRows)
+    summary.push({ gate, status, steps: gateRows.length, counts: { PASS: count(S.PASS), FAIL: count(S.FAIL), SKIP_ENV: count(S.SKIP_ENV), NOT_RUN: count(S.NOT_RUN), DEFERRED: count(S.DEFERRED) }, elapsedMs: elapsed })
+    console.log(
+      `${pad(gate, 14)}${pad(status, 16)}${pad(gateRows.length, 6)}${pad(count(S.PASS), 6)}${pad(count(S.FAIL), 6)}${pad(count(S.SKIP_ENV), 11)}${pad(count(S.NOT_RUN), 9)}${pad(count(S.DEFERRED), 10)}${pad(`${elapsed}ms`, 10)}`
+    )
+  }
+  const countAll = (s) => rows.filter((r) => r.status === s).length
+  console.log(`${'─'.repeat(96)}`)
+  console.log(
+    `总计 ${rows.length} 步：PASS ${countAll(S.PASS)}, FAIL ${countAll(S.FAIL)}, SKIP(env) ${countAll(S.SKIP_ENV)}, NOT_RUN ${countAll(S.NOT_RUN)}, DEFERRED_SCOPE ${countAll(S.DEFERRED)}；耗时 ${totalMs}ms`
+  )
+
+  // ── 未通过项明细：这是给人看的可定位清单，缺什么就写什么，不写「大致完成」
+  const notPassed = rows.filter((r) => r.status !== S.PASS)
+  if (notPassed.length > 0) {
+    console.log(`\n未 PASS 的 ${notPassed.length} 项（NOT_RUN/SKIP(env) 也不计 PASS）：`)
+    for (const r of notPassed) {
+      console.log(`  · [${r.status}] ${r.gate} ${r.id}`)
+      console.log(`      ${(r.reason ?? '').split('\n').join('\n      ')}`)
+      if (r.logFile) console.log(`      日志：${r.logFile}`)
+    }
+  }
+
+  // ── 退出码：0 全通过 / 1 有 FAIL / 2 必需证据缺失
+  let code = 0
+  let verdict
+  if (countAll(S.FAIL) > 0) {
+    code = 1
+    verdict = 'FAIL（有断言未达标）'
+  } else if (countAll(S.NOT_RUN) + countAll(S.SKIP_ENV) + countAll(S.BLOCKED) > 0) {
+    code = 2
+    verdict = 'BLOCKED（必需证据缺失：NOT_RUN/SKIP(env) 不计 PASS）'
+  } else {
+    verdict = 'PASS（所选范围内全部有可复验执行证据）'
+  }
+  console.log(`\n结论：${verdict}`)
+  console.log(`退出码：${code}（0 全通过 / 1 有 FAIL / 2 必需证据缺失）`)
+  if (countAll(S.DEFERRED) > 0) {
+    console.log(`注：${countAll(S.DEFERRED)} 项为 DEFERRED_SCOPE（B15/B18/G-DR），按 17 §11.3 仅记录、不计 PASS、不纳入本期 P0 必需集合。`)
+  }
+  return code
+}
+
+process.exit(main())
