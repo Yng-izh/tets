@@ -8,7 +8,7 @@
 | 项目 | 值 |
 | --- | --- |
 | 兼容基线 | Android WebView **83**（Chromium 83.0.4103.106，Android 11 出厂镜像） |
-| 扫描范围 | `src/**` 共 **288** 个文件（**185** `.ts` / 56 `.tsx` / 45 `.css` / 1 `.html` / 1 `.md`） |
+| 扫描范围 | `src/**` 共 **295** 个文件（**192** `.ts` / 56 `.tsx` / 45 `.css` / 1 `.html` / 1 `.md`） |
 | 真值来源 | `scripts/check-bundle-syntax.mjs` 的 `LEGACY_RUNTIME_APIS`、`scripts/compat/matrix-scan.mjs` 的 `RUNTIME_APIS` / `LEGACY_POLYFILLED`、`src/polyfills/legacy.ts`；本单**没有**新建第四份清单 |
 
 ## 一、按类别的命中总数
@@ -207,3 +207,4 @@ node --test tests/unit/capabilities-docs-sync.test.mjs   # 文档与复算是否
 
 - 复核（2026-11-27，P2-5 分支 `refactor/p2-5`，会话分组纯函数抽出）：新增 2 个 `.ts` 源文件（`src/services/chat/pureSessions.ts`、`src/services/chat/sessionRepository.ts`，后者只有类型、无任何 API 命中），扫描范围 263 → **265** 个文件、`.ts` 160 → **162**。`Array.prototype.at` 那一处随分组逻辑从 `sessionGroups.ts:25` 搬到 `pureSessions.ts:38`，**命中总数仍是 52**，分类分布（31 / 21 / 0）与按 API 分项均未变。
 - 复核（2026-11-27，C6-fix，P2 统一复审 §8-5）：P2-3/P2-5/P2-7 之后文档与代码已漂移，本次按 `tests/unit/capabilities-docs-sync.test.mjs` 的口径（`src/**` 去 vendored，`auditApiAssumptions` 实跑）重算：扫描范围 265 → **288** 个文件（`.ts` 162 → **185**），命中总数 53 → **54**（基线内 22 → **23**，`Array.prototype.flatMap` 15 → **16** 处、8 → **9** 个文件，新增 `src/services/chat/protection/mergeGuard.ts:31`；入口 polyfill 31、真漏洞 0 不变），§二 逐条命中表由实跑的命中清单整表重生成（`pure/chatPlans.ts` 三处 `.at`、`store.ts` 与 `view.ts`、`backup.ts` 的行号位移）。
+- 复核（2026-11-27，P3-d 分支 `wp/p3-d`）：新增 `src/services/platform/` 7 个 `.ts` 文件（SecureStorePort / FilePort 端口、Web 适配器与 fake），扫描范围 288 → **295** 个文件（`.ts` 185 → **192**）；命中总数与分类计数不变。
