@@ -55,7 +55,7 @@ const asIdList = (value: unknown, what: string): string[] => {
 type SessionLike = { messages?: unknown }
 
 /** 与 db.ts 的 referencedFileIds 同口径：只有 user 消息的 files[].id。 */
-const referencedFileIds = (session: SessionLike): string[] => {
+export const referencedFileIds = (session: SessionLike): string[] => {
   const messages = Array.isArray(session.messages) ? (session.messages as unknown[]) : []
   const ids = new Set<string>()
   for (const raw of messages) {

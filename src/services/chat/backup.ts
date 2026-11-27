@@ -8,6 +8,7 @@ import { formatImportBytes, maxImportMegabytes, resolveMaxImportBytes } from './
 import { parseSessionPath } from './history/paths.js'
 import { listArchivePaths } from './history/zipReader.js'
 import { createHistoryCommitGuard } from './protection/guard.js'
+import { createMergeCommitGuard } from './protection/mergeGuard.js'
 import type { ImportMode } from './history/mergeSessions.js'
 import {
   importHistoryInto,
@@ -194,8 +195,9 @@ export const importHistory = (
             onProgress: options.onProgress,
           }),
         mode,
-        // 覆盖导入会清空本地会话与附件：提交前必须先过快照守卫（DP-2）；merge/skip 不清空，不走守卫。
-        mode === 'overwrite' ? createHistoryCommitGuard('import-overwrite') : undefined
+        // 覆盖导入会清空本地会话与附件：提交前必须先过快照守卫（DP-2）；
+        // merge/skip 只在会覆盖本地会话 / 附件时才快照（D4，预判见 protection/mergeGuard.ts）。
+        mode === 'overwrite' ? createHistoryCommitGuard('import-overwrite') : createMergeCommitGuard(mode)
       )
       recordAction('import_done', 'import-history', {
         count: summary.count,

@@ -15,8 +15,8 @@ export type HashFn = (data: Uint8Array) => Promise<string>
 
 export const SNAPSHOT_FORMAT_VERSION = 1
 
-/** 本切片守护的两类破坏性操作（覆盖导入、清空历史）。 */
-export type DestructiveOperation = 'import-overwrite' | 'clear-history'
+/** 本切片守护的破坏性操作（覆盖导入、清空历史、覆盖型增量导入 D4）。 */
+export type DestructiveOperation = 'import-overwrite' | 'clear-history' | 'import-merge'
 
 export type SnapshotObjectKind = 'session' | 'file' | 'asset'
 

@@ -7,7 +7,7 @@
 
 import { openDB, type IDBPDatabase } from 'idb'
 
-import type { LiveSource, SnapshotStore } from './idbAdapter.js'
+import { referencedFileIds, type LiveSource, type SnapshotStore } from './idbAdapter.js'
 import type { SnapshotManifest } from './types.js'
 
 export const LIVE_DB_NAME = 'chat-demo'
@@ -120,5 +120,61 @@ export const openIdbSnapshotStore = async (): Promise<SnapshotStoreHandle> => {
       for (const old of committed.slice(KEEP_COMMITTED_GENERATIONS)) {await dropGeneration(tx, old.backupId)}
       await tx.done
     },
+  }
+}
+
+/** merge / skip 提交前的只读预判视图（D4）：读暂存会话摘要、本地同 id 更新时间与本地已有附件 id。 */
+export type StagedRef = { id: string; title: string; updatedAt: number; files: string[] }
+
+export interface MergePreviewSource {
+  readStaged(): Promise<StagedRef[]>
+  readLocalUpdatedAt(ids: readonly string[]): Promise<Map<string, number>>
+  existingFileIds(ids: readonly string[]): Promise<Set<string>>
+  close(): void
+}
+
+const EMPTY_PREVIEW: MergePreviewSource = {
+  readStaged: async () => [],
+  readLocalUpdatedAt: async () => new Map(),
+  existingFileIds: async () => new Set(),
+  close: () => {},
+}
+
+export const openIdbMergePreview = async (): Promise<MergePreviewSource> => {
+  // 没有 IndexedDB 的环境（裸 Node 单测）本来就没有本地库可被覆盖，db.ts 自身也无法工作；
+  // 有 IndexedDB 但打不开 / 缺存储一律抛错（失败关闭）。
+  if (typeof indexedDB === 'undefined') {return EMPTY_PREVIEW}
+  const db = await openDB(LIVE_DB_NAME)
+  const need = ['sessions', 'files', 'sessionsStaging', 'filesStaging']
+  if (need.some((name) => !db.objectStoreNames.contains(name))) {
+    db.close()
+    throw new Error('live database is missing stores required for merge preview')
+  }
+  return {
+    readStaged: async () => {
+      const out: StagedRef[] = []
+      const tx = db.transaction('sessionsStaging')
+      for (let c = await tx.store.openCursor(); c; c = await c.continue()) {
+        const s = c.value as { id: string; title?: string; updatedAt: number; messages?: unknown }
+        out.push({ id: s.id, title: String(s.title ?? ''), updatedAt: s.updatedAt, files: referencedFileIds(s) })
+      }
+      return out
+    },
+    readLocalUpdatedAt: async (ids) => {
+      const map = new Map<string, number>()
+      for (const id of ids) {
+        const local = (await db.get('sessions', id)) as { updatedAt: number } | undefined
+        if (local !== undefined) {map.set(id, local.updatedAt)}
+      }
+      return map
+    },
+    existingFileIds: async (ids) => {
+      const found = new Set<string>()
+      for (const id of ids) {
+        if ((await db.getKey('files', id)) !== undefined) {found.add(id)}
+      }
+      return found
+    },
+    close: () => db.close(),
   }
 }
