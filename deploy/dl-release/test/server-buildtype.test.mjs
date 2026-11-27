@@ -263,17 +263,18 @@ async function startServer() {
 
   // 假 aapt2：每次调用记一行（用来断言「非法 buildType 根本没走到解析 APK」），
   // badging 从 badging.txt 回放，xmltree 空输出 = 无变体标记（unknown）。
-  const stub = path.join(work, 'aapt2');
+  // 用 .mjs + node 跑而不是 `#!/bin/sh`：Windows 没有 sh、也不认 shebang，
+  // `#!/bin/sh` 的替身在那边根本起不来（详见 server.mjs 的「aapt2 执行层」）。
+  const stub = path.join(work, 'aapt2.mjs');
   const stubLog = path.join(work, 'aapt2-calls.log');
   const badgingFile = path.join(work, 'badging.txt');
   fs.writeFileSync(
     stub,
-    `#!/bin/sh
-echo "$*" >> "${stubLog}"
-if [ "$1" = "dump" ] && [ "$2" = "badging" ]; then cat "${badgingFile}"; fi
-exit 0
+    `import fs from 'node:fs'
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(stubLog)}, args.join(' ') + '\\n')
+if (args[0] === 'dump' && args[1] === 'badging') fs.writeFileSync(1, fs.readFileSync(${JSON.stringify(badgingFile)}))
 `,
-    { mode: 0o755 },
   );
 
   const port = await freePort();
