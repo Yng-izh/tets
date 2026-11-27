@@ -134,4 +134,46 @@ src/services/chat/contextBudget.ts  → export * from './pure/contextBudget.js'
 
 ### 7.7 提交内容验证（detached worktree）
 
-见本节下方，在新提交落地后补写。
+（2026-11-27 补写，C11。方法：`git worktree add --detach ../wt/rv-c11 <commit>`，`node_modules` 用 node `symlinkSync(...,'junction')` 指向主仓；只读，未改源码，未运行 pnpm/npm install；tsc/oxlint 直接调 `node node_modules/.../bin`；测试均为 `node --import ./tests/helpers/injected.mjs tests/unit/<名>.test.mjs`。每次 checkout 后 `git status --short` 均 0 行。）
+
+**A. 修订提交 4f5d9663 的干净检出（detached）**
+
+| 命令 | 退出码 / 关键输出 |
+|---|---|
+| `git show --stat 4f5d9663`；`... \| grep -ci png` | 8 个文件，png 计数 0（7077ef58 同样为 0） |
+| `cat src/services/chat/requestBody.ts contextBudget.ts` | 各 1 行：`export * from './pure/requestBody.js'`、`export * from './pure/contextBudget.js'` |
+| `git diff -U0 bad889fa:…/requestBody.ts HEAD:…/pure/requestBody.ts` | 仅 `'../api/providers.js'`→`'../../api/providers.js'`、`'../api/types.js'`→`'../../api/types.js'` 两行 |
+| 同上 contextBudget | 仅 `'../limits.js'`→`'../../limits.js'` 一行 |
+| `node node_modules/typescript/bin/tsc -p tsconfig.json` | **0** |
+| `node node_modules/oxlint/bin/oxlint src rspack.config.ts` | **0**（Found 0 warnings and 0 errors） |
+| `node scripts/check-limits.mjs` | **0**（扫 9 个文件，未收敛阈值 0 处） |
+| p2-chat-pure-no-platform / context-budget / chat-context-budget-long-session / chat-prefix-stability-345 / limits-config / thinking-adapters / capabilities-docs-sync | 均 **0**；pass/fail = 5/0、11/0、4/0、7/0、7/0、17/0、12/0 |
+
+**B. 对照：7077ef58 单独检出确实是坏的（印证 7.1）**
+
+- 该提交树内无 `src/services/chat/requestBody.ts`、`contextBudget.ts`（`ls` 报 No such file）。
+- `node node_modules/typescript/bin/tsc -p tsconfig.json` → **exit 1**：`pure/contextBudget.ts(23,24) TS2307 '../limits.js'`；`pure/requestBody.ts(14,49)`、`(15,43) TS2307`；`reply.ts(27,8) TS2307 './contextBudget.js'`。
+
+**C. 集成分支 bd8d4713 复跑（detached）**
+
+| 命令 | 退出码 / 关键输出 |
+|---|---|
+| `git status --short` | 0 行 |
+| `node node_modules/typescript/bin/tsc -p tsconfig.json` | **0** |
+| `node node_modules/oxlint/bin/oxlint src rspack.config.ts` | **0**（0 warnings / 0 errors，240 files） |
+| `node scripts/check-limits.mjs` | **0**（扫 9 个文件，未收敛阈值 0 处） |
+| p2-chat-pure-no-platform、context-budget、chat-context-budget-long-session、chat-prefix-stability-345、limits-config、thinking-adapters、thinking-effort-363、thinking-entry-consistency、domain02-chat-anomaly、chat-wait-stage、chat-wait-notice | 均 **0**（守卫 5/5，context-budget 11/11） |
+| `capabilities-docs-sync` | **1（FAIL）**：api.md 登记 265 个文件/162 个 `.ts`，实时复算 286/183；css.md 264 vs 285；host.md 219 vs 240；并有 api.md 逐条命中表、host.md 能力统计表不一致（not ok 2/4/5/8/9）。 |
+
+capabilities-docs-sync 在 bd8d4713 失败：P2-6 所致的 +2 文件（`.ts` 263→265）在 4f5d9663 上是对的（A 节 12/12），失败来自之后合入的 P2-1/2/3/5/7 等新增文件使计数漂移（`git log 4f5d9663..bd8d4713 -- docs/capabilities` 仅见 P2-1/2/3/5 的同步提交）。**这是集成分支上的既有未同步，不归因于 P2-6，本节也未修**；PROGRESS 已记该项延后。
+
+**D. 未执行 / 不宣称**
+
+- `node scripts/test-fast.mjs`（unit-fast + golden）：**NOT_RUN**（本次未建 dist-standard、不跑 Playwright，golden 需浏览器与构建产物）。7.6 里的 test-fast 结果是实施者与审查者当时的记录，本节未复现。
+- `tests/integration/provider-channels`、`request-body`（需 127.0.0.1:5181 静态服务）：**NOT_RUN**。
+- 守卫变异注入（往 `pure/` 追加 `window.innerWidth`）：**NOT_RUN**（会改源码；只引用 audit/review-p2-6.md 复审 §5 的记录，本节无自跑输出）。守卫自带的负向自证已在其 5/5 内通过。
+- 真机 / WebView 行为：**NOT_RUN**，本单不涉及。
+- 其余 4/6（streamNotice、waitStage、reply、autoTitleQueue）：**DEFERRED_SCOPE**，P2-6 未实施，见 7.2；与 PROGRESS 一致，不得记 6/6。
+- 守卫仍抓不到 `window["x"]`、`window?.x`、裸 `window`、`eval`、`new Function`：**DEFERRED_SCOPE**（复审 §2 非阻断建议，未处理）。
+
+**E. 本次改动记录**：2026-11-27 15:53（+0800）只改本文件 7.7 一节。依据命令：上表所列，均在 `05-工作仓库/wt/rv-c11` 先后 checkout 4f5d9663、7077ef58、bd8d4713 后运行；worktree 事后 `git worktree remove --force` 清理。
