@@ -49,6 +49,12 @@ import {
   settleReply,
   toRequestMessages,
 } from './reply.js'
+import {
+  applyServerIds,
+  collectServerFileIds as planCollectServerFileIds,
+  invalidateFiles,
+  refreshRequest as planRefreshRequest,
+} from './pure/attachmentPlan.js'
 import { assembleRequest, buildMessageBody, SYSTEM_PROMPT } from './requestBody.js'
 import { STREAM_NOTICE_TIERS } from './streamNotice.js'
 import {
@@ -1117,16 +1123,7 @@ const saveServerIds = (sessionId: string, serverIds: Map<string, string>) => {
   }
   updateSession(sessionId, (session) => ({
     ...session,
-    messages: session.messages.map((message) =>
-      message.role === 'user' && message.files.some((file) => serverIds.has(file.id))
-        ? {
-            ...message,
-            files: message.files.map((file) =>
-              serverIds.has(file.id) ? { ...file, serverId: serverIds.get(file.id) ?? null } : file
-            ),
-          }
-        : message
-    ),
+    messages: applyServerIds(session.messages, serverIds),
   }))
   persist(sessionId)
 }
@@ -1156,14 +1153,7 @@ const refreshRequest = (sessionId: string, request: Request): Request => {
   if (!session) {
     return request
   }
-  const byId = new Map(session.messages.map((message) => [message.id, message]))
-  const pick = <T extends Message>(message: T): T =>
-    (byId.get(message.id) as T | undefined) ?? message
-  return {
-    history: request.history.map(pick),
-    question: pick(request.question),
-    prefix: request.prefix,
-  }
+  return planRefreshRequest(session.messages, request)
 }
 
 /**
@@ -1260,21 +1250,11 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
 }
 
 /** 本次请求实际会用到的服务端 file_id */
-const collectServerFileIds = (request: Request): Set<string> => {
-  const ids = new Set<string>()
-  const add = (files: FileAttachment[]) => {
-    for (const file of files) {
-      if (file.serverId) {
-        ids.add(file.serverId)
-      }
-    }
-  }
-  add(request.question.files)
-  for (const [user] of getContextRounds(request.history)) {
-    add(user.files)
-  }
-  return ids
-}
+const collectServerFileIds = (request: Request): Set<string> =>
+  planCollectServerFileIds(
+    request,
+    getContextRounds(request.history).map(([user]) => user)
+  )
 
 /**
  * 服务端判定 file_id 失效时，清掉对应附件的 serverId 并丢弃旧的上传任务，
@@ -1295,27 +1275,12 @@ const reuploadInvalidatedFiles = (sessionId: string, request: Request, error: un
   if (targets.size === 0 || !session) {
     return false
   }
-  const localIds: string[] = []
-  const messages = session.messages.map((message) => {
-    if (message.role !== 'user') {
-      return message
-    }
-    let changed = false
-    const files = message.files.map((file) => {
-      if (!file.serverId || !targets.has(file.serverId)) {
-        return file
-      }
-      localIds.push(file.id)
-      // 登记待重传：历史轮次的附件平时不补传（#379），只有这里登记过的才允许重传一次
-      recoveringFiles.set(file.id, { ...file, serverId: null })
-      changed = true
-      return { ...file, serverId: null }
-    })
-    return changed ? { ...message, files } : message
-  })
+  const { messages, localIds, recovering } = invalidateFiles(session.messages, targets)
   if (localIds.length === 0) {
     return false
   }
+  // 登记待重传：历史轮次的附件平时不补传（#379），只有这里登记过的才允许重传一次
+  recovering.forEach((attachment, id) => recoveringFiles.set(id, attachment))
   updateSession(sessionId, (current) => ({ ...current, messages }))
   // 上传任务里可能还留着同一个失效的 serverId，清掉后 ensureServerId 才会重新上传
   localIds.forEach(cancelUpload)
