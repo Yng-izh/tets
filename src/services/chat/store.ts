@@ -29,12 +29,14 @@ import {
   recordEvent,
 } from '../diagnostics/collector.js'
 import { REASON } from '../diagnostics/reasons.js'
+import { buildMeta } from '../diagnostics/fields.js'
 import type { SessionDamageReporter } from './branches.js'
 import * as db from './db.js'
 import type { ImportMode } from './history/mergeSessions.js'
 import { createHistoryImportCoordinator, PartialHistoryImportError } from './orchestrators/historyImportCoordinator.js'
 import {
   createStreamOrchestrator,
+  type StreamFirstTokenReporter,
   type StreamWaitPorts,
 } from './orchestrators/streamOrchestrator.js'
 import { LIMITS } from '../limits.js'
@@ -115,8 +117,34 @@ const diagnostics: ChatDiagnostics = {
   errorMeta,
 }
 
-const { armWaitHints, setWaitStage, clearWaitHints } = createWaitHints(set)
+/**
+ * 首字耗时埋点（母单 #301 维度 1「发送 → 首字」关键链路）：写入口只在这里 —— `store.ts` 是
+ * 唯一 import 采集器的文件（见上面 `diagnostics` 的说明），编排器只说「首字到了、从点发送
+ * 到现在花了多少毫秒」，字段拼装与 `recordEvent` 都留在装配处。
+ *
+ * `durationMs` 必须是**真实差值**（点发送 → 首个 token 到达，编排器在首字那一刻现算）。
+ * 绝不写 0 或常量：一个恒等的耗时字段比没有更糟 —— 它让「首字慢」永远查不出来，却看起来有数据。
+ */
+const reportFirstToken: StreamFirstTokenReporter = (report) => {
+  const timing = report.timing
+  recordEvent('chat_first_token', `first token in ${report.durationMs}ms`, {
+    ...buildMeta({
+      flow: 'chat',
+      stage: 'chat.stream',
+      attempt: report.attempt,
+      status: 'ok',
+      endpointKey: report.endpointKey,
+      durationMs: report.durationMs,
+      ...(timing.prepMs === null ? {} : { prepMs: timing.prepMs }),
+      ...(timing.ttfbMs === null ? {} : { ttfbMs: timing.ttfbMs }),
+      ...(timing.firstTokenMs === null ? {} : { firstTokenMs: timing.firstTokenMs }),
+      chunks: timing.chunks,
+    }),
+    model: report.model,
+  })
+}
 
+const { armWaitHints, setWaitStage, clearWaitHints } = createWaitHints(set)
 /**
  * 等待提示的阶段端口。阶段名与挂表调用留在这里（而不是编排器里）：
  * 分档规则在 `pure/streamNotice.ts`，定时器在 `slices/waitHints.ts`，装配只此一处；
@@ -179,6 +207,7 @@ const stream = createStreamOrchestrator({
   wait: streamWait,
   repository: repositoryPort,
   diagnostics,
+  firstToken: reportFirstToken,
   retry: { limit: STREAM_RETRY_LIMIT, baseDelayMs: LIMITS.retryBaseDelayMs },
 })
 

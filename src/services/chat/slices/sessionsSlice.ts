@@ -133,7 +133,16 @@ export const createSessionsSlice = (ports: SessionsSlicePorts) => {
 
   const selectSession = (id: string) => {
     if (get().activeId !== id) {
-      recordAction('nav', 'select-session', { sessions: get().sessions.length })
+      /**
+       * 切换会话的埋点（母单 #301 维度 2）：一个键切不出维度，所以按这件事的真实语义补两个
+       * 可切片字段 —— `cacheHit`（目标详情是否已在内存：没命中就要等一次读库，切会话"卡一下"
+       * 只有这一位能分开）与 `stage`（同一条动作链落在会话域）。
+       */
+      recordAction('nav', 'select-session', {
+        sessions: get().sessions.length,
+        cacheHit: runtime.getSession(id) !== undefined,
+        stage: 'session.select',
+      })
     }
     if (!get().importingHistory && get().sessions.some((session) => session.id === id)) {
       runtime.touchSession(id)

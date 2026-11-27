@@ -504,6 +504,17 @@ const setupOrchestrator = ({ checkpointPorts } = {}) => {
       errorMeta: () => ({}),
     },
     retry: { limit: 0, baseDelayMs: 1 },
+    // W10-01：首字耗时埋点的**写入口**搬到了装配处（`store.ts` 是全仓唯一 import 采集器的文件），
+    // 编排器只往这个端口报「首字到了、花了多少毫秒」。这里按生产口径落到 `records` ——
+    // 本文件的 `awaitRecord(env, 'first token')` 拿它当「首字已到」的同步点。
+    firstToken: (report) => {
+      records.push({
+        kind: 'chat_first_token',
+        level: 'event',
+        message: `first token in ${report.durationMs}ms`,
+        fields: {},
+      })
+    },
     ...(checkpointPorts ? { checkpoint: checkpointPorts } : {}),
   })
   return { state, orchestrator, saves, records, runtime }
