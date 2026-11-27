@@ -1,5 +1,5 @@
 import clsx from 'clsx'
-import { Capacitor } from '@capacitor/core'
+import { getRuntimeInfo } from '../../services/platform/runtimeInfoPort.js'
 import { saveFeedbackText } from '../../services/diagnostics/save.js'
 import { saveFeedbackExport } from '../../services/diagnostics/export.js'
 import { clearFeedbackDraft, readFeedbackDraft, writeFeedbackDraft } from '../../services/feedbackDraft.js'
@@ -239,7 +239,10 @@ const FeedbackForm = ({
         setExportNotice(
           [
             t(
-              Capacitor.isNativePlatform() ? 'feedbackExportNativeSaved' : 'feedbackExportWebSaved',
+              // 是否原生壳只问端口（D03 / W8-03）：组件不再直接 import @capacitor/core
+              getRuntimeInfo().isNative()
+                ? 'feedbackExportNativeSaved'
+                : 'feedbackExportWebSaved',
               { filename: result.filename }
             ),
             result.snapshotReadFailed ? t('feedbackExportReadFailed') : '',

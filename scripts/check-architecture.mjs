@@ -76,16 +76,20 @@ export const CONFIG = {
 //   现在 max 必须与该 (rule,file,detail) 的**实际命中数逐一吻合**：超出即红（超出的那几处按违规报出），
 //   虚高也红（要求下调）。新增违规不得靠加条目或抬 max 放行：条目数上限 ALLOW_MAX 只能减，
 //   且既有条目的 max 也不得抬（改了就得在报告里说明为什么这处旧违规变多了）。
-export const ALLOW_MAX = { 'ARCH-UI-NO-INFRA': 9, 'ARCH-PURE-NONDET': 1 }
+//
+// W8-03：ARCH-UI-NO-INFRA 从 9 降到 6 —— 本包删掉 MessageFile / AppUpdateField / FeedbackDialog 三条
+// （平台与 DB 直连改走 `services/platform/runtimeInfoPort.ts` 的端口）。剩下的 6 条属于商业化 / API
+// 探测（OursServicesDialog / PaymentRecordsDialog / ApiConfigFields / useApiKeyForm，见 W8-02）：
+// **在合并 W8-02 之前这里必须是 6，写 0 会让本分支门禁直接红**。W8-02 合并后条目归零，
+// 上限也必须同步写成 0 —— `tests/unit/w8-03-ui-no-infra-platform.test.mjs` 断言
+// 「上限 = 实际条目数」，就是钉死这条只能降不能涨的收口条件（收口目标 = 0）。
+export const ALLOW_MAX = { 'ARCH-UI-NO-INFRA': 6, 'ARCH-PURE-NONDET': 1 }
 const UI = 'ARCH-UI-NO-INFRA'
 const LEGACY = '旧代码存量（59f9f84f 基线即存在）；迁移到用例/ViewModel 后删除条目并下调上限'
 export const ALLOWLIST = [
   { rule: 'ARCH-PURE-NONDET', file: 'src/services/chat/pureSessions.ts', detail: 'Date', max: 1, reason: 'startOfDay 用 new Date(time).setHours 按本地时区取日界；时间由调用方传入，非时钟读取，但依赖运行环境时区（P2 审查 F3）。后续改为注入 startOfDay/时区后删条目并把上限降到 0' },
-  { rule: UI, file: 'src/components/messages/MessageFile.tsx', detail: 'src/services/chat/db.ts', max: 1, reason: `${LEGACY}：组件直接 loadFile 读 IndexedDB` },
   { rule: UI, file: 'src/components/settings/ApiConfigFields.tsx', detail: 'src/services/api/client.ts', max: 1, reason: `${LEGACY}：组件直接 probeProvider 发网络请求` },
   { rule: UI, file: 'src/components/settings/useApiKeyForm.ts', detail: 'src/services/api/client.ts', max: 1, reason: `${LEGACY}：hook 直接 verifyApiKey 发网络请求` },
-  { rule: UI, file: 'src/components/settings/AppUpdateField.tsx', detail: '@capacitor/core', max: 1, reason: `${LEGACY}：组件直接 registerPlugin 调原生桥` },
-  { rule: UI, file: 'src/components/settings/FeedbackDialog.tsx', detail: '@capacitor/core', max: 1, reason: `${LEGACY}：组件直接用 Capacitor 探测平台` },
   { rule: UI, file: 'src/components/settings/OursServicesDialog.tsx', detail: 'src/services/ours/api.ts', max: 1, reason: `${LEGACY}：组件直接调 ours 业务 API` },
   { rule: UI, file: 'src/components/settings/OursServicesDialog.tsx', detail: 'src/services/ours/transport.ts', max: 1, reason: `${LEGACY}：组件直接用 httpTransport/openPayLinkInApp` },
   { rule: UI, file: 'src/components/settings/PaymentRecordsDialog.tsx', detail: 'src/services/ours/api.ts', max: 1, reason: `${LEGACY}：仅 type 导入 OursMessageKey（D01 要求 type-only 也算）` },
