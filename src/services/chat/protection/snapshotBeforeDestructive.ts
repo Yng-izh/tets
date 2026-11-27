@@ -52,8 +52,27 @@ export const snapshotBeforeDestructive = async <T>(
   // 2) verify：capture 产出的 manifest 必须能独立对账；任何失败都 discard + 抛错，绝不放行。
   let result: VerifyResult
   try {
-    const expectedLive = readLiveCounts ? await readLiveCounts() : undefined
+    // 区分「没传 readLiveCounts」与「传了但读不到有效结果」：后者一律失败关闭，不能当成未提供。
+    let expectedLive: { sessions: number; files: number; assets: number } | undefined
+    if (readLiveCounts) {
+      const live: unknown = await readLiveCounts()
+      if (typeof live !== 'object' || live === null || Array.isArray(live)) {
+        throw new TypeError('readLiveCounts returned a non-object result')
+      }
+      expectedLive = live as { sessions: number; files: number; assets: number }
+    }
     result = await verifySnapshot(manifest, port, { hash, expectedLive })
+    // 空快照只有在调用方用现场计数交叉确认过「现场确实为空」时才可信；
+    // 否则（例如 capture 枚举失败却返回空 manifest）会把空备份当成有效快照放行。
+    if (result.ok && manifest.objects.length === 0 && expectedLive === undefined) {
+      result = {
+        ok: false,
+        checkedObjects: result.checkedObjects,
+        failures: [
+          { code: 'live-mismatch', detail: 'empty snapshot requires readLiveCounts to confirm the live data is empty' },
+        ],
+      }
+    }
   } catch (err) {
     await discardSafely(port, backupIdOf(manifest))
     throw new SnapshotGuardError(
