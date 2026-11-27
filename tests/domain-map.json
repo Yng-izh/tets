@@ -136,6 +136,7 @@
           "tests/unit/model-probe-status.test.mjs",
           "tests/unit/api-request-timeout.test.mjs",
           "tests/unit/api-assumption-audit.test.mjs",
+          "tests/unit/w4d-*.test.mjs",
           "tests/unit/key-rejection-303.test.mjs",
           "tests/integration/provider-channels.test.mjs",
           "tests/integration/provider-anthropic.test.mjs",

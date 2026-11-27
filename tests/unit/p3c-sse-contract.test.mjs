@@ -1,12 +1,13 @@
 // [layer: unit | dependencies: none | no build, browser, network or Android]
 //
-// P3-c：src/services/api/sse.ts 的行为合同（对「现有」实现跑绿，不改 sse.ts）。
+// P3-c：src/services/api/sse.ts 的行为合同。
 //   node --import ./tests/helpers/injected.mjs tests/unit/p3c-sse-contract.test.mjs
 //
 // 分三段：
 //   [A] 回放矩阵：每个具名 fixture × 多种切片（任意字节边界 / 逐字节 / 伪随机），事件必须与规范字面量一致
 //   [B] 流的失败面：中途断开、空闲超时、abort、提前退出
-//   [C] known-defect 特征用例：把当前的「不理想但真实」行为钉住，修了它会红（红了就改断言并从报告摘掉）
+//   [C] C1/C2/C3 三条已特征化缺陷的**修复后**断言（W4-D 修；修前这里是「现状特征用例」，
+//       各自的修法 / 新断言见 02-交付台账/refactor-deliverables/evidence/w4-d-report.md）
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { installTsResolve, loadTsModule } from '../helpers/dom-env.mjs'
@@ -24,9 +25,13 @@ import {
 } from '../helpers/sse-fixtures.mjs'
 
 installTsResolve()
-const { ServerSentEventDecoder, StreamIdleTimeoutError, readServerSentEvents } = await loadTsModule(
-  'src/services/api/sse.ts'
-)
+const {
+  MAX_LINE_LENGTH,
+  ServerSentEventDecoder,
+  StreamIdleTimeoutError,
+  StreamProtocolError,
+  readServerSentEvents,
+} = await loadTsModule('src/services/api/sse.ts')
 
 const replay = async (chunks, signal, idleMs) => {
   const { stream, state } = makeFakeStream(chunks)
@@ -34,7 +39,8 @@ const replay = async (chunks, signal, idleMs) => {
 }
 
 const slicings = (bytes) => {
-  // 长行按小分片喂会触发 push() 每次从头扫整个缓冲（二次方），见 [C3]；矩阵里只用大分片
+  // 长行 fixture 只用大分片：小分片喂 200KB 行在新实现里是线性的，但逐字节切法会把用例跑成几百毫秒
+  // （最小分片的线性复杂度单独由 w4d-sse-abort-limit 的计时用例守）
   const long = bytes.length > 400
   const list = [
     ['whole', [bytes]],
@@ -158,22 +164,23 @@ test('[B6] 调用方提前退出（break）：取消底层流，释放连接', a
   assert.equal(state.cancelled, true)
 })
 
-test('[C1] known-defect：signal 在调用前就已 aborted → 监听器不会触发，读取照常继续（应当立即终止）', async () => {
+test('[C1] 修复后：signal 在调用前就已 aborted → 一个字节都不读，立即断开连接并静默结束', async () => {
   const controller = new AbortController()
-  controller.abort()
+  const reason = new Error('already stopped')
+  controller.abort(reason)
   const data = await replay([utf8('data: a\n\n'), utf8('data: b\n\n')], controller.signal)
-  // 缺陷：已 aborted 的 signal 被无视，事件照常产出，流也没被取消
-  assert.deepEqual(
-    data.items.map((i) => i.data),
-    ['a', 'b']
-  )
-  assert.equal(data.state.cancelled, false)
-  // 缺陷的后果：上游挂起时只能靠空闲超时兜底，而不是 abort
-  const hung = await replay([{ hang: true }], controller.signal, 50)
-  assert.ok(hung.error instanceof StreamIdleTimeoutError)
+  assert.deepEqual(data.items, [], '预中止不许产出任何事件')
+  assert.equal(data.state.cancelled, true, '预中止必须断开底层连接')
+  assert.equal(data.state.cancelReason, reason, '取消原因透传 signal.reason')
+  assert.equal(data.state.pulls, 0, '预中止连一次读都不许发起')
+  // 预中止的上游即使永远不动，也必须立刻结束（不再等空闲超时兜底）
+  const hung = await replay([{ hang: true }], controller.signal, 5000)
+  assert.equal(hung.error, undefined)
+  assert.deepEqual(hung.items, [])
+  assert.equal(hung.state.cancelled, true)
 })
 
-test('[C2] known-defect：abort 发生在一个分片内，同分片里剩余的完整事件仍会被产出', async () => {
+test('[C2] 修复后：abort 发生在一个分片内 → 同分片里剩下的事件一条都不产出', async () => {
   const controller = new AbortController()
   const { stream } = makeFakeStream([utf8('data: a\n\ndata: b\n\ndata: c\n\n'), utf8('data: d\n\n')])
   const got = []
@@ -183,14 +190,25 @@ test('[C2] known-defect：abort 发生在一个分片内，同分片里剩余的
       controller.abort()
     }
   }
-  // 理想：['a']。现状：同一分片已解出的 b、c 照样产出；后续分片 d 不会再来
-  assert.deepEqual(got, ['a', 'b', 'c'])
+  assert.deepEqual(got, ['a'], 'abort 之后同分片的 b、c 与后续分片的 d 都不许再产出')
 })
 
-// 另：push() 每次从缓冲头部重扫换行，小分片喂长行是二次方（实测 200KB 单行 × 7 字节分片 ≈ 18s），见报告，不在此计时断言（计时断言会抖）
-test('[C3] known-defect：单行没有长度上限，2MB 单行被完整缓冲成一个事件（上游异常时内存无界）', async () => {
+test('[C3] 修复后：单行有长度上限，超限按协议错误失败关闭（不截断、不静默丢弃）', async () => {
+  // 上限之内照常解析（长行 fixture 是 200KB）
+  const ok = await replay(sliceEvery(utf8(`data: ${'y'.repeat(200_000)}\n\n`), 7))
+  assert.equal(ok.error, undefined)
+  assert.equal(ok.items.length, 1)
+  assert.equal(ok.items[0].data.length, 200_000)
+  // 超限：2MB 单行（无换行）必须抛结构化协议错误，且底层连接被取消
   const line = 'y'.repeat(2 * 1024 * 1024)
-  const { items } = await replay(sliceEvery(utf8(`data: ${line}\n\n`), 256 * 1024))
-  assert.equal(items.length, 1)
-  assert.equal(items[0].data.length, line.length)
+  const over = await replay(sliceEvery(utf8(`data: ${line}\n\n`), 256 * 1024))
+  assert.ok(over.error instanceof StreamProtocolError, `期望 StreamProtocolError，实际 ${over.error}`)
+  assert.equal(over.error.name, 'StreamProtocolError')
+  assert.equal(over.error.kind, 'line-too-long')
+  assert.equal(over.error.limit, MAX_LINE_LENGTH)
+  assert.deepEqual(over.items, [], '失败关闭时不许把超长行当成一个事件产出')
+  assert.equal(over.state.cancelled, true, '失败关闭必须释放连接')
+  // 逐字节切分同样失败关闭（长度按累计值判定，不依赖分片大小）
+  const slow = await replay(sliceEvery(utf8(`data: ${'z'.repeat(MAX_LINE_LENGTH + 1)}`), 64 * 1024))
+  assert.ok(slow.error instanceof StreamProtocolError)
 })
