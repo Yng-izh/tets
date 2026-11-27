@@ -1,0 +1,437 @@
+#!/usr/bin/env node
+/**
+ * check-architecture.mjs —— 03-architecture §2.2 源码依赖门禁（纯 Node，零依赖，不需要 pnpm）。
+ *
+ * 只固化「当前代码已满足」的分层规则；已违反的写进下面的 ALLOWLIST（带理由 + 数量上限，只能减不能增）。
+ * 退出码：0 通过；1 有违规（或 allowlist 超限/过期/缺理由）；2 工具故障（扫描范围为空、读不到、相对 import 解析不到）。
+ * 违规输出：`<file>:<line>  <RULE-ID>  <说明>`。
+ *
+ * 用法：node scripts/check-architecture.mjs [--root <dir>] [--no-stats]
+ *   --root       指向另一棵仓库树（测试用临时目录；缺省为本脚本所在仓库；此时默认空 allowlist）
+ *   --allowlist  <json {entries,caps}> 覆盖内置 allowlist（测试用）
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+// ───────────────────────── 规则清单（可审：ID / 规范条款 / 含义） ─────────────────────────
+export const RULES = [
+  { id: 'ARCH-PURE-IMPORT', spec: 'D02', text: 'pure/ 与 kernel/ 目录文件不得 import react/idb/capacitor/平台适配(.web/.android/.ios)/store/i18n(值导入)/polyfills/app/components' },
+  { id: 'ARCH-PURE-GLOBAL', spec: 'D02', text: 'pure/ 与 kernel/ 目录文件不得使用 window/document/localStorage/indexedDB/navigator/Capacitor/globalThis 等全局' },
+  { id: 'ARCH-PURE-CLOSURE', spec: 'D02', text: 'pure/ 与 kernel/ 的相对 import 传递闭包里的文件同样不得命中上面两条' },
+  { id: 'ARCH-CYCLE', spec: 'D04', text: 'src 下 ts/tsx 文件级依赖图不得有环（含 type-only、re-export、字面量动态 import）' },
+  { id: 'ARCH-DYNAMIC', spec: 'D04', text: 'src 下禁止说明符非字面量的 import()/require()（静态扫描会被绕过）' },
+  { id: 'ARCH-CONTRACTS-INBOUND', spec: '§2 Contracts', text: 'contracts/ 只被依赖：其文件只能 import 同一 contracts 目录，不得反向依赖上层或平台库' },
+  { id: 'ARCH-SVC-NO-UI', spec: '§2 Feature/Infra 不得依赖 Presentation/Shell', text: 'src/services 不得 import src/app、src/components、src/styles' },
+  { id: 'ARCH-UI-NO-INFRA', spec: 'D03', text: 'src/components 与 src/app 不得直接 import idb/@capacitor/DB 仓库/网络客户端/ours 传输层' },
+  { id: 'ARCH-ALLOWLIST', spec: 'D07', text: 'allowlist 必须带理由、精确到文件、条目数 ≤ 上限、不得有过期（未命中）条目' },
+]
+
+export const CONFIG = {
+  srcDir: 'src',
+  // 目录名命中即视为 pure/kernel 层（相对 srcDir 的任意深度）
+  pureDirNames: ['pure', 'kernel'],
+  minPureFiles: 4,
+  contractsDirName: 'contracts',
+  minContractsFiles: 2,
+  servicesDir: 'src/services',
+  uiDirs: ['src/components', 'src/app'],
+  uiLayerForServicesForbidden: ['src/app/', 'src/components/', 'src/styles/'],
+  // pure 层 + contracts 禁止的外部包 / 说明符
+  forbiddenSpecifier: [
+    ['react', (s) => s === 'react' || s.startsWith('react/') || s.startsWith('react-')],
+    ['expo', (s) => s === 'expo' || s.startsWith('expo-') || s.startsWith('expo/')],
+    ['idb', (s) => s === 'idb' || s.startsWith('idb/')],
+    ['@capacitor', (s) => s.startsWith('@capacitor/')],
+    ['store', (s) => /(^|\/)store(\.js|\.ts)?$/.test(s)],
+    ['i18n', (s) => /(^|\/)i18n(\/|$)/.test(s)],
+    ['polyfills', (s) => /(^|\/)polyfills(\/|$)/.test(s)],
+    ['platform-adapter', (s) => /\.(web|android|ios)(\.[cm]?[jt]sx?)?$/.test(s)],
+  ],
+  // pure 层不得解析到这些上层目录
+  pureForbiddenTargets: ['src/app/', 'src/components/', 'src/i18n/', 'src/polyfills/'],
+  // UI 层不得直接碰的基础设施文件（解析后相对路径）与外部包
+  uiForbiddenTargets: [
+    'src/services/chat/db.ts', 'src/services/chat/sessionRepository.ts',
+    'src/services/api/client.ts', 'src/services/api/sse.ts', 'src/services/api/openaiAdapter.ts',
+    'src/services/ours/transport.ts', 'src/services/ours/api.ts', 'src/services/ours/storage.ts',
+    'src/services/diagnostics/transport.http.ts', 'src/services/diagnostics/transport.legacy.ts',
+  ],
+  uiForbiddenExternal: [['idb', (s) => s === 'idb' || s.startsWith('idb/')], ['@capacitor', (s) => s.startsWith('@capacitor/')]],
+  forbiddenGlobals: [
+    ['window.', /\bwindow\./], ['document.', /\bdocument\./], ['localStorage', /\blocalStorage\b/],
+    ['sessionStorage', /\bsessionStorage\b/], ['indexedDB', /\bindexedDB\b/], ['navigator.', /\bnavigator\./],
+    ['Capacitor', /\bCapacitor[A-Za-z]*\b/], ['globalThis', /\bglobalThis\b/], ['self.', /\bself\s*(?:\.|\[)/],
+  ],
+}
+
+// ───────────────────────── allowlist：已违反的规则，显式登记（只能减不能增） ─────────────────────────
+// key = rule + file + detail；detail 对 import 类是说明符，对 UI/依赖类是解析后的目标路径或外部包名。
+// 数量上限 ALLOW_MAX 是「当前存量」；新增违规不得靠加条目放行（条目数超上限即红），修掉后删条目并下调上限。
+export const ALLOW_MAX = { 'ARCH-UI-NO-INFRA': 9 }
+const UI = 'ARCH-UI-NO-INFRA'
+const LEGACY = '旧代码存量（59f9f84f 基线即存在）；迁移到用例/ViewModel 后删除条目并下调上限'
+export const ALLOWLIST = [
+  { rule: UI, file: 'src/components/messages/MessageFile.tsx', detail: 'src/services/chat/db.ts', reason: `${LEGACY}：组件直接 loadFile 读 IndexedDB` },
+  { rule: UI, file: 'src/components/settings/ApiConfigFields.tsx', detail: 'src/services/api/client.ts', reason: `${LEGACY}：组件直接 probeProvider 发网络请求` },
+  { rule: UI, file: 'src/components/settings/useApiKeyForm.ts', detail: 'src/services/api/client.ts', reason: `${LEGACY}：hook 直接 verifyApiKey 发网络请求` },
+  { rule: UI, file: 'src/components/settings/AppUpdateField.tsx', detail: '@capacitor/core', reason: `${LEGACY}：组件直接 registerPlugin 调原生桥` },
+  { rule: UI, file: 'src/components/settings/FeedbackDialog.tsx', detail: '@capacitor/core', reason: `${LEGACY}：组件直接用 Capacitor 探测平台` },
+  { rule: UI, file: 'src/components/settings/OursServicesDialog.tsx', detail: 'src/services/ours/api.ts', reason: `${LEGACY}：组件直接调 ours 业务 API` },
+  { rule: UI, file: 'src/components/settings/OursServicesDialog.tsx', detail: 'src/services/ours/transport.ts', reason: `${LEGACY}：组件直接用 httpTransport/openPayLinkInApp` },
+  { rule: UI, file: 'src/components/settings/PaymentRecordsDialog.tsx', detail: 'src/services/ours/api.ts', reason: `${LEGACY}：仅 type 导入 OursMessageKey（D01 要求 type-only 也算）` },
+  { rule: UI, file: 'src/components/settings/PaymentRecordsDialog.tsx', detail: 'src/services/ours/transport.ts', reason: `${LEGACY}：组件直接用 httpTransport` },
+]
+
+// ───────────────────────── 源码解析 ─────────────────────────
+/** 去注释（识别字符串，注释换成空但保留换行，行号不漂移） */
+export const stripComments = (source) => {
+  let out = ''
+  let i = 0
+  let quote = ''
+  while (i < source.length) {
+    const ch = source[i]
+    const next = source[i + 1]
+    if (quote) {
+      out += ch
+      if (ch === '\\' && i + 1 < source.length) { out += next; i += 2; continue }
+      if (ch === quote || (ch === '\n' && quote !== '`')) quote = ''
+      i += 1
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; out += ch; i += 1; continue }
+    if (ch === '/' && next === '*') {
+      const end = source.indexOf('*/', i + 2)
+      const stop = end === -1 ? source.length : end + 2
+      out += source.slice(i, stop).replace(/[^\n]/g, '')
+      i = stop
+      continue
+    }
+    if (ch === '/' && next === '/') { while (i < source.length && source[i] !== '\n') i += 1; continue }
+    out += ch
+    i += 1
+  }
+  return out
+}
+
+// P2-8 唯一豁免：语句级 `import type { … } from '…/i18n'`（编译期整句擦除，无运行时依赖边）。
+// 与 tests/unit/p2-chat-pure-no-platform.test.mjs 同口径；值导入与 `import type X from` 默认绑定仍违规。
+const I18N_TYPE_IMPORT = /\bimport\s+type\s*\{[^{}'"`;]*\}\s*from\s*['"](?:[^'"]*\/)?i18n(?:\/[^'"]*)?['"]/g
+const blank = (m) => m.replace(/[^\n]/g, '')
+
+const lineOf = (code, index) => {
+  let n = 1
+  for (let i = 0; i < index; i += 1) if (code.charCodeAt(i) === 10) n += 1
+  return n
+}
+
+/** 把 ' " ` 字符串的内容替换成空格（保留引号与换行）。模板字符串里的 ${…} 不做特殊处理。 */
+export const maskStrings = (code, quotes = '"\'`') => {
+  let out = ''
+  let quote = ''
+  for (let i = 0; i < code.length; i += 1) {
+    const ch = code[i]
+    if (!quote) {
+      if (quotes.includes(ch)) quote = ch
+      out += ch
+    } else if (ch === '\\') {
+      out += code[i + 1] === '\n' ? ' \n' : '  '
+      i += 1
+    } else if (ch === quote || (ch === '\n' && quote !== '`')) {
+      out += ch
+      quote = ''
+    } else {
+      out += ch === '\n' ? '\n' : ' '
+    }
+  }
+  return out
+}
+
+/** 返回 { specs:[{spec,line}], code, exempt }；exempt = 被 i18n 类型豁免整句擦除的条数 */
+export const parseSource = (source) => {
+  let code = stripComments(source)
+  let exempt = 0
+  code = code.replace(I18N_TYPE_IMPORT, (m) => { exempt += 1; return blank(m) })
+  const specs = []
+  const patterns = [
+    /\bimport\s+(?:type\s+)?[^'"`;]*?\bfrom\s*['"]([^'"]+)['"]/g,
+    /\bimport\s*['"]([^'"]+)['"]/g,
+    /\bexport\s+(?:type\s+)?[^'"`;]*?\bfrom\s*['"]([^'"]+)['"]/g,
+    /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+    /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+  ]
+  const seen = new Set()
+  for (const re of patterns) {
+    for (const m of code.matchAll(re)) {
+      const specAt = m.index + m[0].lastIndexOf(m[1])
+      const key = `${specAt}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      specs.push({ spec: m[1], line: lineOf(code, specAt) })
+    }
+  }
+  const nonLiteral = []
+  // 字符串内容抹成空格后再找（避免把文案里的 "import (merge" 当成动态 import）；引号保留，字面量说明符仍可识别
+  for (const m of maskStrings(code).matchAll(/\b(import|require)\s*\(\s*(?!['"][^'"]*['"]\s*\))/g)) {
+    nonLiteral.push({ spec: `${m[1]}(<non-literal>)`, line: lineOf(code, m.index) })
+  }
+  // 全局 API 扫描：抹掉 ' " 字符串内容（文案里的 window. 不算），保留模板字符串（${window.x} 仍会被扫到）
+  return { specs, code: maskStrings(code, '"\''), exempt, nonLiteral }
+}
+
+// ───────────────────────── 仓库扫描 ─────────────────────────
+class ToolFault extends Error {}
+
+const toPosix = (p) => p.split(path.sep).join('/')
+
+const walk = (dir, out = []) => {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name)
+    if (entry.isDirectory()) walk(full, out)
+    else if (/\.(ts|tsx)$/.test(entry.name) && !entry.name.endsWith('.d.ts')) out.push(full)
+  }
+  return out
+}
+
+const isFile = (p) => { try { return fs.statSync(p).isFile() } catch { return false } }
+
+/** 相对说明符 → 磁盘上存在的文件绝对路径；找不到返回 null */
+const resolveRelative = (fromAbs, spec) => {
+  const base = path.resolve(path.dirname(fromAbs), spec)
+  const stem = base.replace(/\.(js|jsx|mjs)$/, '')
+  const candidates = [`${stem}.ts`, `${stem}.tsx`, base, `${base}.ts`, `${base}.tsx`, path.join(base, 'index.ts'), path.join(base, 'index.tsx')]
+  return candidates.find(isFile) ?? null
+}
+
+export const scan = (root) => {
+  const srcAbs = path.join(root, CONFIG.srcDir)
+  if (!fs.existsSync(srcAbs)) throw new ToolFault(`扫描根缺少 ${CONFIG.srcDir}/：${root}`)
+  const rel = (abs) => toPosix(path.relative(root, abs))
+  const files = new Map() // rel -> { abs, parsed, deps:[{spec,line,target|null,external}] }
+  for (const abs of walk(srcAbs)) {
+    let text
+    try { text = fs.readFileSync(abs, 'utf8') } catch (e) { throw new ToolFault(`读不到 ${rel(abs)}：${e.message}`) }
+    files.set(rel(abs), { abs, parsed: parseSource(text), deps: [] })
+  }
+  for (const [file, info] of files) {
+    for (const { spec, line } of info.parsed.specs) {
+      if (!spec.startsWith('.')) { info.deps.push({ spec, line, target: null, external: true }); continue }
+      const abs = resolveRelative(info.abs, spec)
+      if (!abs) throw new ToolFault(`${file}:${line} 相对 import 解析不到：${spec}（守卫会漏扫，按故障处理）`)
+      info.deps.push({ spec, line, target: rel(abs), external: false })
+    }
+  }
+  return { root, files }
+}
+
+const underDir = (file, dir) => file.startsWith(dir.endsWith('/') ? dir : `${dir}/`)
+const pureSegments = (file) => file.split('/').slice(0, -1).some((seg) => CONFIG.pureDirNames.includes(seg))
+const contractsDirOf = (file) => {
+  const parts = file.split('/').slice(0, -1)
+  const at = parts.lastIndexOf(CONFIG.contractsDirName)
+  return at === -1 ? null : `${parts.slice(0, at + 1).join('/')}/`
+}
+
+// ───────────────────────── 规则实现 ─────────────────────────
+const v = (rule, file, line, detail, msg) => ({ rule, file, line, detail, msg })
+
+const specHit = (dep, targets) => {
+  for (const [name, test] of CONFIG.forbiddenSpecifier) if (test(dep.spec)) return name
+  if (dep.target && targets.some((t) => underDir(dep.target, t) || dep.target === t)) return `layer:${dep.target}`
+  return null
+}
+
+const globalHits = (code) => {
+  const hits = []
+  code.split('\n').forEach((text, i) => {
+    for (const [name, re] of CONFIG.forbiddenGlobals) if (re.test(text)) hits.push({ name, line: i + 1 })
+  })
+  return hits
+}
+
+const pureRules = (files) => {
+  const out = []
+  const pure = [...files.keys()].filter(pureSegments)
+  const checkFile = (file, closureRule, via) => {
+    const info = files.get(file)
+    const tag = via ? `（经 ${via} 传递引入）` : ''
+    for (const dep of info.deps) {
+      const hit = specHit(dep, CONFIG.pureForbiddenTargets)
+      if (hit) out.push(v(closureRule ?? 'ARCH-PURE-IMPORT', file, dep.line, dep.spec, `import '${dep.spec}' 命中 ${hit}${tag}`))
+    }
+    for (const g of globalHits(info.parsed.code)) {
+      out.push(v(closureRule ?? 'ARCH-PURE-GLOBAL', file, g.line, g.name, `使用全局 ${g.name}${tag}`))
+    }
+  }
+  for (const file of pure) checkFile(file, null, '')
+  const seen = new Set(pure)
+  const queue = pure.map((f) => [f, f])
+  while (queue.length > 0) {
+    const [file, origin] = queue.shift()
+    for (const dep of files.get(file).deps) {
+      if (!dep.target || !files.has(dep.target) || seen.has(dep.target)) continue
+      seen.add(dep.target)
+      checkFile(dep.target, 'ARCH-PURE-CLOSURE', origin)
+      queue.push([dep.target, origin])
+    }
+  }
+  return { out, pureCount: pure.length, closureCount: seen.size }
+}
+
+/** Tarjan：返回环（强连通分量，含自环） */
+export const findCycles = (graph) => {
+  let idx = 0
+  const stack = []
+  const on = new Set()
+  const ix = new Map()
+  const low = new Map()
+  const sccs = []
+  const visit = (node) => {
+    ix.set(node, idx); low.set(node, idx); idx += 1
+    stack.push(node); on.add(node)
+    for (const next of graph.get(node) ?? []) {
+      if (!ix.has(next)) { visit(next); low.set(node, Math.min(low.get(node), low.get(next))) }
+      else if (on.has(next)) low.set(node, Math.min(low.get(node), ix.get(next)))
+    }
+    if (low.get(node) === ix.get(node)) {
+      const comp = []
+      let w
+      do { w = stack.pop(); on.delete(w); comp.push(w) } while (w !== node)
+      if (comp.length > 1 || (graph.get(node) ?? new Set()).has(node)) sccs.push(comp)
+    }
+  }
+  for (const node of graph.keys()) if (!ix.has(node)) visit(node)
+  return sccs
+}
+
+const cycleRule = (files) => {
+  const graph = new Map([...files].map(([f, info]) => [f, new Set(info.deps.filter((d) => d.target && files.has(d.target)).map((d) => d.target))]))
+  const out = []
+  for (const comp of findCycles(graph)) {
+    const members = new Set(comp)
+    for (const file of comp.sort()) {
+      for (const dep of files.get(file).deps) {
+        if (dep.target && members.has(dep.target)) out.push(v('ARCH-CYCLE', file, dep.line, dep.target, `循环依赖：${file} -> ${dep.target}（环内 ${comp.length} 个文件）`))
+      }
+    }
+  }
+  return out
+}
+
+const layerRules = (files) => {
+  const out = []
+  let contractsCount = 0
+  for (const [file, info] of files) {
+    for (const nl of info.parsed.nonLiteral) out.push(v('ARCH-DYNAMIC', file, nl.line, nl.spec, `${nl.spec}：说明符不是字面量，静态扫描会被绕过`))
+    const cdir = contractsDirOf(file)
+    if (cdir) {
+      contractsCount += 1
+      for (const dep of info.deps) {
+        if (dep.external) {
+          const hit = CONFIG.forbiddenSpecifier.find(([, test]) => test(dep.spec))
+          if (hit) out.push(v('ARCH-CONTRACTS-INBOUND', file, dep.line, dep.spec, `contracts 不得依赖平台/框架库 '${dep.spec}'`))
+        } else if (!underDir(dep.target, cdir)) {
+          out.push(v('ARCH-CONTRACTS-INBOUND', file, dep.line, dep.target, `contracts 反向依赖上层/其他模块：${dep.target}`))
+        }
+      }
+    }
+    if (underDir(file, CONFIG.servicesDir)) {
+      for (const dep of info.deps) {
+        if (dep.target && CONFIG.uiLayerForServicesForbidden.some((p) => dep.target.startsWith(p))) {
+          out.push(v('ARCH-SVC-NO-UI', file, dep.line, dep.target, `services 依赖表现层/装配层：${dep.target}`))
+        }
+      }
+    }
+    if (CONFIG.uiDirs.some((d) => underDir(file, d))) {
+      for (const dep of info.deps) {
+        const ext = dep.external ? CONFIG.uiForbiddenExternal.find(([, test]) => test(dep.spec)) : null
+        if (ext) out.push(v('ARCH-UI-NO-INFRA', file, dep.line, dep.spec, `UI 层直接依赖 ${dep.spec}`))
+        else if (dep.target && CONFIG.uiForbiddenTargets.includes(dep.target)) {
+          out.push(v('ARCH-UI-NO-INFRA', file, dep.line, dep.target, `UI 层直接依赖基础设施 ${dep.target}（应经用例/ViewModel）`))
+        }
+      }
+    }
+  }
+  return { out, contractsCount }
+}
+
+// ───────────────────────── allowlist 应用 ─────────────────────────
+export const applyAllowlist = (violations, allowlist, caps) => {
+  const gov = []
+  const used = new Set()
+  const keyOf = (e) => `${e.rule}\u0000${e.file}\u0000${e.detail}`
+  const entryKeys = new Set()
+  const perRule = {}
+  allowlist.forEach((e, i) => {
+    const where = `allowlist[${i}] ${e.rule} ${e.file}`
+    if (!e.reason || String(e.reason).trim().length < 4) gov.push(v('ARCH-ALLOWLIST', 'scripts/check-architecture.mjs', 0, where, `${where} 缺少理由`))
+    if (!e.file || /[*?]/.test(e.file) || !e.detail) gov.push(v('ARCH-ALLOWLIST', 'scripts/check-architecture.mjs', 0, where, `${where} 必须精确到文件与 detail，禁止通配`))
+    if (entryKeys.has(keyOf(e))) gov.push(v('ARCH-ALLOWLIST', 'scripts/check-architecture.mjs', 0, where, `${where} 重复条目`))
+    entryKeys.add(keyOf(e))
+    perRule[e.rule] = (perRule[e.rule] ?? 0) + 1
+  })
+  for (const [rule, n] of Object.entries(perRule)) {
+    const cap = caps[rule] ?? 0
+    if (n > cap) gov.push(v('ARCH-ALLOWLIST', 'scripts/check-architecture.mjs', 0, rule, `${rule} allowlist 条目 ${n} 超过上限 ${cap}（只能减不能增）`))
+  }
+  const remaining = violations.filter((x) => {
+    const key = keyOf(x)
+    if (entryKeys.has(key)) { used.add(key); return false }
+    return true
+  })
+  for (const e of allowlist) {
+    if (!used.has(keyOf(e))) gov.push(v('ARCH-ALLOWLIST', 'scripts/check-architecture.mjs', 0, e.file, `过期条目（已无对应违规，请删除并下调上限）：${e.rule} ${e.file} ${e.detail}`))
+  }
+  return { remaining, gov, allowed: violations.length - remaining.length, perRule }
+}
+
+// ───────────────────────── 主流程 ─────────────────────────
+export const runCheck = (root, allowlist = ALLOWLIST, caps = ALLOW_MAX) => {
+  const { files } = scan(root)
+  const pure = pureRules(files)
+  if (pure.pureCount < CONFIG.minPureFiles) throw new ToolFault(`pure/kernel 目录下只有 ${pure.pureCount} 个文件（< ${CONFIG.minPureFiles}）：扫描范围异常，守卫可能在空转`)
+  const layer = layerRules(files)
+  if (layer.contractsCount < CONFIG.minContractsFiles) throw new ToolFault(`contracts/ 目录下只有 ${layer.contractsCount} 个文件（< ${CONFIG.minContractsFiles}）：扫描范围异常`)
+  const all = [...pure.out, ...cycleRule(files), ...layer.out]
+  const applied = applyAllowlist(all, allowlist, caps)
+  const violations = [...applied.remaining, ...applied.gov]
+  const exempt = [...files.values()].reduce((n, f) => n + (pureSegments(toPosix(path.relative(root, f.abs))) ? f.parsed.exempt : 0), 0)
+  return { violations, stats: { files: files.size, pure: pure.pureCount, closure: pure.closureCount, contracts: layer.contractsCount, allowed: applied.allowed, perRule: applied.perRule, i18nTypeExempt: exempt, totalRaw: all.length } }
+}
+
+export const main = (args = process.argv.slice(2), io = { out: console.log, err: console.error }) => {
+  const at = args.indexOf('--root')
+  const root = path.resolve(at === -1 ? path.join(path.dirname(fileURLToPath(import.meta.url)), '..') : (args[at + 1] ?? ''))
+  // 内置 allowlist 只属于本仓库；--root 指向别的树时默认用空 allowlist（测试用），或用 --allowlist <json {entries,caps}> 显式给
+  const alAt = args.indexOf('--allowlist')
+  let allowlist = ALLOWLIST
+  let caps = ALLOW_MAX
+  if (alAt !== -1) {
+    const given = JSON.parse(fs.readFileSync(path.resolve(args[alAt + 1] ?? ''), 'utf8'))
+    allowlist = given.entries ?? []
+    caps = given.caps ?? {}
+  } else if (at !== -1) {
+    allowlist = []
+    caps = {}
+  }
+  let result
+  try {
+    result = runCheck(root, allowlist, caps)
+  } catch (error) {
+    if (error instanceof ToolFault) { io.err(`check:architecture 工具故障（exit 2）：${error.message}`); return 2 }
+    throw error
+  }
+  const { violations, stats } = result
+  for (const x of violations.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)) io.err(`${x.file}:${x.line}  ${x.rule}  ${x.msg}`)
+  if (!args.includes('--no-stats')) {
+    io.out(`check:architecture 规则 ${RULES.length} 条；扫描 ${stats.files} 个 src 文件（pure/kernel ${stats.pure}，闭包 ${stats.closure}，contracts ${stats.contracts}）`)
+    io.out(`  i18n 类型导入豁免 ${stats.i18nTypeExempt} 条；allowlist 放行 ${stats.allowed} 处，条目：${JSON.stringify(stats.perRule)}，上限：${JSON.stringify(ALLOW_MAX)}`)
+  }
+  if (violations.length > 0) { io.err(`check:architecture FAIL：${violations.length} 处违规（exit 1）`); return 1 }
+  if (!args.includes('--no-stats')) io.out('check:architecture PASS')
+  return 0
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try { process.exitCode = main() } catch (error) { console.error(`check:architecture 工具故障（exit 2）：${error.stack ?? error}`); process.exitCode = 2 }
+}
