@@ -1,0 +1,15 @@
+# pnpm workspace（W10-08）
+#
+# 只声明两个**新增**的产物根：apps/*（Expo + RN 应用）与 packages/*（跨端共享包）。
+#
+# 刻意**不**把根目录 `src/` 写成 workspace 包：根 `package.json` 是现有 Capacitor 8 网页壳的
+# 真源（`name: deepseek-app`），它的依赖、锁文件与 CI 门禁（tsc / oxlint src / 六个 check 脚本）
+# 全部按「单个包」口径跑的。把 `src/` 变成 workspace 包会让根依赖的解析从「根 node_modules」
+# 变成「workspace 链接」，本轮（W10-08）不承担那次迁移的风险。
+#
+# 装包由 Lead 统一执行（本 WP 明令禁止 pnpm/npm install）：
+#   pnpm install --frozen-lockfile=false
+# 见 W10-08-REPORT.md 的「Lead 装包时需要执行的命令与顺序」一节。
+packages:
+  - 'apps/*'
+  - 'packages/*'

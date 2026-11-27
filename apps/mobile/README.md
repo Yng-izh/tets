@@ -96,12 +96,83 @@ await root.dispose()                        // 关掉 source / target 句柄
 - P4 需要把这些临时 deep import 收敛成 `packages/contracts` / `packages/features`（03 §2.1），
   届时 `composeRoot` 的签名不变、只换 import 路径。
 
-## 依赖声明（未安装）
+## 依赖矩阵（W10-08 锁定；**候选基线，待真机验证**）
 
-`package.json` 里的依赖**只是声明**。带 `*` 的版本号是刻意的：本机没安装，写不出可信的精确版本，
-编一个精确版本比写 `*` 更危险。P1 锁定 Expo SDK 后用 `npx expo install <pkg>` 统一改写并锁 lockfile。
-`expo ~58.0.0` / `react-native 0.88.0` / `react 19.3.0` 取自 04 §3 的**候选**基线，
-**不是已验证事实**（规范原文要求 P1 重新核对官方兼容表）。
+> 状态标记：**NOT_RUN**。下表是**写下来的一组互相兼容的版本**，不是「已验证可用」。
+> 本轮禁止装包（`pnpm install` / `npm install` 属 Lead 的协调步），所以
+> 「装得上、装完能构建、能上真机」三件事一件都没发生。
+
+### 选哪个 SDK 大版本：Expo SDK 58
+
+| 依据 | 内容 |
+|---|---|
+| 本机 registry 实测 | `https://registry.npmjs.org/expo` 的 `dist-tags`：`latest = 58.1.0`，同时存在 `sdk-52…sdk-57` 全部 tag |
+| 官方兼容表口径 | `https://exp.host/--/api/v2/versions` → `sdkVersions['58.0.0']`：`facebookReactVersion = 19.3.0`、`facebookReactNativeVersion = 0.88.1`、`expoReactNativeTag = sdk-58` |
+| 逐包版本口径 | `expo@58.1.0` 包内自带的 `bundledNativeModules.json`（`npx expo install` 的唯一真源，124 个条目） |
+| 为什么不是 57 或更旧 | 仓库既有的 `app.config.ts` 已开 `newArchEnabled: true`、04 §3 的候选基线也写 58 系；SDK 58 是 New Architecture + Hermes 默认的一组，且它要求的 JDK 21 / Gradle 8.x 与本机 `D:/android-tools` 那套对得上。降到 57 要改别人的文件，收益只是「版本更老」 |
+
+### 锁定的版本（`apps/mobile/package.json`）
+
+| 包 | 版本 | 来源 |
+|---|---|---|
+| `expo` | `~58.1.0` | registry `latest` |
+| `react` | `19.3.0` | `sdkVersions['58.0.0'].facebookReactVersion` |
+| `react-native` | `0.88.1` | `sdkVersions['58.0.0'].facebookReactNativeVersion` |
+| `expo-router` | `~58.0.33` | bundledNativeModules |
+| `expo-sqlite` | `~58.0.18` | bundledNativeModules |
+| `expo-secure-store` | `~58.0.3` | bundledNativeModules |
+| `expo-file-system` | `~58.0.15` | bundledNativeModules |
+| `expo-constants` | `~58.0.16` | bundledNativeModules（expo-router 的 peer） |
+| `expo-linking` | `~58.0.17` | bundledNativeModules（expo-router 的 peer） |
+| `expo-status-bar` | `~58.0.5` | bundledNativeModules |
+| `expo-document-picker` | `~58.0.5` | bundledNativeModules |
+| `expo-sharing` | `~58.0.24` | bundledNativeModules |
+| `expo-speech` | `~58.0.4` | bundledNativeModules |
+| `expo-dev-client` | `~58.0.22` | bundledNativeModules（`npm start` 用的是 `--dev-client`，缺它这条脚本跑不起来） |
+| `@shopify/flash-list` | `~2.3.2` | bundledNativeModules |
+| `react-native-reanimated` | `4.7.1` | bundledNativeModules（该表里 Reanimated 是**精确值**，不是 `~`） |
+| `react-native-worklets` | `0.13.0` | bundledNativeModules（Reanimated 4 的必需依赖，缺它编译期就报错） |
+| `react-native-safe-area-context` | `~5.11.1` | bundledNativeModules |
+| `react-native-screens` | `~4.30.1` | bundledNativeModules |
+| `@tanstack/react-query` | `^5.108.4` | registry `latest`（**不归 Expo 管**：纯 JS，无原生代码） |
+| `zustand` | `^5.1.0` | registry `latest`（同上；根包 `deepseek-app` 用的是 4.4.7，两个 workspace 各自解析、互不影响） |
+| `@expo/config-plugins` | `~58.0.14` | `expo@58.1.0` 的 dependencies |
+| `@types/react` | `~19.3.0` | `sdkVersions['58.0.0'].relatedPackages` |
+| `typescript` | `~6.0.3` | `sdkVersions['58.0.0'].relatedPackages` |
+
+三条「为什么这么写」：
+
+1. **Expo 管的包一律照抄 `bundledNativeModules.json`，不自创范围。** 那张表就是
+   `npx expo install` 会写下的答案；自己写 `^` 或凭印象写小版本，装完 `expo-doctor` 会报
+   「expected X, found Y」，而且原生模块之间的 ABI 可能已经错位。
+2. **不归 Expo 管的包（react-query / zustand）才用 `^`。** 它们没有原生部分，
+   版本漂移的代价是 JS 语义差异，不是编译不过。
+3. **`react-native-worklets` 必须显式写。** Reanimated 4 起它被拆成独立原生包，
+   漏掉它的报错出现在 CMake 阶段，不指名道姓。
+
+### 装完怎么复核（Lead 装包后跑这三条）
+
+```bash
+# 1. 版本一致性与原生模块兼容（会联网查 Expo 的兼容表）
+npx --filter @jingluo/mobile expo install --check
+# 2. 与本机环境（JDK 21 / SDK / Gradle）的桥接是否成立
+node scripts/android-env.mjs --json
+# 3. 装配层类型（不依赖 RN 类型，装不装包都能跑）
+npx tsc -p apps/mobile/tsconfig.json --noEmit
+```
+
+Hermes 与 New Architecture：RN 0.88 默认引擎即 Hermes、`app.config.ts` 已写 `newArchEnabled: true`，
+本矩阵**不额外声明** `jsEngine` —— 显式再写一遍只会在升级 SDK 时留下一条要人肉同步的配置。
+
+### 已知未验证的边界（装包/构建阶段必须重新确认）
+
+- `D:/android-sdk/build-tools` 只有 `35.0.0` / `36.0.0`：RN 0.88 + AGP 要求的 compileSdk / buildToolsVersion
+  **本轮未核对**（要看 `expo prebuild` 生成出来的 `android/build.gradle`）。
+- 本机 Gradle 发行版是 `8.14.3`，而 `expo prebuild` 生成的是 wrapper —— 两者谁生效取决于调用方式，
+  本轮**没有跑过任何 Gradle 任务**。
+- 仓库路径含中文（`05-工作仓库`）：构建必须带 `-Pandroid.overridePathCheck=true` 与
+  `--project-cache-dir <ASCII 目录>`，`scripts/android-env.mjs` 的 `hints` 字段会给出具体值。
+
 
 ## 怎么复核本包
 

@@ -40,6 +40,7 @@
     "check:manifest": "node scripts/check-manifest-fixtures.mjs",
     "check:i18n": "node scripts/check-i18n.mjs",
     "gen:grapheme": "node scripts/gen-grapheme-tables.mjs",
+    "android:env": "node scripts/android-env.mjs",
     "shot:mobile": "node scripts/shot-mobile.mjs",
     "lint": "oxlint src rspack.config.ts",
     "format": "oxfmt --write .",
