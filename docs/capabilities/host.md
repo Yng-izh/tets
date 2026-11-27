@@ -4,9 +4,9 @@
 >
 > **快照基准：`acf6826`**（`origin/main` tip，2026-11-19 12:28:21 +0800）· 采集时间：2026-11-19 18:55 (+0800)
 >
-> **扫描范围**：`src/**` 的 **261** 个源文件。
+> **扫描范围**：`src/**` 的 **268** 个源文件。
 >
-> 拆分：`.ts` 162 / `.tsx` 56 / `.html` 1 = 219（P2-5 新增 `src/services/chat/pureSessions.ts` 与 `src/services/chat/sessionRepository.ts` 后 +2）。上一版写 190，是缺了 `#237`（`fetch` 通道计数、`readBytesOf`）与 `#243`（设备指纹）新增的 5 个文件。
+> 拆分：`.ts` 211 / `.tsx` 56 / `.html` 1 = 268（P3 合入后按实时复算：`src/**` 去 vendored 后的 `.ts / .tsx / .html` 全量）。上一版写 219，是 P2-3 / P2-5 / P2-7 与 P3 各分支累计新增的源文件没并进来。
 >
 > **本盘点只审计、只出单、只做工具，不修任何代码。** 每条真实漏洞都另开独立 Issue（见「真实漏洞与拆单」），修复在各自单里做，不在 #209 的 PR 里改产品代码。
 >
@@ -36,7 +36,7 @@
 
 ## 盘点表
 
-**总计 128 条命中**（`已有兜底` 73 / `无风险` 41 / `真实漏洞` 5 / `需动态验证` 9）；风险分布：高 4、中 10、低 114。
+**总计 130 条命中**（`已有兜底` 73 / `无风险` 43 / `真实漏洞` 5 / `需动态验证` 9）；风险分布：高 4、中 10、低 116。
 
 | 文件:行 | 假设内容 | 类别 | 风险(高/中/低) | 处置(已有兜底/需探测/需动态验证/拆单) |
 | --- | --- | --- | --- | --- |
@@ -219,7 +219,6 @@
 | --- | --- |
 | `navigator.share` / `canShare`（Web Share） | 未使用，分享走系统剪贴板 |
 | `Notification` | 未使用（推送走原生插件） |
-| `QuotaExceededError` | 未使用——见下：`localStorage` 写入全带 `try…catch`，但**没有一处**区分「配额满了」和「存储不可用」 |
 | `AbortSignal.timeout` / `AbortSignal.any` | 未使用，超时自己 `setTimeout` + `abort()` |
 | `TransformStream` | 未使用 |
 | `CompressionStream` | 未使用 |
@@ -230,7 +229,7 @@
 
 **本轮复算推翻了上一版的一条结论**：上一版把 `Capacitor.isPluginAvailable` 记进这张 0 命中清单，写「插件存在性没有任何正面探测」。复算现在有 **2 处命中**（`src/utils/capabilities.ts:218` 的 `typeof capacitor.isPluginAvailable !== 'function'` 记为 `无风险`、`:223` 的调用点记为 `已有兜底`）——`#212` 统一探测口时补上的。所以它从 0 命中清单里挪走了，见「各能力命中数」表。
 
-剩下这条仍然是坏消息：`QuotaExceededError` 0 命中意味着 `localStorage` 写入虽然全带 `try…catch`，但**没有一处**区分「配额满了」和「存储不可用」，配额满时用户看到的现象与隐私模式一致。
+`QuotaExceededError` 本轮从这张清单里挪走了：复算在 `src/services/chat/protection/restoreIdb.ts:173` 有 **1 处**命中，但那是 `SnapshotQuotaError` 自己的 `this.name = 'QuotaExceededError'` 字面量，不是 DOMException 那个 API（扫描器按字面量匹配，记 `无风险`）。所以坏消息还在：`localStorage` 写入虽然全带 `try…catch`，但**没有一处**区分「配额满了」和「存储不可用」，配额满时用户看到的现象与隐私模式一致。
 
 ## 各能力命中数
 
@@ -238,7 +237,7 @@
 | --- | --- | --- | --- | --- | --- |
 | `localStorage` | 16 | 15 | 1 | 0 | 0 |
 | `AbortController` | 15 | 15 | 0 | 0 | 0 |
-| `Body.text/arrayBuffer` | 17 | 10 | 7 | 0 | 0 |
+| `Body.text/arrayBuffer` | 18 | 10 | 8 | 0 | 0 |
 | `Capacitor.isNativePlatform` | 10 | 2 | 8 | 0 | 0 |
 | `URL.createObjectURL` | 7 | 3 | 4 | 0 | 0 |
 | `URL.revokeObjectURL` | 7 | 2 | 5 | 0 | 0 |
@@ -257,12 +256,13 @@
 | `Capacitor.isPluginAvailable` | 2 | 1 | 1 | 0 | 0 |
 | `createImageBitmap` | 2 | 2 | 0 | 0 | 0 |
 | `Blob.prototype.stream` | 1 | 0 | 1 | 0 | 0 |
+| `QuotaExceededError` | 1 | 0 | 1 | 0 | 0 |
 | `FileReader` | 1 | 0 | 1 | 0 | 0 |
 | `canvas.toBlob` | 1 | 0 | 0 | 0 | 1 |
 | `canvas.toDataURL` | 1 | 0 | 1 | 0 | 0 |
 | `fetch 响应体 clone` | 1 | 0 | 0 | 1 | 0 |
 
-**总计 121 条命中**（`已有兜底` 71 / `无风险` 37 / `真实漏洞` 5 / `需动态验证` 8）；风险分布：高 4、中 9、低 108。
+**总计 130 条命中**（`已有兜底` 73 / `无风险` 43 / `真实漏洞` 5 / `需动态验证` 9）；风险分布：高 4、中 10、低 116。
 
 ## 未覆盖的边界
 
@@ -290,3 +290,5 @@
 
 - 复核（2026-11-27，P2-5 分支 `refactor/p2-5`）：新增 2 个 `.ts` 源文件（`src/services/chat/pureSessions.ts`、`src/services/chat/sessionRepository.ts`），扫描范围 217 → **219** 个源文件。两文件不触碰任何宿主能力，**命中总数仍是 123**，结论分布（已有兜底 71 / 无风险 38 / 真实漏洞 5 / 需动态验证 9）与风险分布（高 4 / 中 10 / 低 109）未变。
 - 复核（2026-11-27，C6-fix，P2 统一复审 §8-5）：扫描范围 219 → **242** 个源文件。命中总数 123 → **124**（`无风险` 38 → **39**，风险分布低 109 → **110**；`已有兜底` 71、`真实漏洞` 5、`需动态验证` 9 不变），差额是 `Body.text/arrayBuffer` 16 → **17**（新增 `src/services/chat/protection/idbBackends.ts:64` 的 `blob.arrayBuffer()`，无风险）。注意：本表 §明细里的部分 `文件:行` 已落后于代码（P2 抽离后行号位移，测试只钉统计数字不钉 host 明细行号），不在本次范围，需要时另开单按实跑命中清单重生成。
+
+- 复核（2026-11-27，P3 合入后 `integration/p3` @ `e8613657`）：按 `tests/unit/capabilities-docs-sync.test.mjs` 的口径重算（`src/**` 去 vendored，`.ts / .tsx / .html` 全量 268 个文件）：扫描范围 242 → **268**，命中总数 124 → **130**（`无风险` 39 → **43**，风险分布低 110 → **116**；`已有兜底` 73、`真实漏洞` 5、`需动态验证` 9、风险高 4 / 中 10 不变）。两处差额：`Body.text/arrayBuffer` 17 → **18**（新增 `src/services/chat/protection/restoreIdb.ts:138` 的 `arrayBuffer()`，无风险）、`QuotaExceededError` 0 → **1**（`restoreIdb.ts:173` 的 `this.name = 'QuotaExceededError'` 字面量，无风险，已从「0 命中清单」移出并记进「各能力命中数」表）。注意：§明细「盘点表」里的部分 `文件:行` 仍落后于代码（测试只钉统计数字与各能力计数，不钉明细行号），本次不动，需要时另开单按实跑命中清单重生成。
