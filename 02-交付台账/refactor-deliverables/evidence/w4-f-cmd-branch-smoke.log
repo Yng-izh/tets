@@ -1,0 +1,10 @@
+(node:51968) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+STATUS 200 {"ok":true,"url":"https://dl.example.test/apk/deepseek-chat-1.4.0.apk","latest":"1.4.0","md5":"927d17124a31fa6d49ff7e8245316fbe","sha256":"f8635b5fe74f96e7cb9860a0aa036a0c9dde6b13c76984b8b305473c94e2f4f5","artifactVariant":null,"artifactVariantSource":null}
+AAPT2_CALLS dump badging C:\Users\gzb\AppData\Local\Temp\w4f-cmd-GTWnMo\apk\.upload-50592-1795775978710.apk 
+dump xmltree C:\Users\gzb\AppData\Local\Temp\w4f-cmd-GTWnMo\apk\.upload-50592-1795775978710.apk --file AndroidManifest.xml
+APK_DIR [ 'deepseek-chat-1.4.0.apk' ]
+LOGS 2026-11-27T10:39:38.773Z [dl-release] event=variant_resolved ip="127.0.0.1" variant="unknown" source="-" marker="marker_absent" sha256="f8635b5fe74f96e7cb9860a0aa036a0c9dde6b13c76984b8b305473c94e2f4f5"
+2026-11-27T10:39:38.775Z [dl-release] event=dir_fsync_unavailable dir="C:\Users\gzb\AppData\Local\Temp\w4f-cmd-GTWnMo\apk" error="EPERM: operation not permitted, fsync" ip="127.0.0.1"
+2026-11-27T10:39:38.780Z [dl-release] event=dir_fsync_unavailable dir="C:\Users\gzb\AppData\Local\Temp\w4f-cmd-GTWnMo" error="EPERM: operation not permitted, fsync"
+2026-11-27T10:39:38.780Z [dl-release] event=release_ok ip="127.0.0.1" version="1.4.0" versionCode="18" size="688" md5="927d17124a31fa6d49ff7e8245316fbe" buildType="stable" overwrite="false"

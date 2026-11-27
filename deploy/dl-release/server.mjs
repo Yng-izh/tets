@@ -261,11 +261,41 @@ function readBody(req) {
   });
 }
 
+// ---------------------------------------------------------------- aapt2 执行层
+// 「怎么把这个可执行文件跑起来」只在这一层决定；调用语义（参数、超时、输出解析）到处都一样。
+// 生产环境 AAPT2 是原生二进制（Linux ELF，直接 execFile），但同一层必须也能跑脚本形态：
+//   · .mjs / .js —— node 不认 shebang、也不看可执行位，直接 execFile 只会 ENOENT：
+//     必须用 process.execPath 前缀（测试替身、本地自造 aapt2 都走这条）；
+//   · win32 上的 .cmd / .bat —— Node 自 CVE-2024-27980 起禁止 execFile 直接起批处理，
+//     必须显式 shell: true；而 shell 模式只把命令与参数用空格拼起来，路径带空格要自己加引号。
+function quoteForWindowsShell(value) {
+  return /\s/.test(value) ? `"${value}"` : value;
+}
+
+function aapt2SpawnPlan(args) {
+  const ext = path.extname(AAPT2).toLowerCase();
+  if (ext === '.mjs' || ext === '.js') {
+    return { command: process.execPath, args: [AAPT2, ...args], options: {} };
+  }
+  if (process.platform === 'win32' && (ext === '.cmd' || ext === '.bat')) {
+    return {
+      command: quoteForWindowsShell(AAPT2),
+      args: args.map(quoteForWindowsShell),
+      options: { shell: true },
+    };
+  }
+  return { command: AAPT2, args, options: {} };
+}
+
+function execAapt2(args, options, callback) {
+  const plan = aapt2SpawnPlan(args);
+  execFile(plan.command, plan.args, { ...options, ...plan.options }, callback);
+}
+
 // ---------------------------------------------------------------- APK 解析
 function aapt2Badging(file) {
   return new Promise((resolve, reject) => {
-    execFile(
-      AAPT2,
+    execAapt2(
       ['dump', 'badging', file],
       { timeout: AAPT2_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 },
       (err, stdout) => {
@@ -286,8 +316,7 @@ function aapt2Badging(file) {
 // 已实测；必须用 xmltree）。
 function aapt2VariantMarker(file) {
   return new Promise((resolve) => {
-    execFile(
-      AAPT2,
+    execAapt2(
       ['dump', 'xmltree', file, '--file', 'AndroidManifest.xml'],
       { timeout: AAPT2_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 },
       (err, stdout) => {
@@ -361,6 +390,19 @@ function shanghaiIso(d = new Date()) {
 }
 
 // 原子写：同目录临时文件 → fsync → rename → fsync 目录
+// 目录 fsync 是「rename 的元数据也落盘」（崩溃后不留半状态），只有 POSIX 给得起：
+// Windows 上打开目录句柄可以、fsync 它必然 EPERM（实测），而生产机是 Linux。
+// 所以只在 win32 上把它降级成一条日志 —— 其余平台仍然 fail-closed，语义不变。
+async function fsyncDir(dir, ctx = {}) {
+  try {
+    const dh = await fsp.open(dir, 'r');
+    try { await dh.sync(); } finally { await dh.close(); }
+  } catch (e) {
+    if (process.platform !== 'win32') { throw e; }
+    log('dir_fsync_unavailable', { dir, error: e.message, ...ctx });
+  }
+}
+
 async function writeJsonAtomic(targetPath, obj) {
   const dir = path.dirname(targetPath);
   const tmp = path.join(dir, `.${path.basename(targetPath)}.tmp-${process.pid}-${Date.now()}`);
@@ -372,8 +414,7 @@ async function writeJsonAtomic(targetPath, obj) {
     await fh.close();
   }
   await fsp.rename(tmp, targetPath);
-  const dh = await fsp.open(dir, 'r');
-  try { await dh.sync(); } finally { await dh.close(); }
+  await fsyncDir(dir);
 }
 
 // ---------------------------------------------------------------- 主流程
@@ -606,8 +647,7 @@ async function handleRelease(req, res, ip) {
   // (10) 原子落盘 APK → 目标文件名由服务端解析出的 versionName 决定
   try {
     await fsp.rename(staging, finalPath);
-    const dh = await fsp.open(APK_DIR, 'r');
-    try { await dh.sync(); } finally { await dh.close(); }
+    await fsyncDir(APK_DIR, { ip });   // 目录 fsync：POSIX 才有，见 fsyncDir 的注释
   } catch (e) {
     await fsp.rm(staging, { force: true });
     log('reject_io', { ip, error: e.message });

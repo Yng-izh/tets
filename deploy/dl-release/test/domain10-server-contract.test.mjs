@@ -115,22 +115,24 @@ const startServer = async ({
   const variantsFile = path.join(work, 'artifact-variants.json')
   fs.writeFileSync(variantsFile, `${JSON.stringify({ apks: allowlist }, null, 2)}\n`)
 
-  // 假 aapt2：badging / xmltree 从文本回放；每次调用记一行（用来断言「不该解析的时候没解析」）
+  // 假 aapt2：badging / xmltree 从文本回放；每次调用记一行（用来断言「不该解析的时候没解析」）。
+  // **必须是 .mjs + node 跑**：`#!/bin/sh` 的可执行脚本在 Windows 上跑不起来（没有 sh、也不认
+  // shebang），而 Node 自 CVE-2024-27980 起也不允许 execFile 直接起 .cmd/.bat。
+  // server.mjs 的 aapt2 执行层对 .mjs 用 process.execPath 前缀，两边一起才跨平台。
   const stubLog = path.join(work, 'aapt2-calls.log')
   const badgingFile = path.join(work, 'badging.txt')
   const xmltreeFile = path.join(work, 'xmltree.txt')
   fs.writeFileSync(badgingFile, badging)
   fs.writeFileSync(xmltreeFile, xmltree)
-  const stub = path.join(work, 'aapt2')
+  const stub = path.join(work, 'aapt2.mjs')
   fs.writeFileSync(
     stub,
-    `#!/bin/sh
-echo "$*" >> "${stubLog}"
-if [ "$1" = "dump" ] && [ "$2" = "badging" ]; then cat "${badgingFile}"; fi
-if [ "$1" = "dump" ] && [ "$2" = "xmltree" ]; then cat "${xmltreeFile}"; fi
-exit 0
+    `import fs from 'node:fs'
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(stubLog)}, args.join(' ') + '\\n')
+if (args[0] === 'dump' && args[1] === 'badging') fs.writeFileSync(1, fs.readFileSync(${JSON.stringify(badgingFile)}))
+if (args[0] === 'dump' && args[1] === 'xmltree') fs.writeFileSync(1, fs.readFileSync(${JSON.stringify(xmltreeFile)}))
 `,
-    { mode: 0o755 },
   )
 
   const port = await freePort()
