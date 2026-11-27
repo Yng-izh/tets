@@ -202,6 +202,7 @@
           "tests/unit/domain05-*.test.mjs",
           "tests/unit/import-*.test.mjs",
           "tests/unit/archive-fixture-roundtrip.test.mjs",
+          "tests/unit/p3g-*.test.mjs",
           "tests/unit/url-import-*.test.mjs",
           "tests/unit/export-text-bridge.test.mjs",
           "tests/unit/log-313-attachment-import.test.mjs",
