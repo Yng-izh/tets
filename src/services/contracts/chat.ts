@@ -45,6 +45,20 @@ export type KeyFailure = {
   /** Key 尾 4 位（脱敏展示用）；拿不到 / 太短时为空串 —— 界面据此决定要不要显示 */
   tail: string
 }
+
+/**
+ * 归档里当前版本不认识的内容（06 卷 4.3.2 / E10「不静默丢失」）：一律用
+ * `Record<string, unknown>` 原样搬运，而且**不新增具名导出** —— 本文件的导出清单被
+ * `tests/unit/p2-contracts-no-platform.test.mjs` 逐字钉住（「搬迁前的每个导出名都在，且不多不少」），
+ * 新增具名别名会打破那道门禁，而按名引用对搬运没有帮助。
+ *
+ * 这些旁路槽不参与渲染、不参与上下文构建，只是把未知内容隔离开搬运，避免为了兼容未来版本
+ * 而把未知字段摊平进正式字段（那会把来源、密钥之类的数据冒充成已知含义）。
+ */
+type ArchiveExtras = Record<string, unknown>
+
+type ArchiveCarrier = { archiveExtras?: ArchiveExtras }
+
 /**
  * 消息附件。id 是本地标识（IndexedDB files 表的主键，原件按它存储，所有引用同一 id 的消息共用一份），
  * 导入的附件沿用导出产物里的文件 ID；本地没有原件的附件只展示文件名，不进入请求。
@@ -59,6 +73,11 @@ export type FileAttachment = {
   isImage: boolean
   /** 具体 MIME；导入时没有原件或无法识别的为空字符串，不影响图片身份。 */
   mimeType: string
+  /**
+   * 归档附件条目上当前版本不认识的字段（`kind`、`sample_rate` 这类）。
+   * 只在归档往返里出现：导入时原样收下，导出时原样写回，不参与展示与请求。
+   */
+  archiveExtras?: ArchiveExtras
 }
 
 /** 本地消息的分支关系；字段缺省时按线性消息列表处理。 */
@@ -74,6 +93,14 @@ export type UserMessage = MessageBranch & {
   content: string
   files: FileAttachment[]
   createdAt: number
+  /** 归档消息对象上当前版本不认识的字段：原样保留、原样写回，不参与展示。 */
+  archiveExtras?: ArchiveExtras
+  /**
+   * 用户提问消息里**片段对象本身**携带的未知字段，按片段 type 归类。
+   * 一条提问最多一个 REQUEST、一个 FILE 片段，所以按 type 就能原样写回；不按数组存，
+   * 是因为同一消息的多个 REQUEST 片段本来就会被合并成一条正文，位置没有稳定落点。
+   */
+  archiveFragmentExtras?: Record<string, ArchiveExtras>
 }
 
 /** 思考块：thinking_delta 累积，签名随 signature_delta 到达；历史轮次的思考服务端会丢弃，不回传 */
@@ -87,6 +114,8 @@ export type ThinkingPart = {
   endedAt?: number
   /** 仅有耗时、没有事件时间时保存秒数。 */
   elapsedSeconds?: number
+  /** 归档片段上当前版本不认识的字段：原样写回。 */
+  archiveExtras?: ArchiveExtras
 }
 
 /** 文本块：text_delta 累积，citations_delta 追加引用 */
@@ -96,10 +125,22 @@ export type TextPart = {
   citations?: TextCitation[]
   /** 服务端提示文案，仅用于展示，不作为模型回答参与上下文或续写。 */
   isTemplate?: boolean
+  /** 归档片段上当前版本不认识的字段：原样写回。 */
+  archiveExtras?: ArchiveExtras
 }
 
-/** 服务端工具调用与结果块按协议原样保存；历史请求只回传 read_link 调用与结果 */
-export type ReplyBlock = ThinkingPart | TextPart | ServerToolBlock
+/**
+ * 服务端工具调用与结果块按协议原样保存；历史请求只回传 read_link 调用与结果。
+ * 每个块都可以挂 `archiveExtras`（归档片段上的未知字段），导出时原样写回片段对象。
+ */
+export type ReplyBlock = (
+  | ThinkingPart
+  | TextPart
+  | ServerToolBlock
+  // 归档里当前版本不认识的片段：`payload` 就是归档里那个片段对象，位置留住，
+  // 展示、复制与上下文构建都跳过它（见 06 卷 4.3.2「未知块不得因不支持呈现而丢失」）。
+  | { type: 'opaque'; payload: Record<string, unknown> }
+) & ArchiveCarrier
 
 /**
  * pending：已发出请求，还没收到事件；streaming：正在接收；
@@ -161,6 +202,8 @@ export type AssistantMessage = MessageBranch & {
     /** 仅 upload：重新上传是否可能成功（网络、限流、服务端繁忙）；过大、格式不支持为 false */
     retryable?: boolean
   }
+  /** 归档消息对象上当前版本不认识的字段：原样保留、原样写回，不参与展示与请求。 */
+  archiveExtras?: ArchiveExtras
 }
 
 export type Message = UserMessage | AssistantMessage
@@ -176,6 +219,11 @@ export type Session = {
   rootMessageId?: string | null
   /** 时间戳表示置顶顺序；缺省表示未置顶。 */
   pinnedAt?: number
+  /**
+   * 归档会话对象上当前版本不认识的字段。导入时原样收下，导出时原样写回；
+   * 只跟着备份走，不参与展示，也不进请求。
+   */
+  archiveExtras?: ArchiveExtras
 }
 
 /** 会话列表元数据；消息只在打开会话时加载。 */
