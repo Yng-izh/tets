@@ -33,10 +33,16 @@ export async function resolve(specifier, context, next) {
   return next(specifier, context)
 }\`))
 `
+// 外层若是 node --test / test-fast 起的，会带 NODE_TEST_CONTEXT，子进程会改用序列化输出而不是 TAP 文本。
+const cleanEnv = () => {
+  const env = { ...process.env }
+  delete env.NODE_TEST_CONTEXT
+  return env
+}
 const run = (file, block) => spawnSync(
   process.execPath,
   [...(block ? ['--import', `data:text/javascript,${encodeURIComponent(BLOCK)}`] : []), '--import', './tests/helpers/injected.mjs', `tests/unit/${file}.test.mjs`],
-  { cwd: new URL('.', ROOT), encoding: 'utf8', timeout: 120_000 },
+  { cwd: new URL('.', ROOT), encoding: 'utf8', timeout: 120_000, env: cleanEnv() },
 )
 
 for (const name of IDB_TESTS) {

@@ -46,6 +46,21 @@ const checkShape = (m: SnapshotManifest): string | null => {
     const n = (m.recordCounts as Record<string, unknown>)[key]
     if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) {return `recordCounts.${key} invalid`}
   }
+  const mf = (m.recordCounts as Record<string, unknown>).missingFiles
+  if (mf !== undefined && (typeof mf !== 'number' || !Number.isInteger(mf) || mf < 0)) {
+    return 'recordCounts.missingFiles invalid'
+  }
+  if (m.missingObjects !== undefined) {
+    if (!Array.isArray(m.missingObjects)) {return 'missingObjects not an array'}
+    for (const [i, e] of (m.missingObjects as unknown[]).entries()) {
+      const entry = e as { id?: unknown; referencedBy?: unknown } | null
+      if (typeof entry !== 'object' || entry === null) {return `missingObjects[${i}] not an object`}
+      if (typeof entry.id !== 'string' || !entry.id) {return `missingObjects[${i}].id invalid`}
+      if (!Array.isArray(entry.referencedBy) || entry.referencedBy.some((r) => typeof r !== 'string')) {
+        return `missingObjects[${i}].referencedBy invalid`
+      }
+    }
+  }
   for (const [i, e] of (m.objects as unknown[]).entries()) {
     const entry = e as Partial<SnapshotObjectEntry> | null
     if (typeof entry !== 'object' || entry === null) {return `objects[${i}] not an object`}
@@ -214,12 +229,35 @@ export const verifySnapshot = async (
   }
 
   // ── 9. dangling references (B04: session depends on file id that is absent) ──
+  // D6/F1：capture 时就不存在的被引用附件是合法状态（导入「缺图只显示文件名」），必须在 missingObjects 显式登记；
+  // 登记本身在第 9b 步严格对账。没登记的悬空引用仍然失败。
+  const missing = manifest.missingObjects ?? []
+  const missingIds = new Set(missing.map((e) => e.id))
   for (const entry of objects) {
     for (const dep of entry.dependsOn) {
-      if (!knownIds.has(dep)) {
+      if (!knownIds.has(dep) && !missingIds.has(dep)) {
         failures.push(fail('dangling-reference', `${entry.id.slice(0, 60)} → ${dep.slice(0, 60)}`))
       }
     }
+  }
+
+  // ── 9b. missing 登记对账：只能是 file:、不得与真实对象重复、referencedBy 必须与实际引用完全一致 ──
+  const seenMissing = new Set<string>()
+  for (const entry of missing) {
+    const label = entry.id.slice(0, 60)
+    if (!entry.id.startsWith('file:')) {failures.push(fail('missing-invalid', `${label} is not a file id`))}
+    if (knownIds.has(entry.id)) {failures.push(fail('missing-invalid', `${label} is registered missing but present in objects`))}
+    if (seenMissing.has(entry.id)) {failures.push(fail('missing-invalid', `${label} registered twice`))}
+    seenMissing.add(entry.id)
+    const actual = objects.filter((o) => o.dependsOn.includes(entry.id)).map((o) => o.id).sort()
+    const listed = [...entry.referencedBy].sort()
+    if (actual.length === 0 || actual.length !== listed.length || actual.some((id, i) => id !== listed[i])) {
+      failures.push(fail('missing-invalid', `${label} referencedBy does not match actual references`))
+    }
+  }
+  const declaredMissing = manifest.recordCounts.missingFiles ?? 0
+  if (declaredMissing !== missing.length) {
+    failures.push(fail('count-mismatch', `missingFiles: manifest=${declaredMissing} listed=${missing.length}`))
   }
 
   // ── 10. record counts vs manifest ───────────────────────────────────────
@@ -245,6 +283,9 @@ export const verifySnapshot = async (
     }
     if (live.assets !== undefined && live.assets !== manifest.recordCounts.assets) {
       failures.push(fail('live-mismatch', `assets: live=${live.assets} manifest=${manifest.recordCounts.assets}`))
+    }
+    if (live.missingFiles !== undefined && live.missingFiles !== declaredMissing) {
+      failures.push(fail('live-mismatch', `missingFiles: live=${live.missingFiles} manifest=${declaredMissing}`))
     }
     if (live.messages !== undefined && live.messages !== manifest.recordCounts.messages) {
       failures.push(fail('live-mismatch', `messages: live=${live.messages} manifest=${manifest.recordCounts.messages}`))

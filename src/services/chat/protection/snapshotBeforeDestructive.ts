@@ -7,10 +7,12 @@
  *   3. verify 通过 → commit 暂存代，再运行 destructive op。
  *   4. destructive op 本身抛错 → 原样向上抛；此时快照已 commit（符合「先护住旧数据，再动手」，
  *      不属于本函数职责内的失败）。
+ *   4b. verify 通过后还要把**落盘**的 manifest 从存储读回再校验（D6/F5）：读不回 / 与 capture 返回值不一致 / 对账失败都拦截。
  *   5. 全程不吞异常：任何一步的 reject 都会从本函数 reject 出去。
  */
 
-import type { HashFn, SnapshotManifest, SnapshotPort, VerifyResult } from './types.js'
+import { canonicalBytes } from './canonical.js'
+import type { HashFn, LiveCounts, SnapshotManifest, SnapshotPort, VerifyFailure, VerifyResult } from './types.js'
 import { verifySnapshot } from './verifySnapshot.js'
 import type { DestructiveOperation } from './types.js'
 
@@ -30,7 +32,7 @@ export type SnapshotBeforeDestructiveDeps = {
   port: SnapshotPort
   hash: HashFn
   /** 捕获完成后立即重新读一遍现场计数，供 verify 的 expectedLive 使用（检测捕获期间的并发写）。 */
-  readLiveCounts?: () => Promise<{ sessions: number; files: number; assets: number }>
+  readLiveCounts?: () => Promise<LiveCounts>
   onVerified?: (manifest: SnapshotManifest) => void
 }
 
@@ -53,15 +55,18 @@ export const snapshotBeforeDestructive = async <T>(
   let result: VerifyResult
   try {
     // 区分「没传 readLiveCounts」与「传了但读不到有效结果」：后者一律失败关闭，不能当成未提供。
-    let expectedLive: { sessions: number; files: number; assets: number } | undefined
+    let expectedLive: LiveCounts | undefined
     if (readLiveCounts) {
       const live: unknown = await readLiveCounts()
       if (typeof live !== 'object' || live === null || Array.isArray(live)) {
         throw new TypeError('readLiveCounts returned a non-object result')
       }
-      expectedLive = live as { sessions: number; files: number; assets: number }
+      expectedLive = live as LiveCounts
     }
     result = await verifySnapshot(manifest, port, { hash, expectedLive })
+    if (result.ok) {
+      result = await verifyStoredManifest(port, manifest, { hash, expectedLive }, result)
+    }
     // 空快照只有在调用方用现场计数交叉确认过「现场确实为空」时才可信；
     // 否则（例如 capture 枚举失败却返回空 manifest）会把空备份当成有效快照放行。
     if (result.ok && manifest.objects.length === 0 && expectedLive === undefined) {
@@ -103,6 +108,42 @@ export const snapshotBeforeDestructive = async <T>(
 
   // 4) 只有在快照确认落地之后，才允许真正执行破坏性操作。
   return run()
+}
+
+/**
+ * D6/F5：capture 返回的是内存里的 manifest；将来恢复读的是落盘那份。commit 前把落盘的读回来：
+ * 与已验证的 manifest canonical 字节完全一致才算数（一致则其对账结果等价，不必重读全部对象）；
+ * 不一致说明落盘时被改动，对它重新对账并附上 manifest-divergent。
+ */
+const verifyStoredManifest = async (
+  port: SnapshotPort,
+  captured: SnapshotManifest,
+  opts: { hash: HashFn; expectedLive: LiveCounts | undefined },
+  passed: VerifyResult
+): Promise<VerifyResult> => {
+  const bad = (code: VerifyFailure['code'], detail: string): VerifyResult => ({
+    ok: false,
+    checkedObjects: passed.checkedObjects,
+    failures: [{ code, detail }],
+  })
+  let stored: SnapshotManifest | undefined
+  try {
+    stored = await port.readManifest(captured.backupId)
+  } catch (err) {
+    return bad('manifest-unreadable', `readManifest threw: ${String(err).slice(0, 120)}`)
+  }
+  if (typeof stored !== 'object' || stored === null) {
+    return bad('manifest-unreadable', 'stored manifest is missing')
+  }
+  const a = canonicalBytes(captured)
+  const b = canonicalBytes(stored)
+  if (a.byteLength === b.byteLength && a.every((byte, i) => byte === b[i])) {return passed}
+  const again = await verifySnapshot(stored, port, opts)
+  return {
+    ok: false,
+    checkedObjects: again.checkedObjects,
+    failures: [...again.failures, { code: 'manifest-divergent', detail: 'stored manifest differs from the captured manifest' }],
+  }
 }
 
 const backupIdOf = (manifest: SnapshotManifest | null | undefined): string =>

@@ -12,14 +12,43 @@ import type { SnapshotManifest } from './types.js'
 
 export const LIVE_DB_NAME = 'chat-demo'
 export const PROTECTION_DB_NAME = 'chat-demo-protection'
-/** 保留最近 N 个已提交代（含刚提交的）；更旧的在 commit 同一事务里剪枝，限制附件副本占用。 */
+/**
+ * 保留最近 N 个已提交代（含刚提交的）；更旧的在 commit 同一事务里剪枝，限制附件副本占用。
+ * D6/F2：另外**至少保留最近一代非空有效快照**——空库快照（清空后再清空）不能把唯一有数据的点挤掉。
+ * 上限：最近 N 代 + 至多 1 个受保护的非空点，即最多 N+1 = 3 代（仅当最近 N 代全是空快照时才会多出那 1 代）。
+ */
 export const KEEP_COMMITTED_GENERATIONS = 2
 
 export type LiveSourceHandle = LiveSource & { close(): void }
 
+/** 带 Aborted 标记的哨兵：升级事务一开始（oldVersion=0 = 库不存在）就中止，openDB 随之 reject，且不会留下空库。 */
+const NOT_EXISTS = 'live database does not exist'
+
+/**
+ * D6 低②：只读打开现场库。不带版本号直接 open 会在库不存在时真的创建空 chat-demo@1；
+ * 这里在 upgrade 里遇到 oldVersion=0 就中止版本变更事务（库不会被创建），再按「现场库不存在」失败关闭。
+ */
+const openExistingLiveDb = async (): Promise<IDBPDatabase> => {
+  let missing = false
+  try {
+    return await openDB(LIVE_DB_NAME, undefined, {
+      upgrade(_db, oldVersion, _newVersion, tx) {
+        if (oldVersion === 0) {
+          missing = true
+          tx.done.catch(() => {}) // abort 会让 done reject；已按「库不存在」处理，别留下 unhandledRejection
+          tx.abort()
+        }
+      },
+    })
+  } catch (err) {
+    if (missing) {throw new Error(NOT_EXISTS)}
+    throw err
+  }
+}
+
 export const openIdbLiveSource = async (): Promise<LiveSourceHandle> => {
   if (typeof indexedDB === 'undefined') {throw new Error('indexedDB is not available')}
-  const db = await openDB(LIVE_DB_NAME)
+  const db = await openExistingLiveDb()
   if (!db.objectStoreNames.contains('sessions') || !db.objectStoreNames.contains('files')) {
     db.close()
     throw new Error('live database is missing sessions/files stores')
@@ -86,6 +115,10 @@ export const openIdbSnapshotStore = async (): Promise<SnapshotStoreHandle> => {
     putObject: async (backupId, objectId, bytes) => {
       await db.put('objects', bytes, objectKey(backupId, objectId))
     },
+    getManifest: async (backupId) => {
+      const rec = (await db.get('generations', backupId)) as GenerationRecord | undefined
+      return rec?.manifest
+    },
     putManifest: async (backupId, manifest) => {
       const tx = db.transaction('generations', 'readwrite')
       const rec = (await tx.store.get(backupId)) as GenerationRecord | undefined
@@ -117,7 +150,10 @@ export const openIdbSnapshotStore = async (): Promise<SnapshotStoreHandle> => {
       const committed = ((await gens.getAll()) as GenerationRecord[])
         .filter((g) => g.state === 'committed')
         .sort((a, b) => b.generation - a.generation)
-      for (const old of committed.slice(KEEP_COMMITTED_GENERATIONS)) {await dropGeneration(tx, old.backupId)}
+      const keep = new Set(committed.slice(0, KEEP_COMMITTED_GENERATIONS).map((g) => g.backupId))
+      const lastNonEmpty = committed.find((g) => (g.manifest?.objects.length ?? 0) > 0)
+      if (lastNonEmpty) {keep.add(lastNonEmpty.backupId)}
+      for (const old of committed.filter((g) => !keep.has(g.backupId))) {await dropGeneration(tx, old.backupId)}
       await tx.done
     },
   }
@@ -144,7 +180,7 @@ export const openIdbMergePreview = async (): Promise<MergePreviewSource> => {
   // 没有 IndexedDB 的环境（裸 Node 单测）本来就没有本地库可被覆盖，db.ts 自身也无法工作；
   // 有 IndexedDB 但打不开 / 缺存储一律抛错（失败关闭）。
   if (typeof indexedDB === 'undefined') {return EMPTY_PREVIEW}
-  const db = await openDB(LIVE_DB_NAME)
+  const db = await openExistingLiveDb()
   const need = ['sessions', 'files', 'sessionsStaging', 'filesStaging']
   if (need.some((name) => !db.objectStoreNames.contains(name))) {
     db.close()

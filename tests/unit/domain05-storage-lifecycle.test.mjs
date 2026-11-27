@@ -22,6 +22,9 @@ import { installBuildDefines, installHooks, stubOf } from '../fixtures/domain05/
 import { expectDeepEqual, expectEqual, expectOk, runTable } from '../fixtures/domain05/table.mjs'
 
 /** store.ts 的存储边界：可注入配额失败、记录调用顺序、保留「正式数据」。 */
+// D6：store.replaceHistory 的快照 guard 已必填；本表不测快照，统一用显式 passthrough。
+const noopGuard = (run) => run()
+
 const storeDBSource = `
 export const calls = []
 export const staging = new Set()
@@ -175,7 +178,7 @@ test('N8 存储失败与生命周期表：6 行（F-05-30/31/32/33）', async ()
           .replaceHistory(async () => {
             await db.addStagingSession({ id: 'new-1' })
             await db.addStagingSession({ id: 'new-2' })
-          })
+          }, noopGuard)
           .then(
             () => null,
             (failure) => failure
@@ -213,7 +216,7 @@ test('N8 存储失败与生命周期表：6 行（F-05-30/31/32/33）', async ()
             'write 被调用的那一刻，暂存必须已经是空的（clearStaging 在写入之前）'
           )
           await db.addStagingSession({ id: 'fresh-1' })
-        })
+        }, noopGuard)
         expectEqual(result, 1, '本次导入的会话数')
         expectDeepEqual(db.committed.map((item) => item.id), ['fresh-1'], '提交的只能是本次写入的会话')
         expectEqual(db.staging.size, 0, '提交后暂存清空')
@@ -232,7 +235,7 @@ test('N8 存储失败与生命周期表：6 行（F-05-30/31/32/33）', async ()
           .replaceHistory(async () => {
             await db.addStagingSession({ id: 'half-written' })
             throw Object.assign(new Error('boom during write'), { name: 'Error' })
-          })
+          }, noopGuard)
           .then(
             () => null,
             (failure) => failure
@@ -256,7 +259,7 @@ test('N8 存储失败与生命周期表：6 行（F-05-30/31/32/33）', async ()
         // 乙：真正的「以空历史替换」效果 + 设置不被清
         db.formal.add('session-a')
         db.formal.add('session-b')
-        const cleared = await store.replaceHistory(async () => {})
+        const cleared = await store.replaceHistory(async () => {}, noopGuard)
         expectEqual(cleared, 0, '清空后会话数 = 0')
         expectEqual(db.committed.length, 0, '提交结果是空列表')
         expectEqual(db.formal.size, 0, '正式库被空历史替换')
@@ -275,7 +278,7 @@ test('N8 存储失败与生命周期表：6 行（F-05-30/31/32/33）', async ()
         await db.addStagingSession({ id: 'after-clear' })
         const count = await store.replaceHistory(async () => {
           await db.addStagingSession({ id: 'after-clear' })
-        })
+        }, noopGuard)
         expectEqual(count, 1, '清空后导入正常')
         expectDeepEqual([...db.formal], ['after-clear'], '正式库只有新导入的会话')
       },
@@ -308,7 +311,7 @@ test('N8 存储失败与生命周期表：6 行（F-05-30/31/32/33）', async ()
       async run() {
         reset()
         store.useChatStore.setState({ importingHistory: true })
-        const error = await store.replaceHistory(async () => {}).then(
+        const error = await store.replaceHistory(async () => {}, noopGuard).then(
           () => null,
           (failure) => failure
         )
@@ -318,7 +321,7 @@ test('N8 存储失败与生命周期表：6 行（F-05-30/31/32/33）', async ()
         expectEqual(db.staging.size, 0, '暂存未被触碰')
         // 守卫不只是「抛一下」：复位后同一个调用能正常通过
         store.useChatStore.setState({ importingHistory: false })
-        expectEqual(await store.replaceHistory(async () => {}), 0, '复位后可正常替换')
+        expectEqual(await store.replaceHistory(async () => {}, noopGuard), 0, '复位后可正常替换')
       },
     },
   ]
