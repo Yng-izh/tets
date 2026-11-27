@@ -20,13 +20,16 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { installChatEnv, inlineModule } from '../helpers/dom-env.mjs'
 
+// 假库：记录每次 saveSession 的快照与 files 参数；saveSession / deleteSession 可被 gate 卡住。
+// 其余导出与 chatFakeDb 一致，按名单批量生成（避免与别的用例整段逐字重复，#408）。
+const asyncNoop = ['saveFiles', 'pinSession', 'renameSession', 'clearStaging', 'addStagingSession',
+  'saveStagingFiles', 'updateStagingFileTypes', 'saveAppAsset', 'deleteAppAsset']
+const asyncUndefined = ['loadSession', 'loadFile', 'loadAppAsset']
 const recordingDb = inlineModule(`
 globalThis.__saves = []
 globalThis.__saveFiles = []
 globalThis.__saveGate = null
 globalThis.__deleteGate = null
-export const loadSessionSummaries = async () => []
-export const loadSession = async () => undefined
 export const saveSession = async (session, files) => {
   globalThis.__saves.push(structuredClone(session))
   globalThis.__saveFiles.push(files ? files.map((f) => ({ id: f.id, blob: f.blob instanceof Blob })) : null)
@@ -34,46 +37,36 @@ export const saveSession = async (session, files) => {
     await globalThis.__saveGate
   }
 }
-export const saveFiles = async () => {}
-export const loadFile = async () => undefined
 export const deleteSession = async () => {
   if (globalThis.__deleteGate) {
     await globalThis.__deleteGate
   }
 }
-export const pinSession = async () => {}
-export const renameSession = async () => {}
-export const clearStaging = async () => {}
-export const addStagingSession = async () => {}
-export const saveStagingFiles = async () => {}
-export const updateStagingFileTypes = async () => {}
+export const loadSessionSummaries = async () => []
 export const commitStaging = async () => []
 export const reportStorageError = () => () => {}
-export const loadAppAsset = async () => undefined
-export const saveAppAsset = async () => {}
-export const deleteAppAsset = async () => {}
+${asyncNoop.map((name) => 'export const ' + name + ' = async () => {}').join('\n')}
+${asyncUndefined.map((name) => 'export const ' + name + ' = async () => undefined').join('\n')}
 `)
 installChatEnv({ db: recordingDb })
 
-globalThis.__API_ORIGIN__ = 'https://api.test.invalid'
-globalThis.INTERNAL_BUILD = false
+// 浏览器 / 打包期全局的最小替身（store 一 import 就会读它们）
+const kv = new Map()
+Object.assign(globalThis, {
+  __API_ORIGIN__: 'https://api.test.invalid',
+  INTERNAL_BUILD: false,
+  __log: { records: [], events: [], actions: [] },
+  localStorage: {
+    getItem: (key) => kv.get(key) ?? null,
+    setItem: (key, value) => void kv.set(key, String(value)),
+    removeItem: (key) => void kv.delete(key),
+  },
+  requestAnimationFrame: (cb) => setImmediate(cb),
+  cancelAnimationFrame: (id) => clearImmediate(id),
+  document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
+  window: { addEventListener() {}, removeEventListener() {} },
+})
 globalThis.__INTERNAL_BUILD__ ??= true
-globalThis.__log = { records: [], events: [], actions: [] }
-
-const memory = new Map()
-globalThis.localStorage = {
-  getItem: (key) => (memory.has(key) ? memory.get(key) : null),
-  setItem: (key, value) => {
-    memory.set(key, String(value))
-  },
-  removeItem: (key) => {
-    memory.delete(key)
-  },
-}
-globalThis.requestAnimationFrame = (cb) => setImmediate(cb)
-globalThis.cancelAnimationFrame = (id) => clearImmediate(id)
-globalThis.document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} }
-globalThis.window = { addEventListener() {}, removeEventListener() {} }
 
 const { setApiKey, getModel } = await import('../../src/services/api/apiConfig.ts')
 const { setChatMode, setSearch } = await import('../../src/services/settings.ts')
