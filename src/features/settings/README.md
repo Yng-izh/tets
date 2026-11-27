@@ -2,6 +2,11 @@
 
 逻辑模块：目录 + 公开 `index.ts`。不含 UI，不碰 `localStorage`，存储经端口注入。
 
+## owner（负责人）
+
+W8-07。键的白名单（`owner` 字段）是跨 feature 的契约：改它必须同步 `models` / `accounts`
+的 README 与 `tests/unit/w8-07-feat-models-settings-memory.test.mjs`。
+
 ## 公开 API
 
 | 用例 | 入口 | 说明 |
@@ -25,6 +30,14 @@
 
 「缺省 vs 显式」是这一层最重要的语义：`get` 的返回带 `status`，调用方据此回答
 「用户到底有没有动过这一项」，并让「恢复默认」只影响真正显式设置过的键。
+
+## 依赖白名单
+
+- **零**外部 import：本目录只用自身文件（`domain/*` / `ports/*` 由 `index.ts` 内部引用）。
+  存储、时间（如需）全部经端口注入。
+
+禁止：直接摸 `localStorage` / `sessionStorage` / `idb` / `@capacitor/*` / `src/app/**` /
+`src/components/**`、其他 feature 的深层路径、`services/chat/db.ts`。
 
 ## 端口
 

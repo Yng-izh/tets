@@ -2,6 +2,11 @@
 
 逻辑模块：目录 + 公开 `index.ts`。**不含 UI，不碰 DOM / idb / 网络实现**，全部经端口注入。
 
+## owner（负责人）
+
+W8-07。渠道常量与能力矩阵的真源在 `services/api/providers.ts`，本文件只记录「谁是事实的所有者」——
+两边口径冲突时以本文件 + 05 §4 F04 行为准，改一边必须同步另一边。
+
 ## 公开 API
 
 | 用例 | 入口 | 说明 |
@@ -25,6 +30,15 @@
 
 D06 的落地方式：本模块**没有任何渠道常量**——没有渠道名清单、没有 `caps` 字面表、没有默认模型名。
 唯一例外是纯策略型的判定（`locked` 时拒绝自填），它读的是目录给的事实，不是自己抄的副本。
+
+## 依赖白名单
+
+- **零**外部 import：本目录只用自身文件（`domain/*` / `ports/*` / `application/*` 由 `index.ts` 内部引用）。
+  渠道事实、凭证、探测通道、当前选择的存储**全部经端口注入** —— 所以这里连 `services/api/providers.ts`
+  的 import 都不存在（D06 靠这个成立，用例有源码级扫描断言）。
+
+禁止：import `services/api/providers.ts` 抄渠道常量、`services/chat/db.ts`、`store.ts`、`idb`、
+`@capacitor/*`、直接 `fetch` 探测、`src/app/**`、`src/components/**`、任何其他 feature 的深层路径。
 
 ## 端口
 

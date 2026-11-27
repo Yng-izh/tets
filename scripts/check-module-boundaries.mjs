@@ -13,11 +13,13 @@
  *   MOD-CROSS-FEATURE feature 之间的依赖必须在**源文件头部**用 `// mod-deps: features/a, features/b` 声明
  *   MOD-CYCLE         feature 级依赖图不得成环（声明过也一样：环本身就是设计错误）
  *   MOD-NONLITERAL    import() / require() 的说明符必须是字面量（否则静态扫描会被绕过）
- *   MOD-FEATURE-DOC   D08：每个 `src/features/<名>/` 要有 `index.ts` 与 `README.md`（owner/公开 API/数据归属）
- *                     —— **只 WARN**，不参与退出码（w8-06..10 还在建目录）
+ *   MOD-FEATURE-DOC   D08：每个 `src/features/<名>/` 要有 `index.ts` 与 `README.md`，README 必须写全
+ *                     owner（负责人）/ 公开 API / 数据归属 / 依赖白名单 / 测试映射
+ *                     —— **W9-04 起是 error，参与退出码**：W8 期间它是 WARN（那会儿目录还在建），
+ *                     15 个 feature 的文档契约在 W9-04 清零之后，再降级成 WARN 就等于把 D08 关掉。
  *   MOD-ALLOWLIST     allowlist 条目必须精确到文件 + detail、带理由、写明 max 且与实际命中数吻合、不得过期
  *
- * 退出码：0 通过（允许带 WARN）；1 有违规；2 工具故障。
+ * 退出码：0 通过（零违规；不再有「带 WARN 的通过」）；1 有违规；2 工具故障。
  * **`src/features/` 不存在或里面没有源码，一律按工具故障 exit 2**：W8 期间 features 目录还没建全
  * （w8-06..10 在建），如果把「没扫到」当「没问题」，这条门禁上线即空转 —— 它会一直 PASS 到有人
  * 忘了接线。宁可现在红一次（读输出的人立刻知道「还没有可扫的模块」），也不留一个永远绿的摆设。
@@ -37,7 +39,7 @@ export const RULES = [
   { id: 'MOD-CROSS-FEATURE', spec: '03 §2.2 D01', level: 'error', text: 'feature 之间的依赖必须在该文件头部用 `// mod-deps: features/<名>` 声明，未声明的依赖即违规' },
   { id: 'MOD-CYCLE', spec: '03 §2.2 D04', level: 'error', text: 'feature 级依赖图不得成环（即使双方都声明过）' },
   { id: 'MOD-NONLITERAL', spec: '03 §2.2 D01', level: 'error', text: 'import()/require() 的说明符必须是字面量，否则边界门禁会被静态扫描绕过' },
-  { id: 'MOD-FEATURE-DOC', spec: '03 §2.2 D08', level: 'warn', text: '每个 src/features/<名>/ 必须有 index.ts 与 README.md，README 写 owner / 公开 API / 数据归属' },
+  { id: 'MOD-FEATURE-DOC', spec: '03 §2.2 D08', level: 'error', text: '每个 src/features/<名>/ 必须有 index.ts 与 README.md，README 写 owner / 公开 API / 数据归属 / 依赖白名单 / 测试映射' },
   { id: 'MOD-ALLOWLIST', spec: 'D07', level: 'error', text: 'allowlist 必须带理由、精确到文件与 detail、写明 max 且与实际命中数逐一吻合、不得有过期条目、条目数 ≤ 上限' },
 ]
 
@@ -46,12 +48,14 @@ export const CONFIG = {
   featuresDir: 'src/features',
   /** 公开入口文件名（去扩展名后比较）。 */
   entryBaseName: 'index',
-  /** D08 要求的说明文件与三节内容（缺一即 WARN）。 */
+  /** D08 要求的说明文件与必修段落（缺一即违规）。 */
   docFile: 'README.md',
   docSections: [
     { key: 'owner', label: 'owner（负责人）', re: /负责人|\bowners?\b/i },
     { key: 'public-api', label: '公开 API', re: /公开\s*API|Public\s*API/i },
     { key: 'data-ownership', label: '数据归属', re: /数据归属/ },
+    { key: 'dependency-whitelist', label: '依赖白名单', re: /依赖白名单/ },
+    { key: 'test-mapping', label: '测试映射', re: /测试映射/ },
   ],
   /** 别名前缀 → root 相对前缀（D01 明确「绕过别名的深层导入」也要拦，所以别名必须解析）。 */
   aliases: [['@/', 'src/'], ['~/', 'src/']],
@@ -295,16 +299,25 @@ const cycleRule = (graph, edgeAt) => {
   return out
 }
 
+/**
+ * D08 文档契约（W9-04 起 level=error）。
+ *
+ * 这里产出的是**违规**，不是警告：15 个 feature 的 README 已在 W9-04 补齐，
+ * 之后某处少了段落就是契约真的破了，必须让退出码变红（否则又是一条「永远绿的摆设」）。
+ * 检查是关键词级的（找 `负责人` / `公开 API` / `数据归属` / `依赖白名单` / `测试映射`），
+ * 因为判「写得对不对」要人读；判「有没有这一段」机器完全可以负责。
+ */
 const docRule = (features) => {
   const out = []
   const entryNames = `${CONFIG.entryBaseName}.ts / ${CONFIG.entryBaseName}.tsx`
+  const sectionList = CONFIG.docSections.map((s) => s.label).join(' / ')
   for (const [name, info] of features) {
     const dirRel = `${CONFIG.featuresDir}/${name}`
     const hasEntry = isFile(path.join(info.dir, `${CONFIG.entryBaseName}.ts`)) || isFile(path.join(info.dir, `${CONFIG.entryBaseName}.tsx`))
     if (!hasEntry) out.push(violation('MOD-FEATURE-DOC', `${dirRel}/${CONFIG.entryBaseName}.ts`, 0, 'entry', `feature '${name}' 缺公开入口 ${entryNames}：跨模块引用只能经入口，没有入口说明公开 API 还没定义（D08）`))
     const docAbs = path.join(info.dir, CONFIG.docFile)
     if (!isFile(docAbs)) {
-      out.push(violation('MOD-FEATURE-DOC', `${dirRel}/${CONFIG.docFile}`, 0, 'readme', `feature '${name}' 缺 ${CONFIG.docFile}：需写明 owner / 公开 API / 数据归属（D08）`))
+      out.push(violation('MOD-FEATURE-DOC', `${dirRel}/${CONFIG.docFile}`, 0, 'readme', `feature '${name}' 缺 ${CONFIG.docFile}：需写明 ${sectionList}（D08）`))
       continue
     }
     const text = fs.readFileSync(docAbs, 'utf8')
@@ -405,11 +418,12 @@ export const runCheck = (root, allowlist = ALLOWLIST, caps = ALLOW_MAX) => {
     }
   }
   errors.push(...cycleRule(graph, edgeAt))
-  const warnings = docRule(features)
+  // D08 文档契约与其余规则同口径：进 errors（参与 allowlist 治理与退出码），不是旁路 WARN。
+  const docViolations = docRule(features)
+  errors.push(...docViolations)
   const applied = applyAllowlist(errors, allowlist, caps)
   return {
     violations: [...applied.remaining, ...applied.gov],
-    warnings,
     stats: {
       features: features.size,
       files: fileCount,
@@ -417,7 +431,7 @@ export const runCheck = (root, allowlist = ALLOWLIST, caps = ALLOW_MAX) => {
       allowed: applied.allowed,
       perRule: applied.perRule,
       rawErrors: errors.length,
-      warnings: warnings.length,
+      docViolations: docViolations.length,
     },
   }
 }
@@ -447,18 +461,17 @@ export const main = (args = process.argv.slice(2), io = { out: console.log, err:
     }
     throw error
   }
-  const { violations, warnings, stats } = result
+  const { violations, stats } = result
   for (const x of [...violations].sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)) io.err(`${x.file}:${x.line}  ${x.rule}  ${x.msg}`)
-  for (const w of warnings) io.err(`WARN ${w.file}:${w.line}  ${w.rule}  ${w.msg}`)
   if (!args.includes('--no-stats')) {
     io.out(`check:module-boundaries 规则 ${RULES.length} 条；扫描 ${CONFIG.featuresDir} 下 ${stats.features} 个 feature / ${stats.files} 个文件，跨 feature 引用 ${stats.featureEdges} 处`)
-    io.out(`  allowlist 放行 ${stats.allowed} 处（条目 ${JSON.stringify(stats.perRule)}，上限 ${JSON.stringify(ALLOW_MAX)}）；D08 WARN ${stats.warnings} 条（不影响退出码）`)
+    io.out(`  allowlist 放行 ${stats.allowed} 处（条目 ${JSON.stringify(stats.perRule)}，上限 ${JSON.stringify(ALLOW_MAX)}）；D08 文档契约违规 ${stats.docViolations} 条（level=error，计入退出码）`)
   }
   if (violations.length > 0) {
     io.err(`check:module-boundaries FAIL：${violations.length} 处违规（exit 1）`)
     return 1
   }
-  if (!args.includes('--no-stats')) io.out(stats.warnings > 0 ? `check:module-boundaries PASS（含 ${stats.warnings} 条 WARN）` : 'check:module-boundaries PASS')
+  if (!args.includes('--no-stats')) io.out('check:module-boundaries PASS')
   return 0
 }
 
