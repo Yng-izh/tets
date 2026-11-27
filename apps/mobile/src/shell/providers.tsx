@@ -14,6 +14,10 @@ import type { ReactNode } from 'react'
 import { Component, createContext, useContext, useMemo, useState } from 'react'
 import { StyleSheet, Text, View } from 'react-native'
 
+import type { RootContainer } from './composeRoot.js'
+import type { ShellState } from './bootController.js'
+import type { StartupRecoveryReport } from './startupRecovery.js'
+
 /** 语义色板（最小集合）。key 是语义名，不是颜色名——暗色/高对比只改这里。 */
 export type MobileTheme = {
   readonly color: {
@@ -70,8 +74,44 @@ export const useReadingSettings = (): ReadingContextValue => {
   return value
 }
 
-type ErrorBoundaryProps = { readonly children: ReactNode }
-type ErrorBoundaryState = { readonly message: string | undefined }
+/**
+ * 壳运行时（W11-08）：把 `startShell` 的**结果**交给页面，而不是让页面自己去装配。
+ *
+ * 三样东西各有用途，缺一件都会让页面走歪：
+ *   · `container`  —— 装配好的 F01–F15 用例（`recovery` / `unavailable` 时仍是 null，
+ *                    因为那时 composeRoot 没成功；页面据此把写动作全禁用，而不是 new 一份假的）；
+ *   · `readOnly`   —— 只读安全模式。**由壳判定**，页面只读它，不自己判（否则两处判定迟早不一致）；
+ *   · `startupRecovery` —— 启动恢复报告（几条、每条多少字、失败原因）。数据保护屏把它显示出来，
+ *                    失败时那句「未保存内容可能丢失」必须原样出现，不许被吞。
+ *
+ * 与 `useReadingSettings` 同一口径：没有 Provider 就抛错，不给「看起来能用」的默认值。
+ */
+export type ShellRuntime = {
+  readonly state: ShellState
+  readonly container: RootContainer | null
+  readonly readOnly: boolean
+  readonly startupRecovery: StartupRecoveryReport | null
+}
+
+const ShellRuntimeContext = createContext<ShellRuntime | undefined>(undefined)
+
+export const useShellRuntime = (): ShellRuntime => {
+  const value = useContext(ShellRuntimeContext)
+  if (value === undefined) {
+    throw new Error('useShellRuntime 必须在 ShellRuntimeProvider 内使用')
+  }
+  return value
+}
+
+export const ShellRuntimeProvider = ({
+  value,
+  children,
+}: {
+  readonly value: ShellRuntime
+  readonly children: ReactNode
+}): ReactNode => <ShellRuntimeContext.Provider value={value}>{children}</ShellRuntimeContext.Provider>
+
+type ErrorBoundaryProps = { readonly children: ReactNode }type ErrorBoundaryState = { readonly message: string | undefined }
 
 /**
  * 全局错误边界。React 只支持 class 组件做边界，这是唯一一处 class。
