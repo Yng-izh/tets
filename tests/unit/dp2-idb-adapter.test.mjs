@@ -59,7 +59,7 @@ const makeStore = () => {
     faults: {},
     putCount: 0,
     begin: async (id) => {
-      const committed = [...store.gens.values()].filter((g) => g.state === 'committed')
+      const committed = [...store.gens].filter(([, g]) => g.state === 'committed').map(([gid, g]) => ({ ...g, id: gid }))
       const last = committed.sort((a, b) => b.generation - a.generation)[0]
       store.gens.set(id, { state: 'staging', generation: (last?.generation ?? 0) + 1, objects: new Map(), manifest: null })
       return { generation: (last?.generation ?? 0) + 1, parentBackupId: last ? last.id : null }
