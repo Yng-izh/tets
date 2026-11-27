@@ -102,8 +102,8 @@ $ cd /root/deepseek-app/dist && grep -ro "https://api.deepseek.com" . | sort | u
 | 聊天 / 深度思考 / 智能搜索 / 读链接 / 自动标题（SSE 流） | `POST https://api.deepseek.com/anthropic/v1/messages` | `client.ts:144-158` | `x-api-key`、`anthropic-beta`（带附件时）、`Content-Type: application/json`、`Accept: text/event-stream` |
 | 上传附件（图片 / PDF / Word / PPT / 文本） | `POST https://api.deepseek.com/anthropic/v1/files` | `client.ts:105-123` | `x-api-key`、`anthropic-beta: files-api-2025-04-14`、`multipart/form-data` |
 | 删除附件 | `DELETE https://api.deepseek.com/anthropic/v1/files/{file_id}` | `client.ts` 的 `deleteFile()` | `x-api-key`、`anthropic-beta` |
-| 语音识别 ASR | `POST https://api.deepseek.com/v1/tools/asr` | `speech.ts:17-46` | `Authorization: Bearer`、`multipart/form-data` |
-| 语音合成 TTS | `POST https://api.deepseek.com/v1/tools/tts` | `speech.ts:49-65` | `Authorization: Bearer`、`Content-Type: application/json` |
+| 语音识别 ASR | `POST https://api.deepseek.com/v1/tools/asr` | `speech.ts:19-48`（`transcribe()`） | `Authorization: Bearer`、`multipart/form-data` |
+| 语音合成 TTS | `POST https://api.deepseek.com/v1/tools/tts` | `speech.ts:51-69`（`synthesize()`） | `Authorization: Bearer`、`Content-Type: application/json` |
 
 补充事实：
 
@@ -251,13 +251,13 @@ export const setApiKey = (apiKey: string | null) => {
 ### 5.1 附件（Files API）——最容易坏，且是"历史数据级"的坑
 
 - 上传走 `POST {base}/anthropic/v1/files`，带**专有头** `anthropic-beta: files-api-2025-04-14`（`client.ts:17/85-90`）和 `purpose: rich_layout_recognition | user_data`（`attachments.ts` 的 `getUploadPurpose()`）。中转站若不实现，附件功能整体不可用。
-- 会话里已存的 `serverId` 指向**旧服务的 file_id**，新服务不认。仓库有自愈逻辑：`store.ts:896-926` 在服务端报 `invalid file_id` 时清空 `serverId`，再用 IndexedDB 里的原件补传（`db.ts:7-11`、`store.ts:43` `FILE_RETRY_LIMIT=2`）。
+- 会话里已存的 `serverId` 指向**旧服务的 file_id**，新服务不认。仓库有自愈逻辑：`store.ts:1138-1163` 的 `reuploadInvalidatedFiles()` 在服务端报 `invalid file_id` 时清空 `serverId`，再用 IndexedDB 里的原件补传（`db.ts:7-11`、`src/services/limits.ts:38` 的 `streamRetryLimit: 2`，即 `store.ts` 的 `STREAM_RETRY_LIMIT`）。
 - **但有代价**：① 每次首轮遇到旧 file_id 会多一轮 400 + 重传；② 若该附件在 IndexedDB 没有原件（例如从外部导入的历史 ZIP 里的**非图片**附件，见 README 数据章节），则永远补不回来 → 旧会话里这类附件会静默变成"不进入请求"。
 - 结论：**切换 baseurl 后建议明确提示"历史附件可能需要重新上传"**，或提供"清空旧 serverId"的一次性迁移。
 
 ### 5.2 ASR / TTS
 
-- 走完全不同的前缀 `{base}/v1/tools/asr`、`{base}/v1/tools/tts`（`speech.ts:9/24/55`），且 TTS 返回**裸 PCM**（24kHz 单声道 16-bit，`speech.ts:13-14`），由前端 `AudioContext` 播放。中转站若不透传这两条路径，语音输入/朗读直接 404，与聊天功能互不影响（不会连累主流程，但用户会以为"坏了"）。
+- 走完全不同的前缀 `{base}/v1/tools/asr`、`{base}/v1/tools/tts`（`speech.ts:9/24/55`），且 TTS 返回**裸 PCM**（24kHz 单声道 16-bit，`speech.ts:16` 的 `TTS_SAMPLE_RATE = 24000`），由前端 `AudioContext` 播放。中转站若不透传这两条路径，语音输入/朗读直接 404，与聊天功能互不影响（不会连累主流程，但用户会以为"坏了"）。
 
 ### 5.3 搜索 / 读链接 / 自动标题（协议扩展）
 

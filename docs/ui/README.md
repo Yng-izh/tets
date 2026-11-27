@@ -33,8 +33,8 @@ adb 默认值改成走 `PATH` 的 `adb`，`result-180.json` / `firstscreen-resul
 | --- | --- | --- | --- |
 | `1.4.0-beta.1-settings-apikey.png` | 69 048 | `1.4.0-beta.2-url-import-web.png`（`tests/integration/url-import-web.test.mjs:87` 生成） | 内容其实是 URL 导入页，**不是** beta.1 的「设置 → API Key」屏；文件名与像素对不上，属误存副本。该名字下的真实截图本来就不存在（要就重拍），留着只会误导 |
 | `1.4.0-beta.2-url-import-device-done.png` | 66 558 | `1.4.0-beta.2-url-import-device-final.png` | 同一屏同一状态的两次命名（`done` / `final`），两文件互为别名，`final` 是 README 口径里的终点帧 |
-| `motion-settings-open.png` | 26 335 | `motion-settings-t250.png`（`tests/integration/motion.test.mjs:822` 必查） | 动效同一帧的两个名字；`-t250` 是被测试点名的那份，`-open` 无任何引用 |
-| `motion-sidebar-open.png` | 13 213 | `motion-sidebar-t250.png`（`tests/integration/motion.test.mjs:822` 必查） | 同上 |
+| `motion-settings-open.png` | 26 335 | `motion-settings-t250.png`（`tests/integration/motion.test.mjs:906` 必查） | 动效同一帧的两个名字；`-t250` 是被测试点名的那份，`-open` 无任何引用 |
+| `motion-sidebar-open.png` | 13 213 | `motion-sidebar-t250.png`（`tests/integration/motion.test.mjs:906` 必查） | 同上 |
 
 删除前证据（每个文件名在整个仓库的 md/json/html/txt/mjs/ts 里零命中）：
 
