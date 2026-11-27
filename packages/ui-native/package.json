@@ -1,0 +1,28 @@
+{
+  "name": "@jingluo/ui-native",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "W8-18 共享 RN 组件库与 theme（react-native 只作声明，不在本仓库安装）",
+  "exports": {
+    ".": "./src/index.ts",
+    "./theme": "./src/theme/tokens.ts",
+    "./theme/useTokens": "./src/theme/useTokens.ts",
+    "./components": "./src/components/index.ts",
+    "./chat": "./src/chat/index.ts",
+    "./testIDs": "./src/testIDs.ts"
+  },
+  "peerDependencies": {
+    "react": ">=18",
+    "react-native": ">=0.74"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": false
+    },
+    "react-native": {
+      "optional": true,
+      "comment": "本仓库未安装 RN（05-工作仓库 不允许 install）。类型检查走 src/types/react-native.d.ts 的最小声明；接入真 RN 后必须删掉那份声明并改用官方类型。"
+    }
+  }
+}

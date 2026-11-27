@@ -1,0 +1,8 @@
+{
+  // 为什么每个包自带一份 tsconfig：根 tsconfig.json 的 include 只有 ["src", "rspack.config.ts"]（Web 树），
+  // 不含 packages/ 与 apps/。不新增这份配置，`npx tsc --noEmit` 对本包**一行都不检查**——
+  // 「类型通过」就会变成空话。这里的配置与根保持同一套 strict 开关，只换 include。
+  // 门禁：npx tsc -p packages/ui-native --noEmit
+  "extends": "../../tsconfig.json",
+  "include": ["src"]
+}
