@@ -89,7 +89,14 @@ export default {
     // 侧载渠道（应用内更新）要求可安装包与安装权限，正式商店渠道由 profile 决定。
     permissions: [],
   },
-  plugins: ['expo-router', './plugins/withMobileCapabilities.ts'],
+  // 两个 config plugin 都是骨架（都未安装 @expo/config-plugins、未跑过 prebuild）：
+  //   withMobileCapabilities   —— 六项能力要的清单权限
+  //   withAndroidNativeModules —— 四个旧 Capacitor 原生模块的登记 + FileProvider / Custom Tabs 清单项
+  plugins: [
+    'expo-router',
+    './plugins/withMobileCapabilities.ts',
+    './plugins/withAndroidNativeModules.ts',
+  ],
   experiments: { typedRoutes: true },
   extra: {
     // 三档构建 profile 的唯一位置；改 profile 去 eas.json，不要在这里加分支。

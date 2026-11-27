@@ -1,8 +1,16 @@
 # 六个原生能力怎么接（骨架说明 · 未安装未验证）
 
-本目录只有 `withMobileCapabilities.ts` 一个 config plugin 骨架。**它没有安装过依赖、没有跑过
-`expo prebuild`、没有任何真机证据**（NOT_RUN）。下面逐项写清「接什么、失败怎么关闭」，让 P4 不必
-重新想一遍；写在这里而不是写在代码注释里，是因为这些是**决策**，不是某一行实现。
+本目录有两个 config plugin 骨架，**都**没有安装过依赖、没有跑过 `expo prebuild`、没有任何真机证据（NOT_RUN）：
+
+| 文件 | 作用 | 类型检查 / lint |
+|---|---|---|
+| `withMobileCapabilities.ts` | 六项能力要的两条 Android 权限（幂等） | 不在 `tsc` include 内，未类型检查 |
+| `withAndroidNativeModules.ts` | 四个旧 Capacitor 模块（AppUpdate / CheckoutBrowser / DeviceFingerprint / DiagnosticsDevice）的名字登记 + `FileProvider` + Custom Tabs 的 `<queries>` | 同上（W11-04 新增，唯一门禁是 `tests/unit/w11-04-android-native-modules.test.mjs` 的源码静态断言） |
+
+两份都依赖 `@expo/config-plugins` —— 它**不在**依赖清单里（也不许新装），所以这两个文件在仓库里
+既没被 `tsc` 检查、也没被 `oxlint` 扫到（根 `lint` 脚本的范围是 `src`）。下面的逐项说明让 P4
+不必重新想一遍；写在这里而不是写在代码注释里，是因为这些是**决策**，不是某一行实现。
+
 
 能力键与 `src/shell/composeRoot.ts` 的 `MOBILE_CAPABILITIES` 一一对应，装配层的 `capabilities`
 报告只认这六个键。
