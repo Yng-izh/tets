@@ -4,7 +4,7 @@
 >
 > **快照基准：`acf6826`**（`origin/main` tip，2026-11-19 12:28:21 +0800）· 采集时间：2026-11-19 18:55 (+0800)
 >
-> **扫描范围**：`src/**` 的 **242** 个源文件。
+> **扫描范围**：`src/**` 的 **245** 个源文件。
 >
 > 拆分：`.ts` 162 / `.tsx` 56 / `.html` 1 = 219（P2-5 新增 `src/services/chat/pureSessions.ts` 与 `src/services/chat/sessionRepository.ts` 后 +2）。上一版写 190，是缺了 `#237`（`fetch` 通道计数、`readBytesOf`）与 `#243`（设备指纹）新增的 5 个文件。
 >
