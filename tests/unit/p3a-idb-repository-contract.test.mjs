@@ -13,13 +13,7 @@ await import('fake-indexeddb/auto')
 
 const { openDB } = await import('idb')
 const db = await import('../../src/services/chat/db.ts')
-
-const IDB_CAPABILITIES = {
-  transactions: true,
-  revision: false,
-  writeConflict: 'last-write-wins',
-  summaryOrder: 'id-asc',
-}
+const storage = await import('../../src/services/chat/storage/index.ts')
 
 /** 每个用例前清空三个正式 store（独立连接，不动 db.ts 内部缓存的连接）。 */
 const makeIdbRepo = async () => {
@@ -39,8 +33,8 @@ const makeIdbRepo = async () => {
       deleteSession: db.deleteSession,
       loadFile: db.loadFile,
     },
-    capabilities: IDB_CAPABILITIES,
-    knownDefects: ['KD-FILE-ORPHAN-ON-REPLACE'],
+    capabilities: storage.IDB_SESSION_REPOSITORY_CAPABILITIES,
+    knownDefects: [...storage.IDB_KNOWN_DEFECTS],
   }
 }
 
