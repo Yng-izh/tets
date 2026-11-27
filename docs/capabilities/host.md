@@ -57,7 +57,7 @@
 | `src/components/messages/ReadingBars.tsx:106` | matchMedia 引入于 Chrome 9，83 必有 | 3 | 低 | 已有兜底 |
 | `src/components/settings/AppUpdateField.tsx:191` | AbortController 引入于 Chrome 66，83 必有（启动守卫也把它列进 REQUIRED）（启动守卫也把它列进 REQUIRED） | 3 | 低 | 已有兜底 |
 | `src/components/settings/AppUpdateField.tsx:322` | AbortController 引入于 Chrome 66，83 必有（启动守卫也把它列进 REQUIRED）（启动守卫也把它列进 REQUIRED） | 3 | 低 | 已有兜底 |
-| `src/components/settings/SettingsDialog.tsx:1124` | AbortController 引入于 Chrome 66，83 必有（启动守卫也把它列进 REQUIRED）（启动守卫也把它列进 REQUIRED） | 3 | 低 | 已有兜底 |
+| `src/components/settings/SettingsDialog.tsx:1141` | AbortController 引入于 Chrome 66，83 必有（启动守卫也把它列进 REQUIRED）（启动守卫也把它列进 REQUIRED） | 3 | 低 | 已有兜底 |
 | `src/features/attachments/upload.ts:56` | AbortController 引入于 Chrome 66，83 必有（启动守卫也把它列进 REQUIRED） | 3 | 低 | 已有兜底 |
 | `src/index.html:120` | Intl.DisplayNames 引入于 Chrome 81，勉强在 83 之内，但语言数据（ICU）齐不齐要实测 | 3 | 中 | 需动态验证 |
 | `src/index.html:227` | CSS.escape 引入于 Chrome 46，83 必有（启动守卫也把它列进 REQUIRED）（启动守卫也把它列进 REQUIRED） | 3 | 低 | 已有兜底 |

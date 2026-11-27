@@ -397,13 +397,15 @@ const FeedbackForm = ({
   }
 
   const copyTicket = async (id: string) => {
-    const ok = await copyText(id)
-    setCopied(ok)
-    if (ok) {
-      showToast({ key: 'copied' })
-    } else {
+    try {
+      await copyText(id)
+    } catch {
+      setCopied(false)
       showToast({ key: 'copyFailed', type: 'error' })
+      return
     }
+    setCopied(true)
+    showToast({ key: 'copied' })
   }
 
   /**
@@ -411,8 +413,13 @@ const FeedbackForm = ({
    * 只有时间 + msg 的「复制」等于让用户抄一句人话，meta 里的 `requestId` / `http.status` 才是能对上号的证据。
    */
   const copyLogEntry = async (entry: LogEntry) => {
-    const ok = await copyText(formatEntryForCopy(entry))
-    showToast(ok ? { key: 'feedbackLogCopied' } : { key: 'copyFailed', type: 'error' })
+    try {
+      await copyText(formatEntryForCopy(entry))
+    } catch {
+      showToast({ key: 'copyFailed', type: 'error' })
+      return
+    }
+    showToast({ key: 'feedbackLogCopied' })
   }
 
   /** 一行的渲染：时间 / kind / level / msg + 单条复制（触控目标 44px，见 Settings.module.css） */

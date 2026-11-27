@@ -54,7 +54,11 @@ export const CopyButton = ({ text }: { text: string }) => {
             setTooLarge(true)
             return
           }
-          if (!(await copyText(text))) {
+          try {
+            await copyText(text)
+          } catch {
+            // W10-05：拒绝即抛 —— 把返回值当布尔判断的旧写法里，失败分支已经是死代码，
+            // 真正的失败会带着 rejection 冲出 onClick（未处理），所以失败提示挪进 catch。
             showToast({ key: 'copyFailed' })
             return
           }

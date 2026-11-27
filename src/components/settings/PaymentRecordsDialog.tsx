@@ -66,8 +66,15 @@ export const PaymentRecordsDialog = ({ onClose }: { onClose: () => void }) => {
   }, [load])
 
   const copyCard = async (record: PaymentRecord) => {
-    const ok = await copyText(record.cardNo)
-    showToast(ok ? t('oursPayRecordsCopied') : t('oursPayRecordsCopyCard'))
+    try {
+      await copyText(record.cardNo)
+    } catch {
+      // W10-05：拒绝即抛。旧代码在这里拿 `ok === false` 当失败，用的是按钮文案（`oursPayRecordsCopyCard`），
+      // 读起来像「再点一次复制」而不是「没复制成功」—— 改成通用的 `copyFailed`。
+      showToast(t('copyFailed'))
+      return
+    }
+    showToast(t('oursPayRecordsCopied'))
   }
 
   return (

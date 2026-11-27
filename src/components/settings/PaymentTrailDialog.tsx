@@ -26,6 +26,7 @@ import { fetchCardTrail, fetchTrail, type CardTrailFetcher } from '../../service
 import { copyText } from '../../utils/clipboard.js'
 import { Button } from '../base/Button.js'
 import { Modal } from '../base/Modal.js'
+import { showToast } from '../base/toastState.js'
 import {
   CardTrailPanel,
   PaymentTrailView,
@@ -234,12 +235,19 @@ export const PaymentTrailDialog = ({
     }
   }, [openCardTrail])
 
-  const copyOrderNo = (outTradeNo: string) => {
+  const copyOrderNo = async (outTradeNo: string) => {
     if (onCopyOrderNo !== undefined) {
       onCopyOrderNo(outTradeNo)
       return
     }
-    void copyText(outTradeNo)
+    // W10-05：裸调 copyText 而丢弃它的 Promise（旧写法）会把「拒绝即抛」变成未处理的 rejection —— 自己接住并提示。
+    // 返回 Promise 是可接受的：`onCopyOrderNo` 的签名是 `(no: string) => void`，调用方（PaymentTrailView
+    // 的 onClick）不 await 它，而这里的失败已经在内部消化，不会漏成未捕获异常。
+    try {
+      await copyText(outTradeNo)
+    } catch {
+      showToast(t('copyFailed'))
+    }
   }
 
   // 渠道门禁的兜底：入口已经在设置里按 `kind === 'ours'` 拦过一次，这里再拦一次，

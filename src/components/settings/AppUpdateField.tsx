@@ -417,19 +417,26 @@ export const AppUpdateField = () => {
     }
   }
   const copyReport = async () => {
-    const ok = await copyText(
-      buildUpdateReport({
-        version: bundledApp().version,
-        versionCode: bundledApp().versionCode,
-        channel: CHANNEL_LABEL[channel].zh,
-        native,
-        checkedAt,
-        outcome: outcome?.text,
-        code: outcome?.code,
-        base,
-      })
-    )
-    setCopyState(ok ? 'done' : 'failed')
+    try {
+      await copyText(
+        buildUpdateReport({
+          version: bundledApp().version,
+          versionCode: bundledApp().versionCode,
+          channel: CHANNEL_LABEL[channel].zh,
+          native,
+          checkedAt,
+          outcome: outcome?.text,
+          code: outcome?.code,
+          base,
+        })
+      )
+    } catch {
+      // W10-05：剪贴板被拒就抛（`ClipboardAudioError('denied')`），不再有 `false` 可看 —— 只接住，
+      // 由按钮文案「复制失败，请长按选择」告诉用户下一步（这条路径没有 toast，提示在按钮上）。
+      setCopyState('failed')
+      return
+    }
+    setCopyState('done')
   }
   /**
    * 「手动下载最新版」的目标地址（#412 第 2 项）。判定本体在 services/updateManifest.ts 的
