@@ -10,5 +10,23 @@
     "same-runner": "同一台 runner 上第一次红、重跑绿（时序/首帧/端口竞态）。处置：自动重跑 + 登记；连续 3 次进 quarantine（每周提醒）。",
     "cross-runner": "同 commit + 同用例 + 结果不同 + runner 不同（机器快慢/负载差异）。处置：必须改成等终态（until 轮询），禁止加 sleep / 提高超时；不进 quarantine。"
   },
-  "tests": {}
+  "tests": {
+    "tests/unit/gate-negative-controls.test.mjs": {
+      "test": "tests/unit/gate-negative-controls.test.mjs",
+      "kind": "same-runner",
+      "firstSeen": "2026-11-27",
+      "count": 1,
+      "lastSeen": "2026-11-27",
+      "streak": 0,
+      "history": [
+        "2026-11-27T11:49:20.312Z"
+      ],
+      "runners": [],
+      "evidence": [],
+      "quarantinedAt": null,
+      "lastRemindedAt": null,
+      "lastGreen": "2026-11-27T13:39:00.968Z",
+      "lastRedAt": null
+    }
+  }
 }

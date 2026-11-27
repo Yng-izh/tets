@@ -76,19 +76,11 @@ export const CONFIG = {
 //   现在 max 必须与该 (rule,file,detail) 的**实际命中数逐一吻合**：超出即红（超出的那几处按违规报出），
 //   虚高也红（要求下调）。新增违规不得靠加条目或抬 max 放行：条目数上限 ALLOW_MAX 只能减，
 //   且既有条目的 max 也不得抬（改了就得在报告里说明为什么这处旧违规变多了）。
-export const ALLOW_MAX = { 'ARCH-UI-NO-INFRA': 9 }
+export const ALLOW_MAX = { 'ARCH-UI-NO-INFRA': 0 } // W8-01/02/03：10 条存量豁免全部清零，只减不增
 const UI = 'ARCH-UI-NO-INFRA'
 const LEGACY = '旧代码存量（59f9f84f 基线即存在）；迁移到用例/ViewModel 后删除条目并下调上限'
 export const ALLOWLIST = [
-  { rule: UI, file: 'src/components/messages/MessageFile.tsx', detail: 'src/services/chat/db.ts', max: 1, reason: `${LEGACY}：组件直接 loadFile 读 IndexedDB` },
-  { rule: UI, file: 'src/components/settings/ApiConfigFields.tsx', detail: 'src/services/api/client.ts', max: 1, reason: `${LEGACY}：组件直接 probeProvider 发网络请求` },
-  { rule: UI, file: 'src/components/settings/useApiKeyForm.ts', detail: 'src/services/api/client.ts', max: 1, reason: `${LEGACY}：hook 直接 verifyApiKey 发网络请求` },
-  { rule: UI, file: 'src/components/settings/AppUpdateField.tsx', detail: '@capacitor/core', max: 1, reason: `${LEGACY}：组件直接 registerPlugin 调原生桥` },
-  { rule: UI, file: 'src/components/settings/FeedbackDialog.tsx', detail: '@capacitor/core', max: 1, reason: `${LEGACY}：组件直接用 Capacitor 探测平台` },
-  { rule: UI, file: 'src/components/settings/OursServicesDialog.tsx', detail: 'src/services/ours/api.ts', max: 1, reason: `${LEGACY}：组件直接调 ours 业务 API` },
-  { rule: UI, file: 'src/components/settings/OursServicesDialog.tsx', detail: 'src/services/ours/transport.ts', max: 1, reason: `${LEGACY}：组件直接用 httpTransport/openPayLinkInApp` },
-  { rule: UI, file: 'src/components/settings/PaymentRecordsDialog.tsx', detail: 'src/services/ours/api.ts', max: 1, reason: `${LEGACY}：仅 type 导入 OursMessageKey（D01 要求 type-only 也算）` },
-  { rule: UI, file: 'src/components/settings/PaymentRecordsDialog.tsx', detail: 'src/services/ours/transport.ts', max: 1, reason: `${LEGACY}：组件直接用 httpTransport` },
+  // W8-01/02/03：ARCH-UI-NO-INFRA 9 条 + ARCH-PURE-NONDET 1 条全部清零。新增违规不得再加条目。
 ]
 
 // ───────────────────────── 源码解析 ─────────────────────────
