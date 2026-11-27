@@ -229,6 +229,7 @@
           "tests/golden/g05-*.test.mjs"
         ],
         "src/services/exportText.ts": ["tests/unit/export-text-bridge.test.mjs", "tests/unit/domain05-export-contract.test.mjs", "tests/integration/domain05-ui-export-import.test.mjs"],
+        "src/services/chat/protection/snapshotCrypto.ts": ["tests/unit/w5-snapshot-crypto.test.mjs"],
         "src/services/limits.ts": ["tests/unit/limits-config.test.mjs", "tests/unit/domain05-import-limit-table.test.mjs"],
         "src/components/settings/SettingsDialog.tsx": [
           "tests/unit/domain05-*.test.mjs",
