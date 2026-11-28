@@ -73,6 +73,19 @@ export type {
   TimeoutPort,
   WebViewIdbHost,
 } from './webviewIdbExtractor.js'
+// W14-08：会话级分支来源的投影与三分账（`branchOf` → `sessions.branch_of_*` 两列）。
+export {
+  parseBranchOrigin,
+  projectSessionBranches,
+  summarizeSessionBranchLedger,
+} from './sessionBranchProjection.js'
+export type {
+  BranchOriginRecord,
+  SessionBranchAnomaly,
+  SessionBranchLedger,
+  SessionBranchOrigin,
+  SessionBranchProjectionResult,
+} from './sessionBranchProjection.js'
 export { exportLegacySnapshot } from './exporter.js'
 export { reconcileStaged } from './reconcile.js'
 export { estimateStagingBytes, stageSnapshot, commitStaging } from './staging.js'
@@ -92,7 +105,7 @@ export {
   LEGACY_STORE_PRIMARY_KEYS,
   LEGACY_STORE_STAGING_TABLES,
   LEGACY_STORE_TARGET_TABLES,
-  LEGACY_UNPROJECTED_FIELDS,
+  LEGACY_SESSION_BRANCH_FIELDS,
   RECONCILE_CHECKS,
   STAGING_META_KEYS,
 } from './types.js'

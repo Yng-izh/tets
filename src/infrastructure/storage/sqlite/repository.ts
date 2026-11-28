@@ -166,6 +166,60 @@ const splitFieldOfRole = (role: unknown): 'blocks' | 'files' | null => {
   return null
 }
 
+/**
+ * 分支来源 → 两列（W14-08）。`branchOf = { sessionId, messageId }`（上游 #831 / W13-05 fork.ts）。
+ *
+ * 为什么在这里校验而不是「不是对象就当 NULL」：分支来源决定 UI 上「这条会话从哪来」，
+ * 写坏了就会被渲染成「没有来源」——那与「真的没分支」在界面上无法区分，
+ * 属于必须失败关闭的静默降级。所以形状不对一律抛 `StorageIntegrityError`。
+ *
+ * `messageId` 允许 null（W13-05：从未有任何消息的会话也能被分叉，`branchOf.messageId === null`）。
+ */
+const branchColumnsOf = (
+  value: unknown,
+): { readonly sessionId: string | null; readonly messageId: string | null } => {
+  if (value === undefined || value === null) {
+    return { sessionId: null, messageId: null }
+  }
+  const branch = asObject(value, 'sessions.branchOf')
+  const branchSessionId = branch.sessionId
+  if (typeof branchSessionId !== 'string' || branchSessionId.length === 0) {
+    throw new StorageIntegrityError(
+      `sessions.branchOf.sessionId 期望非空 TEXT，实际 ${typeof branchSessionId}（${String(branchSessionId)}）`,
+    )
+  }
+  const branchMessageId = branch.messageId
+  if (branchMessageId === undefined || branchMessageId === null) {
+    return { sessionId: branchSessionId, messageId: null }
+  }
+  if (typeof branchMessageId !== 'string') {
+    throw new StorageIntegrityError(
+      `sessions.branchOf.messageId 期望 TEXT 或 null，实际 ${typeof branchMessageId}（${String(branchMessageId)}）`,
+    )
+  }
+  return { sessionId: branchSessionId, messageId: branchMessageId }
+}
+
+/**
+ * 「某个会话分叉出去的会话」—— W14-08 加列 + 加索引后**才**做得成的查询。
+ * 返回的 `messageId` 是分叉点（`null` = 从空白会话分叉而来）。父会话可能已被删除：
+ * 子会话的 `branch_of_session_id` 是故意保留的悬空引用（见 `schema.ts` 的列注释），
+ * 本函数不假设父还在。
+ */
+export const readSessionBranches = async (
+  driver: SqliteDriverPort,
+  sessionId: string,
+): Promise<readonly { readonly sessionId: string; readonly messageId: string | null }[]> => {
+  const statement = await driver.prepare(
+    'SELECT id, branch_of_message_id FROM sessions WHERE branch_of_session_id = ? ORDER BY id ASC',
+  )
+  const rows = await statement.all([sessionId])
+  return rows.map((row) => ({
+    sessionId: asText(row.id, 'sessions.id'),
+    messageId: typeof row.branch_of_message_id === 'string' ? row.branch_of_message_id : null,
+  }))
+}
+
 export const createSqliteSessionRepository = (
   driver: SqliteDriverPort,
   options: SqliteSessionRepositoryOptions = {},
@@ -319,13 +373,16 @@ export const createSqliteSessionRepository = (
     const updatedAt = asInteger(envelope.updatedAt as SqlValue | undefined, 'sessions.updatedAt')
     const pinnedAt = envelope.pinnedAt
     const rootMessageId = envelope.rootMessageId
+    // W14-08：分支来源**既进 payload 也进具名列**（双写）。列是查询投影（会话列表按分支分组），
+    // payload 里那份保证老读路径与「未知字段不丢」的口径不变。
+    const branch = branchColumnsOf(envelope.branchOf)
     // `INSERT OR REPLACE`：整会话覆盖写（能力声明 writeConflict='last-write-wins'）。
     // REPLACE 先删旧行，外键级联把旧消息/块/引用一起带走 —— 这正是「不留残余旧消息」的保证。
     await run(
       scope,
       `INSERT OR REPLACE INTO sessions
-        (id, title, created_at, updated_at, pinned_at, root_message_id, message_count, schema_version, payload)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, title, created_at, updated_at, pinned_at, root_message_id, branch_of_session_id, branch_of_message_id, message_count, schema_version, payload)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         sessionId,
         title,
@@ -333,6 +390,8 @@ export const createSqliteSessionRepository = (
         updatedAt,
         pinnedAtColumn(pinnedAt, 'sessions.pinnedAt'),
         typeof rootMessageId === 'string' ? rootMessageId : null,
+        branch.sessionId,
+        branch.messageId,
         messageCount,
         sessionsVersion,
         jsonText(envelope),
