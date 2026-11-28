@@ -25,6 +25,27 @@ export const MAX_APK_BYTES = 50 * 1024 * 1024
 export type ArtifactVariant = 'internal' | 'standard'
 /** 发布渠道（stable|prerelease）——别名指到共享枚举，别再另写字面量 */
 export type UpdateChannel = BuildType
+/**
+ * 更新档位（W13-06 / W15-07）：清单里每条版本可选声明的强更级别。
+ * 合法值为 `'normal' | 'soft' | 'forced'`；缺省或非法值不填（交由 `startupGate.ts` 按 `normal` fail-open 处理）。
+ */
+export type UpdateTier = 'normal' | 'soft' | 'forced'
+
+const UPDATE_TIERS: readonly UpdateTier[] = ['normal', 'soft', 'forced']
+
+export const isUpdateTier = (value: unknown): value is UpdateTier =>
+  typeof value === 'string' && (UPDATE_TIERS as readonly string[]).includes(value)
+
+const parseUpdateTier = (row: Record<string, unknown>): UpdateTier | undefined => {
+  const raw =
+    row.updateTier !== undefined
+      ? row.updateTier
+      : row.update_tier !== undefined
+        ? row.update_tier
+        : row.tier
+  return isUpdateTier(raw) ? raw : undefined
+}
+
 export interface UpdateRelease {
   version: string
   versionCode: number
@@ -34,6 +55,7 @@ export interface UpdateRelease {
   buildType?: UpdateChannel
   artifactVariant?: ArtifactVariant
   sha256?: string
+  updateTier?: UpdateTier
 }
 /**
  * 「没有可装版本」的可解释原因（Issue #377）。
@@ -117,6 +139,7 @@ export const parseManifest = (input: unknown): UpdateRelease[] => {
       throw new Error('INVALID_RELEASE')
     }
     releaseUrl(value.file)
+    const updateTier = parseUpdateTier(value)
     return {
       version: value.version,
       versionCode: Number(value.versionCode),
@@ -132,6 +155,7 @@ export const parseManifest = (input: unknown): UpdateRelease[] => {
         typeof value.sha256 === 'string' && /^[a-f0-9]{64}$/.test(value.sha256)
           ? value.sha256
           : undefined,
+      ...(updateTier !== undefined ? { updateTier } : {}),
     }
   })
 }
