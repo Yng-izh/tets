@@ -23,15 +23,16 @@ import {
   channelKindOf,
   degradeUnavailable,
   gateAttachmentSend,
+  isAttachmentParseError,
   removeBlockedAttachments,
   supportsDocumentAttachments,
   type ChannelKind,
   type DegradedAttachmentItem,
   type DraftAttachment,
   type GateResult,
-} from '../../../../../src/features/attachments/providerCapabilityGate.js'
-import { isAttachmentParseError, type ParserErrorCode } from '../../../../../src/features/attachments/parserPort.js'
-import { branchPointOf } from '../../../../../src/features/sessions/domain/fork.js'
+  type ParserErrorCode,
+} from '../../../../../src/features/attachments/index.js'
+import { branchPointOf } from '../../../../../src/features/sessions/index.js'
 import { formatW14_04, w14_04Zh, type W14_04Key } from '../../../../../src/i18n/fragments/w14-04.js'
 import type { Session } from '../../../../../src/services/contracts/chat.js'
 import {
@@ -468,9 +469,30 @@ export interface ComposerAttachmentInput {
   readonly drafts: readonly DraftAttachment[]
 }
 
+/**
+ * 渠道标识归一（presentation 层兼容模型的 `SourceRowId`）：
+ *   · `'deepseek-official'` → `'official'`（`sourceAccordion.ts` / 任务描述中的官方渠道名）
+ *   · `'thirdparty'` → `'third-party'`（`sourceAccordion.ts` 中的第三方渠道名）
+ *   · `'builtin'` → `'internal'`（`sourceAccordion.ts` 中的内置渠道名）
+ *   · 其余原样交给 `providerCapabilityGate` 的 `channelKindOf` / `gateAttachmentSend`。
+ */
+export const normalizeProviderKind = (providerKind: string): string => {
+  switch (providerKind.trim().toLowerCase()) {
+    case 'deepseek-official':
+      return 'official'
+    case 'thirdparty':
+      return 'third-party'
+    case 'builtin':
+      return 'internal'
+    default:
+      return providerKind
+  }
+}
+
 export const composerAttachmentView = (input: ComposerAttachmentInput): ComposerAttachmentView => {
-  const gate = gateAttachmentSend({ providerKind: input.providerKind, drafts: input.drafts })
-  const channel = channelKindOf(input.providerKind)
+  const normalizedKind = normalizeProviderKind(input.providerKind)
+  const gate = gateAttachmentSend({ providerKind: normalizedKind, drafts: input.drafts })
+  const channel = channelKindOf(normalizedKind)
   const first = gate.blocked[0]
   const blockedMessage =
     first === undefined
