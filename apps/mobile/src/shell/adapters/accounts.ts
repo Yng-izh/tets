@@ -16,8 +16,18 @@
  * 本层不认识任何域名，写死一个就等于开了第二个真源。
  */
 import { createConsumeAuthGateway, createConsumeTransport } from '../../../../../src/infrastructure/providers/index.js'
-import type { AccountGateway } from '../../../../../src/features/accounts/index.js'
+import type { ConsumeAuthGateway } from '../../../../../src/infrastructure/providers/index.js'
+import {
+  createAccountCache,
+  type AccountCachePort,
+  type AccountIdentity,
+  type AccountsDeps,
+  type SessionStorePort,
+  type StoredSession,
+  type TokenSlot,
+} from '../../../../../src/features/accounts/index.js'
 import type { NetworkPort } from '../../../../../src/services/net/port.js'
+import type { SecureStorePort } from '../../../../../src/services/platform/secureStore.js'
 
 /** token 三件事的窄接口（谁实现谁负责存哪；本层不假设存储介质）。 */
 export type MobileTokenSource = {
@@ -37,9 +47,10 @@ export type MobileAccountGatewayWiring = {
   readonly nowMs?: () => number
   /** 设备码来源（注册时可选带上；回 null 就不带这个字段）。 */
   readonly readDeviceId?: () => string | null
+  readonly readIdentity?: () => AccountIdentity | null
 }
 
-export const createMobileAccountGateway = (wiring: MobileAccountGatewayWiring): AccountGateway => {
+export const createMobileAccountGateway = (wiring: MobileAccountGatewayWiring): ConsumeAuthGateway => {
   const transport = createConsumeTransport({
     network: wiring.network,
     baseUrl: wiring.baseUrl,
@@ -51,5 +62,200 @@ export const createMobileAccountGateway = (wiring: MobileAccountGatewayWiring): 
     transport,
     ...(wiring.nowMs === undefined ? {} : { nowMs: wiring.nowMs }),
     ...(wiring.readDeviceId === undefined ? {} : { readDeviceId: wiring.readDeviceId }),
+    ...(wiring.readIdentity === undefined ? {} : { readIdentity: wiring.readIdentity }),
   })
+}
+
+export const ACCOUNT_SECURE_PREFIX = 'jingluo.auth.'
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const parseStoredSession = (raw: string | null): StoredSession | null => {
+  if (raw === null || raw.trim() === '') {
+    return null
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  if (!isRecord(parsed) || !isRecord(parsed.identity) || !isRecord(parsed.token)) {
+    return null
+  }
+  const { accountId, email, displayName } = parsed.identity
+  const { accessToken, refreshToken, expiresAtMs } = parsed.token
+  if (
+    typeof accountId !== 'string' ||
+    accountId === '' ||
+    typeof email !== 'string' ||
+    typeof displayName !== 'string' ||
+    typeof accessToken !== 'string' ||
+    accessToken === '' ||
+    (refreshToken !== null && typeof refreshToken !== 'string') ||
+    typeof expiresAtMs !== 'number' ||
+    !Number.isFinite(expiresAtMs)
+  ) {
+    return null
+  }
+  const identity: AccountIdentity = { accountId, email, displayName }
+  const token: TokenSlot = { accessToken, refreshToken, expiresAtMs }
+  return { identity, token }
+}
+
+/**
+ * 基于 `SecureStorePort` 的账号会话与模型 Key 存储（W15-02）。
+ * token 槽（`session:<accountId>`）与模型 Key 槽（`modelkey:<accountId>`）分立，
+ * 并维护一份账号索引（`index`）以支持 `listAccountIds()`。
+ */
+export const createMobileAccountSessionStore = (
+  secureStore: SecureStorePort,
+  prefix: string = ACCOUNT_SECURE_PREFIX,
+): SessionStorePort => {
+  const sessionKey = (accountId: string): string => `${prefix}session:${accountId}`
+  const modelKey = (accountId: string): string => `${prefix}modelkey:${accountId}`
+  const indexKey = `${prefix}index`
+
+  const readIndex = async (): Promise<readonly string[]> => {
+    const raw = await secureStore.get(indexKey)
+    if (raw === null || raw.trim() === '') {
+      return []
+    }
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      return Array.isArray(parsed)
+        ? parsed.filter((item): item is string => typeof item === 'string' && item.length > 0)
+        : []
+    } catch {
+      return []
+    }
+  }
+
+  const writeIndex = async (ids: readonly string[]): Promise<void> => {
+    await secureStore.set(indexKey, JSON.stringify([...new Set(ids)]))
+  }
+
+  return {
+    readSession: async (accountId) => {
+      if (accountId.trim() === '') {
+        return null
+      }
+      return parseStoredSession(await secureStore.get(sessionKey(accountId)))
+    },
+    writeSession: async (session) => {
+      const accountId = session.identity.accountId.trim()
+      if (accountId === '') {
+        throw new Error('拒绝写入空 accountId 的会话')
+      }
+      await secureStore.set(sessionKey(accountId), JSON.stringify(session))
+      const current = await readIndex()
+      if (!current.includes(accountId)) {
+        await writeIndex([...current, accountId])
+      }
+    },
+    dropSession: async (accountId) => {
+      if (accountId.trim() === '') {
+        return
+      }
+      await secureStore.remove(sessionKey(accountId))
+      const current = await readIndex()
+      if (current.includes(accountId)) {
+        await writeIndex(current.filter((id) => id !== accountId))
+      }
+    },
+    readModelKey: async (accountId) => {
+      if (accountId.trim() === '') {
+        return null
+      }
+      return secureStore.get(modelKey(accountId))
+    },
+    writeModelKey: async (accountId, key) => {
+      const id = accountId.trim()
+      if (id === '') {
+        throw new Error('拒绝写入空 accountId 的模型 Key')
+      }
+      if (key === null || key === '') {
+        await secureStore.remove(modelKey(id))
+        return
+      }
+      await secureStore.set(modelKey(id), key)
+    },
+    listAccountIds: () => readIndex(),
+  }
+}
+
+export type MobileAccountsDepsInput = {
+  readonly network: NetworkPort
+  readonly secureStore: SecureStorePort
+  readonly baseUrl: string
+  readonly tokens?: MobileTokenSource
+  readonly cache?: AccountCachePort
+  readonly store?: SessionStorePort
+  readonly nowMs?: () => number
+  readonly readDeviceId?: () => string | null
+  readonly onSessionLost?: () => void
+}
+
+export const createMobileAccountsDeps = (
+  input: MobileAccountsDepsInput,
+): AccountsDeps & {
+  readonly gateway: ConsumeAuthGateway
+  readonly readAccessToken: () => string | null
+  readonly readAccountId: () => string
+} => {
+  const store = input.store ?? createMobileAccountSessionStore(input.secureStore)
+  const cache = input.cache ?? createAccountCache()
+  let latestAccessToken: string | null = null
+  let latestAccountId = 'default'
+
+  const wrappedStore: SessionStorePort = {
+    readSession: async (accountId) => {
+      const session = await store.readSession(accountId)
+      if (session !== null) {
+        latestAccessToken = session.token.accessToken
+        latestAccountId = session.identity.accountId
+      }
+      return session
+    },
+    writeSession: async (session) => {
+      latestAccessToken = session.token.accessToken
+      latestAccountId = session.identity.accountId
+      await store.writeSession(session)
+    },
+    dropSession: async (accountId) => {
+      latestAccessToken = null
+      await store.dropSession(accountId)
+    },
+    readModelKey: (accountId) => store.readModelKey(accountId),
+    writeModelKey: (accountId, key) => store.writeModelKey(accountId, key),
+    listAccountIds: () => store.listAccountIds(),
+  }
+
+  const defaultTokens: MobileTokenSource = {
+    readAccessToken: () => latestAccessToken,
+    refreshOnce: async () => null,
+    onSessionLost: () => {
+      latestAccessToken = null
+      input.onSessionLost?.()
+    },
+  }
+
+  const tokens = input.tokens ?? defaultTokens
+
+  const gateway = createMobileAccountGateway({
+    network: input.network,
+    baseUrl: input.baseUrl,
+    tokens,
+    ...(input.nowMs === undefined ? {} : { nowMs: input.nowMs }),
+    ...(input.readDeviceId === undefined ? {} : { readDeviceId: input.readDeviceId }),
+  })
+
+  return {
+    gateway,
+    store: wrappedStore,
+    cache,
+    readAccessToken: () => tokens.readAccessToken(),
+    readAccountId: () => latestAccountId,
+  }
 }
