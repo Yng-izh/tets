@@ -7,6 +7,23 @@
 export { WalletScreen, type WalletScreenProps } from './WalletScreen.js'
 export { WALLET_IDS, walletOrderRowId } from './walletTestIds.js'
 export {
+  createGatewayAutoRedeem,
+  createWalletRuntimeDeps,
+  isRedeemWired,
+  runWalletPayReturn,
+  runWalletStartup,
+  type PayReturnServerOutcome,
+  type PendingOrderInput,
+  type RedeemOutcomeInput,
+  type RunWalletPayReturnOutcome,
+  type RunWalletStartupOutcome,
+  type WalletContainerLike,
+  type WalletDispatch,
+  type WalletFactsSnapshot,
+  type WalletOrderInput,
+  type WalletRuntimeDeps,
+} from './walletRuntime.js'
+export {
   CURRENCY_SYMBOL,
   balanceCardOf,
   cardDisplayOf,
