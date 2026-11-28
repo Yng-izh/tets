@@ -25,7 +25,7 @@ import * as DocumentPicker from 'expo-document-picker'
 
 import { AppText, AttachmentChip, CHAT_TOOL_IDS, useTokens } from '@jingluo/ui-native'
 
-import type { DraftAttachment } from '../../../../../src/features/attachments/providerCapabilityGate.js'
+import type { DraftAttachment } from '../../../../../src/features/attachments/index.js'
 import {
   attachmentView,
   chatRichText,
@@ -43,8 +43,9 @@ export interface PickedDocument {
 }
 
 export interface AttachmentTrayProps {
-  /** 渠道标识（`services/api/providers.ts` 的原始 kind 或 `ChannelKind` 都收） */
-  readonly providerKind: string
+  /** 渠道标识（`services/api/providers.ts` 的原始 kind、`ChannelKind` 或 `deepseek-official` 都收；也可传 `channel` 别名） */
+  readonly providerKind?: string
+  readonly channel?: string
   readonly drafts: readonly DraftAttachment[]
   readonly onDraftsChange: (next: readonly DraftAttachment[]) => void
   /**
@@ -86,9 +87,10 @@ export function AttachmentTray(props: AttachmentTrayProps): ReactNode {
   const [busy, setBusy] = useState(false)
   const counter = useRef(0)
 
+  const effectiveProviderKind = props.providerKind ?? props.channel ?? 'unknown'
   const view = useMemo(
-    () => composerAttachmentView({ providerKind: props.providerKind, drafts: props.drafts }),
-    [props.providerKind, props.drafts]
+    () => composerAttachmentView({ providerKind: effectiveProviderKind, drafts: props.drafts }),
+    [effectiveProviderKind, props.drafts]
   )
 
   const setView = (attachmentId: string, next: AttachmentView): void => {

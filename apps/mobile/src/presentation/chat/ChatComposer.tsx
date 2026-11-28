@@ -22,6 +22,7 @@ import { StyleSheet, TextInput, View } from 'react-native'
 import { AppText, Button, TEST_IDS, useTokens } from '@jingluo/ui-native'
 
 import { isSubmitKey } from './imeGuard.js'
+import { AttachmentTray, type AttachmentTrayProps } from './AttachmentTray.js'
 import type { ComposerBlockedReason } from './chatScreenModel.js'
 
 /**
@@ -62,6 +63,8 @@ export interface ChatComposerProps {
   readonly onChangeDraft: (text: string) => void
   readonly onCompositionStart: () => void
   readonly onCompositionEnd: () => void
+  /** W15-04：可选的输入区文档附件托盘配置（未提供时不渲染托盘，完全向后兼容） */
+  readonly attachmentTray?: AttachmentTrayProps
 }
 
 export function ChatComposer(props: ChatComposerProps): ReactNode {
@@ -81,6 +84,7 @@ export function ChatComposer(props: ChatComposerProps): ReactNode {
         },
       ]}
     >
+      {props.attachmentTray === undefined ? null : <AttachmentTray {...props.attachmentTray} />}
       <CompositionTextInput
         testID={TEST_IDS.chat.composerInput}
         value={props.draft}

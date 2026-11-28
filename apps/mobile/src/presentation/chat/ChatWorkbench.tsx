@@ -19,9 +19,16 @@ import { FlashList, type FlashListRef } from '@shopify/flash-list'
 import { AppText, Button, EmptyState, ErrorState, MessageBubble, TEST_IDS, useTokens } from '@jingluo/ui-native'
 
 import { BranchSwitcher } from './BranchSwitcher.js'
+import {
+  BranchFromHereDialog,
+  BranchFromHereEntry,
+  type BranchCreationResult,
+} from './BranchFromHereDialog.js'
 import { ChatComposer } from './ChatComposer.js'
+import type { AttachmentTrayProps } from './AttachmentTray.js'
+import { RichMessageBody, type RichCopyPayload } from './RichMessageBody.js'
 import type { ChatScreenActions } from './chatScreenCore.js'
-import { branchChipOf, type ComposerBlockedReason, type WorkbenchView } from './chatScreenModel.js'
+import { branchChipOf, type ChatSession, type ComposerBlockedReason, type WorkbenchView } from './chatScreenModel.js'
 import { CHAT_WORKBENCH_IDS, chatInterruptedRowId } from './chatTestIds.js'
 import { interruptedCharsOf, recoveryBanner, type RecoveryTone } from './checkpointRecovery.js'
 import type { MessageItemView } from './chatViewModel.js'
@@ -50,11 +57,36 @@ export interface ChatWorkbenchLabels {
   readonly interruptedSuffix: string
 }
 
+export interface ChatWorkbenchBranchDialogProps {
+  readonly visible: boolean
+  readonly session: ChatSession
+  readonly atMessageId: string
+  readonly createBranch: (input: {
+    readonly sessionId: string
+    readonly atMessageId: string
+  }) => Promise<BranchCreationResult>
+  readonly onCreated: (sessionId: string) => void
+  readonly onCancel: () => void
+}
+
 export interface ChatWorkbenchProps {
   readonly view: WorkbenchView
   readonly labels: ChatWorkbenchLabels
   readonly insets: { readonly top: number; readonly bottom: number }
   readonly actions: ChatScreenActions
+  /**
+   * W15-04：启用富文本正文渲染（代码块行号/换行/复制/下载、公式 TeX 复制、表格 GFM 复制）。
+   * 提供 `onCopyText` 或 `onDownloadCode` 或 `richText={true}` 时自动用 `RichMessageBody` 注入 `MessageBubble.renderText`。
+   */
+  readonly richText?: boolean
+  readonly onCopyText?: (payload: RichCopyPayload) => void
+  readonly onDownloadCode?: (payload: { readonly fileName: string; readonly text: string }) => void
+  /** W15-04：在每条消息下方（与 `BranchSwitcher` 并列）提供「从这里分支」入口 */
+  readonly onRequestBranchFromHere?: (messageId: string) => void
+  /** W15-04：「从这里分支」确认弹层（受控，不引入内部 useState） */
+  readonly branchDialog?: ChatWorkbenchBranchDialogProps | null
+  /** W15-04：输入区文档附件托盘配置（透传给 `ChatComposer`） */
+  readonly attachmentTray?: AttachmentTrayProps
 }
 
 const blockedLabelOf = (view: WorkbenchView, labels: ChatWorkbenchLabels): string | undefined => {
@@ -119,10 +151,14 @@ export function ChatWorkbench(props: ChatWorkbenchProps): ReactNode {
   const recovery = recoveryBanner(view.recovery)
   const recoveryColors = toneColors(recovery.tone, tokens)
 
+  const useRichBody =
+    props.richText === true || props.onCopyText !== undefined || props.onDownloadCode !== undefined
+
   const renderItem = (info: { readonly item: MessageItemView; readonly index: number }): ReactElement => {
     const item = info.item
     const chip = branchChipOf(view, item.id)
     const savedChars = interruptedCharsOf(view.recovery, item.id)
+    const showBranchFromHere = props.onRequestBranchFromHere !== undefined
     return (
       <View>
         <MessageBubble
@@ -132,6 +168,17 @@ export function ChatWorkbench(props: ChatWorkbenchProps): ReactNode {
           status={item.status}
           statusLabel={statusLabelOf(item, labels)}
           streamingLabel={labels.streaming}
+          renderText={
+            useRichBody
+              ? (markdown: string) => (
+                  <RichMessageBody
+                    text={markdown}
+                    onCopy={(payload) => props.onCopyText?.(payload)}
+                    onDownloadCode={(payload) => props.onDownloadCode?.(payload)}
+                  />
+                )
+              : undefined
+          }
         />
         {savedChars === null ? null : (
           <View style={[styles.meta, { paddingHorizontal: tokens.space.lg }]}>
@@ -140,15 +187,23 @@ export function ChatWorkbench(props: ChatWorkbenchProps): ReactNode {
             </AppText>
           </View>
         )}
-        {chip === null ? null : (
-          <View style={[styles.meta, { paddingHorizontal: tokens.space.lg }]}>
-            <BranchSwitcher
-              chip={chip}
-              previousLabel={labels.branchPrev}
-              nextLabel={labels.branchNext}
-              disabled={view.streaming}
-              onSelect={props.actions.switchVersion}
-            />
+        {chip === null && !showBranchFromHere ? null : (
+          <View style={[styles.meta, styles.branchRow, { paddingHorizontal: tokens.space.lg, gap: tokens.space.sm }]}>
+            {chip === null ? null : (
+              <BranchSwitcher
+                chip={chip}
+                previousLabel={labels.branchPrev}
+                nextLabel={labels.branchNext}
+                disabled={view.streaming}
+                onSelect={props.actions.switchVersion}
+              />
+            )}
+            {showBranchFromHere ? (
+              <BranchFromHereEntry
+                disabled={view.streaming}
+                onPress={() => props.onRequestBranchFromHere?.(item.id)}
+              />
+            ) : null}
           </View>
         )}
       </View>
@@ -259,7 +314,19 @@ export function ChatWorkbench(props: ChatWorkbenchProps): ReactNode {
         onChangeDraft={props.actions.draftChange}
         onCompositionStart={props.actions.compositionStart}
         onCompositionEnd={props.actions.compositionEnd}
+        attachmentTray={props.attachmentTray}
       />
+
+      {props.branchDialog == null ? null : (
+        <BranchFromHereDialog
+          visible={props.branchDialog.visible}
+          session={props.branchDialog.session}
+          atMessageId={props.branchDialog.atMessageId}
+          createBranch={props.branchDialog.createBranch}
+          onCreated={props.branchDialog.onCreated}
+          onCancel={props.branchDialog.onCancel}
+        />
+      )}
     </KeyboardAvoidingView>
   )
 }
@@ -272,6 +339,7 @@ const styles = StyleSheet.create({
   banner: { borderWidth: 1, borderRadius: 10, marginHorizontal: 12, marginTop: 8, padding: 10, gap: 4 },
   listWrap: { flex: 1 },
   meta: { paddingBottom: 4 },
+  branchRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap' },
   jumpWrap: jumpAnchorStyle,
 })
 
