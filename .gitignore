@@ -62,3 +62,6 @@ dl-release-token*
 # 之所以写进 .gitignore 而不是靠「提交时留意」：这些文件每次跑门禁都会变，
 # 靠人记不住，只要漏一次就会再把过程产物混进产品仓库。
 02-交付台账/
+
+# W14-06：expo prebuild 生成的 android 工程是生成物，不入库（Gradle 产物数百 MB）
+apps/mobile/android/
