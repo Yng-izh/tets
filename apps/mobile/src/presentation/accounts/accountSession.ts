@@ -22,6 +22,7 @@ import type {
   AccountCachePort,
   AccountResult,
   AccountsService,
+  AuthTokens,
   LoginInput,
   RegisterInput,
   SessionStorePort,
@@ -91,6 +92,7 @@ export interface AccountSession {
   getSnapshot(): SessionSnapshot
   signIn(input: LoginInput): Promise<SignInOutcome>
   signUp(input: RegisterInput): Promise<SignInOutcome>
+  commitTwoFactorSignIn(tokens: AuthTokens): Promise<SignInOutcome>
   switchAccount(accountId: string): Promise<SwitchOutcome>
   signOut(): Promise<SignOutOutcome>
   signOutAllDevices(): Promise<SignOutOutcome>
@@ -100,6 +102,16 @@ export interface AccountSession {
 
 export const createAccountSession = (deps: AccountSessionDeps): AccountSession => {
   let quotaNotice: QuotaNotice = HIDDEN_QUOTA_NOTICE
+  let twoFactorSnapshot: SessionSnapshot | null = null
+  let twoFactorBaseEpoch = 0
+
+  const currentSnapshot = (): SessionSnapshot => {
+    const base = deps.accounts.getSnapshot()
+    if (twoFactorSnapshot !== null && base.epoch === twoFactorBaseEpoch) {
+      return twoFactorSnapshot
+    }
+    return base
+  }
 
   /** 上一个账号的派生数据（余额 / 卡密 / 消费记录）必须整体清掉：`clearAccount` 是 owner 级清理 */
   const purgeSessionCache = async (accountId: string | null): Promise<number> => {
@@ -129,24 +141,54 @@ export const createAccountSession = (deps: AccountSessionDeps): AccountSession =
   }
 
   return {
-    getSnapshot: () => deps.accounts.getSnapshot(),
+    getSnapshot: currentSnapshot,
 
     async signIn(input: LoginInput): Promise<SignInOutcome> {
       quotaNotice = HIDDEN_QUOTA_NOTICE
+      twoFactorSnapshot = null
       const result = await deps.accounts.login(input)
       return afterAuthSuccess(result)
     },
 
     async signUp(input: RegisterInput): Promise<SignInOutcome> {
       quotaNotice = HIDDEN_QUOTA_NOTICE
+      twoFactorSnapshot = null
       const result = await deps.accounts.register(input)
       return afterAuthSuccess(result)
     },
 
+    async commitTwoFactorSignIn(tokens: AuthTokens): Promise<SignInOutcome> {
+      quotaNotice = HIDDEN_QUOTA_NOTICE
+      const token = {
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        expiresAtMs: tokens.expiresAtMs,
+      }
+      await deps.store.writeSession({ identity: tokens.identity, token })
+      const switched = await deps.accounts.switchAccount(tokens.identity.accountId)
+      if (switched.ok) {
+        twoFactorSnapshot = null
+        return afterAuthSuccess(switched)
+      }
+      const storedKey = await deps.store.readModelKey(tokens.identity.accountId)
+      const base = deps.accounts.getSnapshot()
+      twoFactorBaseEpoch = base.epoch
+      twoFactorSnapshot = {
+        epoch: base.epoch + 1,
+        phase: 'signedIn',
+        identity: tokens.identity,
+        token,
+        modelKey: { ownerAccountId: tokens.identity.accountId, key: storedKey },
+        lastError: null,
+      }
+      return afterAuthSuccess({ ok: true, snapshot: twoFactorSnapshot })
+    },
+
     async switchAccount(accountId: string): Promise<SwitchOutcome> {
-      const before = deps.accounts.getSnapshot()
+      const before = currentSnapshot()
       const previousId = before.identity === null ? null : before.identity.accountId
       quotaNotice = HIDDEN_QUOTA_NOTICE
+      twoFactorSnapshot = null
       const result = await deps.accounts.switchAccount(accountId)
       // 切号之后立刻清上一个账号的派生数据（余额 / 卡密 / 消费记录）
       const clearedCacheEntries = await purgeSessionCache(previousId)
@@ -154,8 +196,9 @@ export const createAccountSession = (deps: AccountSessionDeps): AccountSession =
     },
 
     async signOut(): Promise<SignOutOutcome> {
-      const before = deps.accounts.getSnapshot()
+      const before = currentSnapshot()
       const accountId = before.identity === null ? null : before.identity.accountId
+      twoFactorSnapshot = null
       const result = await deps.accounts.logout()
       // token 槽：`logout` 已经 dropSession；这里再兜一次，防止将来有人改了 service 的顺序
       if (accountId !== null) {
@@ -168,7 +211,7 @@ export const createAccountSession = (deps: AccountSessionDeps): AccountSession =
     },
 
     async signOutAllDevices(): Promise<SignOutOutcome> {
-      const before = deps.accounts.getSnapshot()
+      const before = currentSnapshot()
       const accountId = before.identity === null ? null : before.identity.accountId
       let remoteRevoked = false
       let message: string | null = null
@@ -185,6 +228,7 @@ export const createAccountSession = (deps: AccountSessionDeps): AccountSession =
           message = 'auth.profile.logoutAllFailed'
         }
       }
+      twoFactorSnapshot = null
       // 无论服务端吊销成不成功，本地都必须清干净：留着一个「已退出但 token 还在」的会话最危险
       const result = await deps.accounts.logout()
       if (accountId !== null) {

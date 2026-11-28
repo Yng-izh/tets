@@ -82,7 +82,13 @@ export interface AccountsService {
 
 const toErrorBody = (error: unknown): AccountErrorBody => {
   if (error instanceof AccountError) {
-    return { kind: error.kind, message: error.message, status: error.status === null ? undefined : error.status }
+    return {
+      kind: error.kind,
+      message: error.message,
+      status: error.status === null ? undefined : error.status,
+      ...(error.challengeToken === undefined ? {} : { challengeToken: error.challengeToken }),
+      ...(error.twoFactorRequired === undefined ? {} : { twoFactorRequired: error.twoFactorRequired }),
+    }
   }
   if (error instanceof Error) {
     return { kind: 'network', message: error.message }

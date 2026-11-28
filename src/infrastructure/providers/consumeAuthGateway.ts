@@ -523,6 +523,44 @@ export const createConsumeAuthGateway = (deps: ConsumeAuthGatewayDeps): ConsumeA
     message: serverMessage(data) ?? fallbackText,
   })
 
+  const parseTwoFactorChallenge = (
+    body: unknown,
+    status: number | null,
+  ): AccountErrorBody | null => {
+    const record = unwrapTokenBody(body) ?? asRecord(body)
+    if (record === null) {
+      return null
+    }
+    if (readText(record, ['access_token', 'accessToken', 'token']) !== null) {
+      return null
+    }
+    const challengeToken = readText(record, ['challenge_token', 'challengeToken'])
+    const flag = readBoolean(record, [
+      'two_factor_required',
+      'twoFactorRequired',
+      'requires_2fa',
+      'requires2fa',
+      '2fa_required',
+    ])
+    const code = readText(record, ['code', 'error', 'error_code', 'reason'])?.toLowerCase() ?? null
+    const isTwoFactorCode =
+      code !== null &&
+      (code === 'two_factor_required' ||
+        code === 'requires_2fa' ||
+        code === '2fa_required' ||
+        code === 'mfa_required')
+    if (flag !== true && !isTwoFactorCode && challengeToken === null) {
+      return null
+    }
+    return {
+      kind: 'badResponse',
+      message: serverMessage(body) ?? '需要两步验证',
+      twoFactorRequired: true,
+      ...(challengeToken === null ? {} : { challengeToken }),
+      ...withStatus(status),
+    }
+  }
+
   const login = async (input: LoginInput, signal: CancelSignal): Promise<GatewayOutcome<AuthTokens>> => {
     const { result, cancelled } = await invoke<unknown>(
       {
@@ -538,7 +576,15 @@ export const createConsumeAuthGateway = (deps: ConsumeAuthGatewayDeps): ConsumeA
       return { kind: 'cancelled' }
     }
     if (!result.ok) {
+      const challenge = parseTwoFactorChallenge(result.body, result.status)
+      if (challenge !== null) {
+        return fail(challenge)
+      }
       return fail(mapCallFailure(result, 'login'))
+    }
+    const challenge = parseTwoFactorChallenge(result.data, result.status)
+    if (challenge !== null) {
+      return fail(challenge)
     }
     return readTokens(result.data, identityFromEmail(input.email))
   }
