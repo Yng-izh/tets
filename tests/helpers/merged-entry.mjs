@@ -42,6 +42,35 @@ const rel = (file) => path.relative(ROOT, toAbsolute(file)).split(path.sep).join
 /** 不参与快照/还原的内建（改动它们只会把还原逻辑自己搞坏） */
 const PINNED = new Set(['globalThis', 'undefined', 'Infinity', 'NaN'])
 
+/**
+ * W15-07：IndexedDB 全局构造器名单（`fake-indexeddb/auto` 挂载的那组）。
+ *
+ * 根因：同批次第一个测试文件执行 `await import('fake-indexeddb/auto')` 时，Node 的 ESM 模块缓存
+ * 记住了 `fake-indexeddb/auto` 已加载；若 `restoreGlobals` 把 `IDB*` / `indexedDB` 从 `globalThis`
+ * 上 `delete` 掉，同批次后续文件再 `await import('fake-indexeddb/auto')` 时会命中 ESM 缓存不再执行，
+ * 导致全局 `indexedDB` / `IDBDatabase` / `IDBRequest` 彻底消失（成批测试报 `ReferenceError: indexedDB is not defined`）。
+ *
+ * 修复策略：
+ *  1. 一旦批内某个文件挂载了 `IDB*` 构造器，保留它们不删除；
+ *  2. 若 `globalThis.IDBFactory` 是构造函数，每次文件切换还原时将 `globalThis.indexedDB` 重置为
+ *     `new globalThis.IDBFactory()` 全新干净实例 —— 既保证 `indexedDB` 全局一直可用，又让每个文件拥有
+ *     独立的内存库命名空间（前一个文件建的 `chat-demo` 库不会泄漏或阻塞后一个文件）。
+ */
+const IDB_CONSTRUCTOR_KEYS = new Set([
+  'IDBCursor',
+  'IDBCursorWithValue',
+  'IDBDatabase',
+  'IDBFactory',
+  'IDBIndex',
+  'IDBKeyRange',
+  'IDBObjectStore',
+  'IDBOpenDBRequest',
+  'IDBRecord',
+  'IDBRequest',
+  'IDBTransaction',
+  'IDBVersionChangeEvent',
+])
+
 const snapshotGlobals = () => {
   const snapshot = new Map()
   for (const key of Object.getOwnPropertyNames(globalThis)) {
@@ -52,8 +81,10 @@ const snapshotGlobals = () => {
 }
 
 const restoreGlobals = (snapshot) => {
+  const hasIdbFactory = typeof globalThis.IDBFactory === 'function'
   for (const key of Object.getOwnPropertyNames(globalThis)) {
     if (PINNED.has(key) || snapshot.has(key)) continue
+    if (hasIdbFactory && (IDB_CONSTRUCTOR_KEYS.has(key) || key === 'indexedDB')) continue
     try { delete globalThis[key] } catch { /* 不可删的内建：留着 */ }
   }
   for (const [key, descriptor] of snapshot) {
@@ -62,6 +93,11 @@ const restoreGlobals = (snapshot) => {
       if (current && current.value === descriptor.value && current.get === descriptor.get) continue
       Object.defineProperty(globalThis, key, descriptor)
     } catch { /* 只读内建：保持原样 */ }
+  }
+  if (typeof globalThis.IDBFactory === 'function') {
+    try {
+      globalThis.indexedDB = new globalThis.IDBFactory()
+    } catch { /* 自定义替身不支持无参 new 时保持原样 */ }
   }
 }
 

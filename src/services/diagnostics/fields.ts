@@ -184,33 +184,78 @@ const readEndpointTable = (): EndpointTable => {
   }
 }
 
-/** 只取 `scheme://host[:port]`：路径与 query 不参与比较（同一端点不同路径是同一台机器） */
-const originOf = (value: string): string | null => {
+/** 解析绝对 HTTP(S) URL 的 origin 与归一化 pathname（去尾部 `/`）；相对路径或非法 URL 返回 null */
+const parseEndpointUrl = (value: string): { origin: string; pathname: string } | null => {
+  if (!value) {
+    return null
+  }
   try {
     const url = new URL(value, 'http://redacted.local')
-    return `${url.protocol}//${url.host}`
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return null
+    }
+    const origin = `${url.protocol}//${url.host}`
+    if (origin === 'http://redacted.local' && !/^https?:\/\/redacted\.local(?::|\/|$)/i.test(value)) {
+      return null
+    }
+    const pathname = url.pathname.replace(/\/+$/, '')
+    return { origin, pathname }
   } catch {
     return null
   }
 }
 
+/** 请求路径是否命中端点配置的非根 pathname 前缀（按路径段边界匹配） */
+const matchesPathPrefix = (requestPath: string, basePath: string): boolean => {
+  if (!basePath) {
+    return false
+  }
+  return requestPath === basePath || requestPath.startsWith(`${basePath}/`)
+}
+
 /**
- * 把一次请求的地址映射成端点键。相对路径（同源请求）按当前页面 origin 兜底 —— 与 `redactHost` 同口径。
+ * 把一次请求的地址映射成端点键。
+ *
+ * W15-07：支持同域名多路径网关（如 `https://apia.ecsafe.cn/v1/chat` vs `/v1/invite` vs `/v1/feedback`）：
+ *   1. 优先在同 `origin` 下按**完整前缀（origin + 非空 pathname 前缀）最长匹配**；
+ *   2. 若没有任何非空 pathname 前缀命中，再回退到同 `origin` 下无路径（根路径 `/`）的端点，或首个同 `origin` 端点；
+ * 既 100% 兼容现有不同端口的端点表，又避免同网关域名下所有请求全部塌缩成 `chatBaseUrl`。
  * 认不出来一律 `other`：宁可粗一档，也不把一个自建中转错标成官方端点。
  */
 export const endpointKeyFromUrl = (url: string): EndpointKey => {
-  const origin = originOf(url)
-  if (!origin) {
+  const target = parseEndpointUrl(url)
+  if (!target) {
     return 'other'
   }
   const table = readEndpointTable()
-  for (const key of ['chatBaseUrl', 'inviteBaseUrl', 'feedbackUrl'] as const) {
-    const base = table[key]
-    if (base && originOf(base) === origin) {
-      return key
+  const keys = ['chatBaseUrl', 'inviteBaseUrl', 'feedbackUrl'] as const
+
+  let bestPathKey: EndpointKey | null = null
+  let bestPathLength = -1
+  let rootOriginKey: EndpointKey | null = null
+  let firstOriginKey: EndpointKey | null = null
+
+  for (const key of keys) {
+    const rawBase = table[key]
+    if (!rawBase) {
+      continue
+    }
+    const base = parseEndpointUrl(rawBase)
+    if (!base || base.origin !== target.origin) {
+      continue
+    }
+    firstOriginKey ??= key
+    if (!base.pathname) {
+      rootOriginKey ??= key
+      continue
+    }
+    if (matchesPathPrefix(target.pathname, base.pathname) && base.pathname.length > bestPathLength) {
+      bestPathKey = key
+      bestPathLength = base.pathname.length
     }
   }
-  return 'other'
+
+  return bestPathKey ?? rootOriginKey ?? firstOriginKey ?? 'other'
 }
 
 // ---------------------------------------------------------------- 状态

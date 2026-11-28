@@ -950,11 +950,17 @@ async function main() {
         const skipped = single.code === SKIP_CODE
         const skipReason = skipped ? (/SKIP\(env\) (.+)/.exec(single.tail.join(''))?.[1] ?? '环境不满足').trim() : ''
         const status = single.ok ? 'PASS' : skipped ? 'SKIP(env)' : single.timedOut ? 'TIMEOUT' : 'FAIL'
-        say(`<< ${status} ${red.file}（单文件重跑${red.ok === single.ok ? '' : '，与批内结果不同'}）(${single.ms}ms)`)
+        const verdictNote = single.ok
+          ? '单跑绿 → 批次串扰'
+          : skipped
+            ? '单跑 SKIP(env)'
+            : '批内红 + 单跑仍红 → 真红 FAIL'
+        say(`<< ${status} ${red.file}（单文件重跑：${verdictNote}）(${single.ms}ms)`)
         const index = unitResults.findIndex((entry) => entry.file === red.file)
         unitResults[index] = {
           ...unitResults[index],
           ...single,
+          ok: Boolean(single.ok),
           file: red.file,
           layer: item.layer,
           skipped,
