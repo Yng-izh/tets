@@ -18,7 +18,7 @@
 
 export type W14_05Message = string
 
-export const w14_05_zh: Readonly<Record<string, W14_05Message>> = Object.freeze({
+export const w14_05_zh = Object.freeze({
   // ───────────────────────── 设置页：通用 ─────────────────────────
   'settings.title': '设置',
   'settings.badge.wired': '已接',
@@ -202,7 +202,7 @@ export const w14_05_zh: Readonly<Record<string, W14_05Message>> = Object.freeze(
   'protection.import.error.duplicateEntry.hint': '同名条目可能是拼接或重打包的包。请重新导出一份干净归档。',
 })
 
-export const w14_05_en: Readonly<Record<string, W14_05Message>> = Object.freeze({
+export const w14_05_en = Object.freeze({
   'settings.title': 'Settings',
   'settings.badge.wired': 'Connected',
   'settings.badge.unsupported': 'Not in this build',

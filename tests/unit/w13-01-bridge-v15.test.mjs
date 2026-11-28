@@ -382,20 +382,21 @@ const sessionMemoryRow = (staging) => staging.rowsOf('legacy_session_memory')[0]
 
 // ───────────────────────── 2. SQLite 侧：真 DDL 上逐字段对账 ─────────────────────────
 
-test('branchOf：SQLite 侧确实没有专用列 → 迁移显式记为「未投影」，原文随 payload 保真往返', async () => {
+test('branchOf：SQLite 侧已有专用列 → 迁移真正投影，原文仍随 payload 保真往返', async () => {
   const { deps, staging, source } = await seededArena({ version: 15 })
   const driver = memoryDriver.createMemorySqliteDriver()
   try {
     await sqliteSchema.applySqliteSchema(driver, { now: () => FIXED_NOW })
-    // 机器证据：`sessions` 的**真建表语句**里没有分支来源列（W13-05 的结论，这里在代码里核对一遍）。
-    // 没有列 ⇒ 本包不加列（schema.ts 不在白名单）⇒ 也不许把 branchOf 悄悄丢掉。
+    // 机器证据：`sessions` 的**真建表语句**里已有分支来源列（W14-08 加的，这里在代码里核对一遍）。
+    // 有列 ⇒ branchOf 必须真的投影进去（不再是「数出来记账」）；同时仍要核对 staging 里的值
+    // 一个字节都没变 —— 投影的前提是搬运过程无损，不是「投影了就能顺手改值」。
     const sessionsDdl = sqliteSchema.SQLITE_SCHEMA_STATEMENTS.find((statement) =>
       /CREATE TABLE IF NOT EXISTS\s+sessions\s*\(/.test(statement),
     )
     assert.ok(sessionsDdl, 'sessions 的建表语句必须在 schema 里')
-    assert.match(sessionsDdl, /root_message_id/, 'sessions 里与分支相关的只有 root_message_id')
-    for (const column of ['branch_of', 'parent_session_id', 'branch_source']) {
-      assert.doesNotMatch(sessionsDdl, new RegExp(column), `sessions 不该有 ${column} 列`)
+    assert.match(sessionsDdl, /root_message_id/, 'sessions 里与分支相关的既有列仍是 root_message_id')
+    for (const column of ['branch_of_session_id', 'branch_of_message_id']) {
+      assert.match(sessionsDdl, new RegExp(column), `sessions 必须有 ${column} 列（W14-08 加的，缺了分支就查不了）`)
     }
 
     const result = await bridge.runBridgeMigration(deps)
@@ -404,7 +405,7 @@ test('branchOf：SQLite 侧确实没有专用列 → 迁移显式记为「未投
     assert.ok(check, '必须有 branch-projection 这一项对账（少了就是静默丢）')
     assert.equal(check.ok, true)
     assert.match(check.detail, /分支来源 1 条/, 'v15 里 1 条 sessionSummaries 带 branchOf，必须数出来')
-    assert.match(check.detail, /显式未投影/)
+    assert.match(check.detail, /已投影/, 'W14-08 之后 branchOf 有列可落，对账必须是「已投影」而不是「未投影」')
     assert.match(check.detail, /payload/)
 
     // 「未投影 ≠ 丢失」：branchOf 在 staging 的行里原样还在，SQLite 侧的落点是 sessions.payload。

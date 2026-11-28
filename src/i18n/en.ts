@@ -1,4 +1,8 @@
 import type { zh } from './zh.js'
+import { en as w14_02En } from './fragments/w14-02.js'
+import { en as w14_03En } from './fragments/w14-03.js'
+import { w14_04En } from './fragments/w14-04.js'
+import { w14_05_en as w14_05En } from './fragments/w14-05.js'
 
 export const en = {
   welcomeMessageChat250808: 'How can I help you?',
@@ -1157,4 +1161,8 @@ export const en = {
   historyArchivePassphraseExportLabel: 'Export passphrase (optional)',
   historyArchivePassphraseExportHint:
     'Fill it in to export an encrypted archive (file name ends with .enc): opening it needs the same passphrase, and a lost passphrase cannot be recovered. Leave it empty to export a plain ZIP exactly as before.',
+  ...w14_02En,
+  ...w14_03En,
+  ...w14_04En,
+  ...w14_05En,
 } satisfies Record<keyof typeof zh, string>

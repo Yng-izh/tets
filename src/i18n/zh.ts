@@ -1,3 +1,8 @@
+import { zh as w14_02Zh } from './fragments/w14-02.js'
+import { zh as w14_03Zh } from './fragments/w14-03.js'
+import { w14_04Zh } from './fragments/w14-04.js'
+import { w14_05_zh as w14_05Zh } from './fragments/w14-05.js'
+
 export const zh = {
   welcomeMessageChat250808: '今天有什么可以帮到你？',
   contentCaveat: '内容由 AI 生成，请仔细甄别',
@@ -1132,4 +1137,8 @@ export const zh = {
   historyArchivePassphraseExportLabel: '导出加密口令（可选）',
   historyArchivePassphraseExportHint:
     '填了就导出加密包（文件名带 .enc）：打开它需要同一个口令，口令丢了无法找回。留空则导出普通 ZIP，与以前完全一样。',
+  ...w14_02Zh,
+  ...w14_03Zh,
+  ...w14_04Zh,
+  ...w14_05Zh,
 } as const
