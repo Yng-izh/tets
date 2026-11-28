@@ -181,5 +181,26 @@ const COPY_KEY: Record<AuthErrorCategory, string> = {
 export const errorCopyKey = (category: AuthErrorCategory | null): string =>
   category === null ? '' : COPY_KEY[category]
 
+/** 服务端要求进入 2FA 挑战（这不是错误，而是下一步流程的信号） */
+export const isTwoFactorChallenge = (
+  body: AccountErrorBody | null | undefined,
+): body is AccountErrorBody & { readonly twoFactorRequired?: boolean; readonly challengeToken?: string } => {
+  if (body === null || body === undefined) {
+    return false
+  }
+  if (body.twoFactorRequired === true) {
+    return true
+  }
+  return typeof body.challengeToken === 'string' && body.challengeToken.trim() !== ''
+}
+
+/** 从 2FA 挑战响应体中读取挑战票据（无票据但标记了 twoFactorRequired 时返回空串） */
+export const readTwoFactorChallengeToken = (body: AccountErrorBody | null | undefined): string | null => {
+  if (!isTwoFactorChallenge(body)) {
+    return null
+  }
+  return typeof body.challengeToken === 'string' ? body.challengeToken.trim() : ''
+}
+
 /** 该类别是否必须静默（不弹错、不写错误条） */
 export const isSilentError = (category: AuthErrorCategory | null): boolean => category === 'superseded'

@@ -18,7 +18,13 @@
  */
 import type { AccountErrorBody, LoginInput } from '../../../../../src/features/accounts/index.js'
 
-import { classifyAuthError, errorCopyKey, isSilentError, type AuthErrorCategory } from './authErrors.js'
+import {
+  classifyAuthError,
+  errorCopyKey,
+  isSilentError,
+  readTwoFactorChallengeToken,
+  type AuthErrorCategory,
+} from './authErrors.js'
 import { normalizeEmail, validateLoginForm } from './authValidation.js'
 
 export interface LoginViewState {
@@ -37,6 +43,8 @@ export interface LoginViewState {
   readonly passwordVisible: boolean
   /** 服务端要求两步验证时带回的挑战票据；非 null 时界面应跳到 2FA 页 */
   readonly twoFactorChallenge: string | null
+  /** 与 `twoFactorChallenge` 同步的票据别名（W15-01 子项 A 契约） */
+  readonly challengeToken: string | null
 }
 
 export type LoginEvent =
@@ -52,18 +60,22 @@ export type LoginEvent =
   | { readonly type: 'twoFactorCancelled' }
   | { readonly type: 'reset' }
 
-export const createLoginState = (overrides: Partial<LoginViewState> = {}): LoginViewState => ({
-  email: '',
-  password: '',
-  emailError: null,
-  passwordError: null,
-  submitting: false,
-  errorCategory: null,
-  duplicateSubmits: 0,
-  passwordVisible: false,
-  twoFactorChallenge: null,
-  ...overrides,
-})
+export const createLoginState = (overrides: Partial<LoginViewState> = {}): LoginViewState => {
+  const challenge = overrides.challengeToken ?? overrides.twoFactorChallenge ?? null
+  return {
+    email: '',
+    password: '',
+    emailError: null,
+    passwordError: null,
+    submitting: false,
+    errorCategory: null,
+    duplicateSubmits: 0,
+    passwordVisible: false,
+    twoFactorChallenge: challenge,
+    challengeToken: challenge,
+    ...overrides,
+  }
+}
 
 /** 此刻能否提交：没在提交中且表单通过本地校验 */
 export const canSubmitLogin = (state: LoginViewState): boolean => {
@@ -89,7 +101,12 @@ export const loginErrorCopyKey = (state: LoginViewState): string =>
   isSilentError(state.errorCategory) ? '' : errorCopyKey(state.errorCategory)
 
 /** 登录是否已进入「等 2FA」状态（屏幕层据此把路由推到两步验证页） */
-export const awaitingTwoFactor = (state: LoginViewState): boolean => state.twoFactorChallenge !== null
+export const awaitingTwoFactor = (state: LoginViewState): boolean =>
+  state.twoFactorChallenge !== null || state.challengeToken !== null
+
+/** 读取当前保存的 2FA 挑战票据 */
+export const loginChallengeToken = (state: LoginViewState): string | null =>
+  state.challengeToken ?? state.twoFactorChallenge
 
 export const reduceLogin = (state: LoginViewState, event: LoginEvent): LoginViewState => {
   switch (event.type) {
@@ -126,20 +143,59 @@ export const reduceLogin = (state: LoginViewState, event: LoginEvent): LoginView
       if (!issues.ok) {
         return { ...state, emailError: issues.email, passwordError: issues.password, errorCategory: null }
       }
-      return { ...state, submitting: true, emailError: null, passwordError: null, errorCategory: null }
+      return {
+        ...state,
+        submitting: true,
+        emailError: null,
+        passwordError: null,
+        errorCategory: null,
+        twoFactorChallenge: null,
+        challengeToken: null,
+      }
     }
 
-    case 'submitFailed':
-      return { ...state, submitting: false, errorCategory: classifyAuthError(event.error) }
+    case 'submitFailed': {
+      const challenge = readTwoFactorChallengeToken(event.error)
+      if (challenge !== null) {
+        return {
+          ...state,
+          submitting: false,
+          errorCategory: null,
+          twoFactorChallenge: challenge,
+          challengeToken: challenge,
+        }
+      }
+      return {
+        ...state,
+        submitting: false,
+        errorCategory: classifyAuthError(event.error),
+        twoFactorChallenge: null,
+        challengeToken: null,
+      }
+    }
 
     case 'submitSucceeded':
-      return { ...state, submitting: false, errorCategory: null, password: '', passwordVisible: false }
+      return {
+        ...state,
+        submitting: false,
+        errorCategory: null,
+        password: '',
+        passwordVisible: false,
+        twoFactorChallenge: null,
+        challengeToken: null,
+      }
 
     case 'twoFactorRequested':
-      return { ...state, submitting: false, errorCategory: null, twoFactorChallenge: event.challengeToken }
+      return {
+        ...state,
+        submitting: false,
+        errorCategory: null,
+        twoFactorChallenge: event.challengeToken,
+        challengeToken: event.challengeToken,
+      }
 
     case 'twoFactorCancelled':
-      return { ...state, twoFactorChallenge: null }
+      return { ...state, twoFactorChallenge: null, challengeToken: null }
 
     case 'reset':
       return createLoginState()

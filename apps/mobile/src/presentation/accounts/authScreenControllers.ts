@@ -18,6 +18,7 @@ import type { AccountErrorBody } from '../../../../../src/features/accounts/inde
 
 import { ACCOUNT_TEST_IDS } from './accountTestIds.js'
 import type { AccountScreenDeps } from './accountsRuntime.js'
+import { readTwoFactorChallengeToken } from './authErrors.js'
 import {
   createLoginState,
   loginSubmission,
@@ -57,7 +58,7 @@ export interface AuthNavigation {
   readonly onToRegister: () => void
   readonly onToLogin: () => void
   readonly onForgotPassword: () => void
-  readonly onRequireTwoFactor: (input: { readonly email: string }) => void
+  readonly onRequireTwoFactor: (input: { readonly email: string; readonly challengeToken?: string }) => void
 }
 
 export interface LoginController {
@@ -92,6 +93,12 @@ export const useLoginController = (deps: AccountScreenDeps | null, nav: AuthNavi
         if (outcome.result.ok) {
           dispatch({ type: 'submitSucceeded' })
           nav.onSignedIn()
+          return
+        }
+        const challengeToken = readTwoFactorChallengeToken(outcome.result.error)
+        if (challengeToken !== null) {
+          dispatch({ type: 'twoFactorRequested', challengeToken })
+          nav.onRequireTwoFactor({ email: payload.email, challengeToken })
           return
         }
         dispatch({ type: 'submitFailed', error: outcome.result.error })
@@ -161,13 +168,13 @@ export const useRegisterController = (deps: AccountScreenDeps | null, nav: AuthN
     }
     dispatch({ type: 'sendCodePressed', nowMs })
     void deps.extras
-      .sendVerifyCode(view.email)
+      .sendVerifyCode(view.email, 'register')
       .then((result) => {
         if (result.ok) {
           dispatch({ type: 'sendCodeSucceeded', nowMs: Date.now(), email: view.email })
           return
         }
-        dispatch({ type: 'sendCodeFailed', error: UNSUPPORTED, nowMs: Date.now() })
+        dispatch({ type: 'sendCodeFailed', error: result.error ?? UNSUPPORTED, nowMs: Date.now() })
       })
       .catch((error: unknown) => {
         dispatch({ type: 'sendCodeFailed', error: asErrorBody(error), nowMs: Date.now() })
@@ -316,7 +323,7 @@ export const usePasswordResetController = (
           dispatch({ type: 'sendCodeSucceeded', nowMs: Date.now(), email: payload.email })
           return
         }
-        dispatch({ type: 'sendCodeFailed', error: UNSUPPORTED, nowMs: Date.now() })
+        dispatch({ type: 'sendCodeFailed', error: result.error ?? UNSUPPORTED, nowMs: Date.now() })
       })
       .catch((error: unknown) => {
         dispatch({ type: 'sendCodeFailed', error: asErrorBody(error), nowMs: Date.now() })
@@ -340,7 +347,7 @@ export const usePasswordResetController = (
           dispatch({ type: 'resetSucceeded' })
           return
         }
-        dispatch({ type: 'submitFailed', error: UNSUPPORTED })
+        dispatch({ type: 'submitFailed', error: result.error ?? UNSUPPORTED })
       })
       .catch((error: unknown) => {
         dispatch({ type: 'submitFailed', error: asErrorBody(error) })
@@ -379,14 +386,24 @@ export const useProfileController = (
   nav: { readonly onSignedOut: () => void },
 ): ProfileController => {
   const [loggingOut, setLoggingOut] = useState(false)
-  const [quotaNotice, setQuotaNotice] = useState<QuotaNotice>({
-    visible: false,
-    amountYuan: null,
-    messageKey: '',
-    params: {},
-    dismissKey: 'auth.quota.dismiss',
-  })
+  const [quotaNotice, setQuotaNotice] = useState<QuotaNotice>(() =>
+    deps === null
+      ? {
+          visible: false,
+          amountYuan: null,
+          messageKey: '',
+          params: {},
+          dismissKey: 'auth.quota.dismiss',
+        }
+      : deps.session.getQuotaNotice(),
+  )
   const [logoutAllErrorKey, setLogoutAllErrorKey] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (deps !== null) {
+      setQuotaNotice(deps.session.getQuotaNotice())
+    }
+  }, [deps])
 
   const onLogout = useCallback(() => {
     if (deps === null) {
@@ -436,13 +453,43 @@ export const useProfileController = (
   }
 }
 
-/** 资料页的视图选择器（把快照 + 资料 + 时刻拼成两个纯视图） */
+/** 资料页的视图选择器（把快照 + 资料 + 时刻拼成两个纯视图；若传入的 profile 为 null 且网关提供了 fetchProfile，则自动拉取） */
 export const useProfileView = (
   deps: AccountScreenDeps | null,
   profile: AccountProfileSource | null,
   nowMs: number,
-): { readonly status: ReturnType<typeof selectAccountStatusView>; readonly profile: ReturnType<typeof selectProfileView> } =>
-  useMemo(() => {
+): { readonly status: ReturnType<typeof selectAccountStatusView>; readonly profile: ReturnType<typeof selectProfileView> } => {
+  const [remoteProfile, setRemoteProfile] = useState<AccountProfileSource | null>(null)
+
+  useEffect(() => {
+    if (profile !== null || deps === null) {
+      return
+    }
+    let cancelled = false
+    const loadProfile =
+      deps.fetchProfile !== undefined && deps.fetchProfile !== null
+        ? deps.fetchProfile()
+        : deps.extras !== null
+          ? deps.extras.fetchProfile().then((res) => (res.ok ? res.profile : null))
+          : null
+    if (loadProfile === null) {
+      return
+    }
+    void loadProfile
+      .then((loaded) => {
+        if (!cancelled && loaded !== null) {
+          setRemoteProfile(loaded)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [deps, profile])
+
+  const effectiveProfile = profile ?? remoteProfile
+
+  return useMemo(() => {
     const snapshot = deps === null ? null : deps.session.getSnapshot()
     const fallback = {
       epoch: 0,
@@ -455,9 +502,10 @@ export const useProfileView = (
     const safeSnapshot = snapshot ?? fallback
     return {
       status: selectAccountStatusView(safeSnapshot, nowMs),
-      profile: selectProfileView(safeSnapshot, profile, nowMs),
+      profile: selectProfileView(safeSnapshot, effectiveProfile, nowMs),
     }
-  }, [deps, profile, nowMs])
+  }, [deps, effectiveProfile, nowMs])
+}
 
 export const AUTH_SCREEN_TEST_IDS = ACCOUNT_TEST_IDS
 export { sendCodeButtonLabelKey }

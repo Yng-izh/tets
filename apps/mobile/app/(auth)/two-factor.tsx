@@ -23,11 +23,11 @@ export default function TwoFactorRoute(): ReactNode {
   const runtime = useShellRuntime()
   const container = (runtime.container ?? null) as AccountsContainerLike | null
   const deps = useAccountScreenDeps(container)
-  const params = useLocalSearchParams<{ email?: string; challengeToken?: string }>()
+  const params = useLocalSearchParams<{ email?: string; challengeToken?: string; challenge_token?: string }>()
   const router = useRouter()
   const t = useMemo(() => createAuthTranslator('zh'), [])
   const email = readParam(params.email)
-  const challengeToken = readParam(params.challengeToken)
+  const challengeToken = readParam(params.challengeToken) || readParam(params.challenge_token)
   const nav = useMemo(
     () => ({
       onBack: () => router.replace('/login'),

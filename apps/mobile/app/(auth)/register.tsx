@@ -26,7 +26,13 @@ export default function RegisterRoute(): ReactNode {
       onToRegister: () => router.push('/register'),
       onToLogin: () => router.replace('/login'),
       onForgotPassword: () => router.push('/forgot-password'),
-      onRequireTwoFactor: ({ email }) => router.push(`/two-factor?email=${encodeURIComponent(email)}`),
+      onRequireTwoFactor: ({ email, challengeToken }) => {
+        const query =
+          challengeToken !== undefined && challengeToken !== ''
+            ? `email=${encodeURIComponent(email)}&challengeToken=${encodeURIComponent(challengeToken)}`
+            : `email=${encodeURIComponent(email)}`
+        router.push(`/two-factor?${query}`)
+      },
     }),
     [router],
   )

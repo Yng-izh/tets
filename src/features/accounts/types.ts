@@ -74,6 +74,8 @@ export interface AccountErrorBody {
   readonly kind: AccountErrorKind
   readonly message: string
   readonly status?: number
+  readonly challengeToken?: string
+  readonly twoFactorRequired?: boolean
 }
 
 /** 账号域统一返回：**失败不抛**，一律显式 `ok: false`，让调用方决定文案与重试 */
@@ -84,12 +86,16 @@ export type AccountResult =
 export class AccountError extends Error {
   readonly kind: AccountErrorKind
   readonly status: number | null
+  readonly challengeToken: string | undefined
+  readonly twoFactorRequired: boolean | undefined
 
   constructor(body: AccountErrorBody) {
     super(body.message)
     this.name = 'AccountError'
     this.kind = body.kind
     this.status = body.status === undefined ? null : body.status
+    this.challengeToken = body.challengeToken
+    this.twoFactorRequired = body.twoFactorRequired
   }
 }
 
