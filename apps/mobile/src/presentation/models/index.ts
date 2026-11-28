@@ -7,6 +7,21 @@
 export { ModelsScreen, type ModelsScreenProps } from './ModelsScreen.js'
 export { MODELS_IDS, modelsRowId } from './modelsTestIds.js'
 export {
+  createGatewayIssueManagedKey,
+  createModelsRuntimeDeps,
+  isAlignWired,
+  isProbeWired,
+  runModelsAlign,
+  runModelsProbe,
+  type AuthSnapshotLike,
+  type IssueManagedKeyResult,
+  type ModelsContainerLike,
+  type ModelsDispatch,
+  type ModelsRuntimeDeps,
+  type RunModelsAlignOutcome,
+  type RunModelsProbeOutcome,
+} from './modelsRuntime.js'
+export {
   IDLE_PROBE,
   MODELS_ROW_ORDER,
   alignmentStatusKeyOf,
