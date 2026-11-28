@@ -58,6 +58,25 @@ export const FEATURE_WIRING: Readonly<Record<MobileFeatureKey, FeatureWiringEntr
 
 export type FeatureWiringRow = FeatureWiringEntry & { readonly feature: MobileFeatureKey; readonly wired: boolean }
 
+/** W15-02：补齐剩余 11 个适配器后的全量 15/15 接线表。 */
+export const FULL_FEATURE_WIRING: Readonly<Record<MobileFeatureKey, FeatureWiringEntry>> = {
+  accounts: WIRED('adapters/accounts.ts:createMobileAccountsDeps（createMobileAccountGateway + createMobileAccountSessionStore + createAccountCache）'),
+  announcements: WIRED('adapters/announcements.ts:createRemoteAnnouncementPort + createAnnouncementReadStore'),
+  attachments: WIRED('adapters/attachmentDeps.ts:createMobileAttachmentDeps（attachmentRepository + message_attachments）'),
+  chat: WIRED('adapters/chatDeps.ts:createMobileChatDeps（createChatRoundRegistry + createMobileChatTransport + canContinueReply）'),
+  dataProtection: WIRED('adapters/dataProtectionDeps.ts:createMobileDataProtectionDeps（createPrivateDirBackupAdapter + RecoveryPointCatalog）'),
+  feedback: WIRED('adapters/feedbackDeps.ts:createMobileFeedbackDeps（createMobileFeedbackRedactor + createMobileFeedbackSubmitPort）'),
+  history: WIRED('adapters/historyDeps.ts:createMobileHistoryDeps（sessionToArchiveSession + ImportTransaction + ProtectionPort）'),
+  memory: WIRED('adapters/memoryDeps.ts:createMobileMemoryDeps（createSessionTranscriptPort + createSqlDerivedMemoryStore）'),
+  messages: WIRED('adapters/messagesDeps.ts:createMobileMessagesDeps（createSessionExistencePort）'),
+  models: WIRED('adapters/modelsDeps.ts:createMobileModelsDeps（createMobileProviderCatalog + createMobileCredentialsPort + createMobileProbeTransport）'),
+  purchases: WIRED('adapters/purchasesDeps.ts:createMobilePurchasesDeps（createMobileOrderGateway + createLedger）'),
+  sessions: WIRED('adapters/sessionStore.ts:createMobileSessionStore（infrastructure/storage/sqlite 仓储收窄）'),
+  settings: WIRED('adapters/settingsDeps.ts:createMobileSettingsDeps（createSqlSettingsStore / createStorageSettingsStore）'),
+  updates: WIRED('adapters/updates.ts:createReleaseManifestPort（services/updateManifest.fetchManifest）'),
+  wallet: WIRED('adapters/walletDeps.ts:createMobileWalletDeps（createMobileWalletGateway + createSqlBalanceProjectionStore）'),
+}
+
 /** 被接上的 feature 数量（诊断页一句「15 个里有几个真接上了」）。 */
 export const describeFeatureWiring = (): readonly FeatureWiringRow[] =>
   (Object.keys(FEATURE_WIRING) as MobileFeatureKey[]).map((feature) => ({
@@ -67,3 +86,13 @@ export const describeFeatureWiring = (): readonly FeatureWiringRow[] =>
   }))
 
 export const wiredFeatureCount = (): number => describeFeatureWiring().filter((row) => row.wired).length
+
+/** W15-02 全量装配的 15/15 接线状态清单。 */
+export const describeFullFeatureWiring = (): readonly FeatureWiringRow[] =>
+  (Object.keys(FULL_FEATURE_WIRING) as MobileFeatureKey[]).map((feature) => ({
+    feature,
+    ...FULL_FEATURE_WIRING[feature],
+    wired: FULL_FEATURE_WIRING[feature].state === 'wired',
+  }))
+
+export const fullWiredFeatureCount = (): number => describeFullFeatureWiring().filter((row) => row.wired).length

@@ -40,11 +40,11 @@ export const createMessageAttachmentRefPort = (driver: SqliteDriverPort): Attach
       }))
     },
     add: async (ref) => {
-      const rows = await executor.query<{ last: number | null }>(
-        'SELECT MAX(ordinal) AS last FROM message_attachments WHERE message_key = ?',
+      const rows = await executor.query<{ ordinal: number }>(
+        'SELECT ordinal FROM message_attachments WHERE message_key = ? ORDER BY ordinal DESC LIMIT 1',
         [ref.messageId],
       )
-      const last = rows[0]?.last
+      const last = rows[0]?.ordinal
       const ordinal = typeof last === 'number' ? last + 1 : 0
       await executor.exec(
         'INSERT OR REPLACE INTO message_attachments (session_id, message_key, ordinal, attachment_id) VALUES (?, ?, ?, ?)',

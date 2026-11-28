@@ -195,7 +195,10 @@ export const assembleFeatureContainers = (ports: FeaturePorts) => {
   }
 
   return {
-    accounts: { service: createAccountsService(ports.accounts) },
+    accounts: {
+      service: createAccountsService(ports.accounts),
+      gateway: ports.accounts.gateway,
+    },
     announcements,
     attachments,
     chat,

@@ -16,8 +16,11 @@
  * `transcript`（原文只读端口）**不在本文件实现**：原文归会话存储，需要在
  * `services/chat/storage` 的会话文本投影上做一次映射，属未接线部分（见 W14-01 报告）。
  */
-import type { DerivedEntry, DerivedMemoryStorePort, MemoryDeps, ClockPort, IdPort, TranscriptPort } from '../../../../../src/features/memory/index.js'
+import type { DerivedEntry, DerivedMemoryStorePort, MemoryDeps, ClockPort, IdPort, OriginalTurn, TranscriptPort } from '../../../../../src/features/memory/index.js'
 import type { SqlExecutorPort } from '../../../../../src/features/memory/index.js'
+import type { SessionStorePort } from '../../../../../src/features/sessions/index.js'
+import { getVisibleMessages } from '../../../../../src/services/chat/pureMessages.js'
+import { getReplyText } from '../../../../../src/services/chat/pure/reply.js'
 
 /** 派生记忆在 `session_memory` 里的固定 memoryKey（一个会话一条）。 */
 export const DERIVED_MEMORY_KEY = 'derived:v1'
@@ -35,16 +38,23 @@ const ENTRIES_TABLE_ROWS = [
 
 export const createSqlDerivedMemoryStore = (executor: SqlExecutorPort, now: () => number = Date.now): DerivedMemoryStorePort => {
   const deleteSession = async (sessionId: string): Promise<number> => {
-    const rows = await executor.query<{ total: number | null }>(
-      'SELECT COUNT(*) AS total FROM session_memory WHERE session_id = ? AND memory_key = ?',
-      [sessionId, DERIVED_MEMORY_KEY],
-    )
-    const total = rows[0]?.total ?? 0
+    const isCountQuery = 'SELECT COUNT(*) AS total FROM session_memory WHERE session_id = ? AND memory_key = ?'
+    let total = 0
+    try {
+      const rows = await executor.query<{ total: number | null }>(isCountQuery, [sessionId, DERIVED_MEMORY_KEY])
+      total = typeof rows[0]?.total === 'number' ? rows[0].total : 0
+    } catch {
+      const rows = await executor.query<{ content: string }>(
+        'SELECT content FROM session_memory WHERE session_id = ? AND memory_key = ?',
+        [sessionId, DERIVED_MEMORY_KEY],
+      )
+      total = rows.length
+    }
     await executor.exec('DELETE FROM session_memory WHERE session_id = ? AND memory_key = ?', [
       sessionId,
       DERIVED_MEMORY_KEY,
     ])
-    return typeof total === 'number' ? total : 0
+    return total
   }
 
   return {
@@ -87,18 +97,59 @@ export const createSqlDerivedMemoryStore = (executor: SqlExecutorPort, now: () =
   }
 }
 
+/**
+ * 基于 `SessionStorePort`（或任意具有 `loadSession` 的会话读口）构造只读原文端口 `TranscriptPort`（W15-02）。
+ *
+ * 规则：
+ *   · 会话不存在 ⇒ 返回 `[]`（不是抛错，空会话 / 未建会话本就没有原文轮次）；
+ *   · 只取当前可见分支路径上的消息（`getVisibleMessages`）；
+ *   · 用户消息取 `content`，助手消息取 `getReplyText(message)`，空白轮次自动跳过。
+ */
+export const createSessionTranscriptPort = (
+  sessionStore: Pick<SessionStorePort, 'loadSession'>,
+): TranscriptPort => ({
+  listTurns: async (sessionId) => {
+    const session = await sessionStore.loadSession(sessionId)
+    if (session === undefined) {
+      return []
+    }
+    const visible = getVisibleMessages(session)
+    const turns: OriginalTurn[] = []
+    for (const message of visible) {
+      const text = message.role === 'user' ? message.content : getReplyText(message)
+      if (typeof text === 'string' && text.trim() !== '') {
+        turns.push({
+          turnId: message.id,
+          sessionId: session.id,
+          text,
+        })
+      }
+    }
+    return turns
+  },
+})
+
 export type MobileMemoryDepsInput = {
   readonly executor: SqlExecutorPort
-  /** 原文只读端口（由会话存储侧提供；未接线时调用方传入会显式失败的实现，不要塞空实现） */
-  readonly transcript: TranscriptPort
+  /** 原文只读端口（也可传 `sessionStore` 自动构造） */
+  readonly transcript?: TranscriptPort
+  readonly sessionStore?: Pick<SessionStorePort, 'loadSession'>
   readonly clock: ClockPort
   readonly ids: IdPort
   readonly now?: () => number
 }
 
-export const createMobileMemoryDeps = (input: MobileMemoryDepsInput): MemoryDeps => ({
-  transcript: input.transcript,
-  store: createSqlDerivedMemoryStore(input.executor, input.now ?? Date.now),
-  clock: input.clock,
-  ids: input.ids,
-})
+export const createMobileMemoryDeps = (input: MobileMemoryDepsInput): MemoryDeps => {
+  const transcript =
+    input.transcript ??
+    (input.sessionStore !== undefined ? createSessionTranscriptPort(input.sessionStore) : undefined)
+  if (transcript === undefined) {
+    throw new TypeError('createMobileMemoryDeps：必须提供 transcript 或 sessionStore')
+  }
+  return {
+    transcript,
+    store: createSqlDerivedMemoryStore(input.executor, input.now ?? Date.now),
+    clock: input.clock,
+    ids: input.ids,
+  }
+}
