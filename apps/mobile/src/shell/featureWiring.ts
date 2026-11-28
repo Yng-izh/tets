@@ -143,42 +143,191 @@ type SlotFactory<S extends PortSlot> = () => SlotPorts[S] | Promise<SlotPorts[S]
 type AnySlotFactory = () => unknown
 
 /**
- * 进程级注册表。**初始为空**，本文件从不往里塞实现 —— W11-01..04 合入后在装配入口调
- * {@link registerPortSlot} 即可。「今天就能测」靠的是测试自己注册 fake 槽位。
+ * 注册来源说明（「哪个工作包 / 哪个文件注册的」）。冲突与诊断都按这份点名 ——
+ * 一句「槽位重复注册」而没有来源，排查时还是只能靠猜。
  */
-const slotFactories = new Map<PortSlot, AnySlotFactory>()
+export type RegisterOrigin = string
 
-/** 注册一个槽位的工厂（工厂可以 async：开库 / 读权限都在里面做，装配层不等就绪就不叫装配成功）。 */
-export const registerPortSlot = <S extends PortSlot>(slot: S, factory: SlotFactory<S>): void => {
-  if (!PORT_SLOTS.includes(slot)) {
-    throw new TypeError(`registerPortSlot：未知槽位 ${String(slot)}（允许：${PORT_SLOTS.join(' / ')}）`)
+export type RegisterOptions = {
+  /**
+   * 显式覆盖已注册的槽位。**缺省禁止**：两处代码都能悄悄覆盖时，「谁生效」就取决于
+   * import 顺序（谁后被求值谁赢）。那种隐性依赖必须在调用点写成 `replace: true` 才成立。
+   */
+  readonly replace?: boolean
+  /** 调用方说明（工作包编号 / 文件名），进冲突消息与 `describeAssembly()`。 */
+  readonly origin?: RegisterOrigin
+}
+
+/**
+ * 同一槽位被注册两次时抛的错误（fail-closed：不许后者静默覆盖前者）。
+ *
+ * 为什么单独立一个错误类型而不是 TypeError：启动控制器要能把「两个人抢同一个槽位」
+ * 与「契约本身写错」分开说 —— 前者是接线事故，后者是代码事故。
+ */
+export class PortSlotConflictError extends Error {
+  readonly code: string = 'duplicate-slot'
+  readonly slot: PortSlot
+  readonly firstOrigin: RegisterOrigin
+  readonly secondOrigin: RegisterOrigin
+
+  constructor(slot: PortSlot, firstOrigin: RegisterOrigin, secondOrigin: RegisterOrigin) {
+    super(
+      `registerPortSlot：槽位 ${slot} 被注册了两次（先：${firstOrigin}；后：${secondOrigin}）。` +
+        '两处代码同时提供同一个槽位时，谁生效只取决于求值顺序 —— 这种隐性依赖必须显式化：' +
+        '先 unregisterPortSlot() 换实现，或在明确的接线点传 { replace: true }。'
+    )
+    this.name = 'PortSlotConflictError'
+    this.slot = slot
+    this.firstOrigin = firstOrigin
+    this.secondOrigin = secondOrigin
   }
-  if (typeof factory !== 'function') {
-    throw new TypeError(`registerPortSlot：${slot} 的工厂必须是函数（既可以是同步函数，也可以返回 Promise）`)
+}
+
+/** 一个可独立持有的槽位注册表（进程级默认表之外，装配入口也可以自己建一份，便于并行无关地装配）。 */
+export type PortRegistry = {
+  register<S extends PortSlot>(slot: S, factory: SlotFactory<S>, options?: RegisterOptions): void
+  unregister(slot: PortSlot): void
+  clear(): void
+  has(slot: PortSlot): boolean
+  /** 当前已注册的槽位（顺序照 `PORT_SLOTS`）。 */
+  registered(): readonly PortSlot[]
+  factoryOf(slot: PortSlot): AnySlotFactory | undefined
+  originOf(slot: PortSlot): RegisterOrigin | undefined
+}
+
+const UNKNOWN_ORIGIN = '未声明来源'
+
+/**
+ * 建一份空注册表。工厂可以 async（开库 / 读权限都在里面做：装配层不等它返回就不叫装配成功）。
+ *
+ * 重复注册**抛错**而不是覆盖：这条是 W14-01 子项 A 的核心 —— 「顺序决定谁赢」是隐性依赖，
+ * 必须由调用点显式表达（`unregister` 或 `{ replace: true }`）。
+ */
+export const createPortRegistry = (): PortRegistry => {
+  const factories = new Map<PortSlot, AnySlotFactory>()
+  const origins = new Map<PortSlot, RegisterOrigin>()
+
+  const register = <S extends PortSlot>(
+    slot: S,
+    factory: SlotFactory<S>,
+    options: RegisterOptions = {}
+  ): void => {
+    if (!PORT_SLOTS.includes(slot)) {
+      throw new TypeError(`registerPortSlot：未知槽位 ${String(slot)}（允许：${PORT_SLOTS.join(' / ')}）`)
+    }
+    if (typeof factory !== 'function') {
+      throw new TypeError(`registerPortSlot：${slot} 的工厂必须是函数（既可以是同步函数，也可以返回 Promise）`)
+    }
+    const origin = options.origin ?? UNKNOWN_ORIGIN
+    const existing = factories.get(slot)
+    if (existing !== undefined && options.replace !== true) {
+      throw new PortSlotConflictError(slot, origins.get(slot) ?? UNKNOWN_ORIGIN, origin)
+    }
+    factories.set(slot, factory as AnySlotFactory)
+    origins.set(slot, origin)
   }
-  slotFactories.set(slot, factory as AnySlotFactory)
+
+  return {
+    register,
+    unregister: (slot) => {
+      factories.delete(slot)
+      origins.delete(slot)
+    },
+    clear: () => {
+      factories.clear()
+      origins.clear()
+    },
+    has: (slot) => factories.has(slot),
+    registered: () => PORT_SLOTS.filter((slot) => factories.has(slot)),
+    factoryOf: (slot) => factories.get(slot),
+    originOf: (slot) => origins.get(slot),
+  }
+}
+
+/**
+ * 进程级注册表。**初始为空**，本文件从不往里塞实现 —— W11-01..04 / W13 的实现在装配入口
+ * 调 {@link registerPortSlot} 填进来。「今天就能测」靠的是测试自己注册 fake 槽位。
+ */
+const defaultPortRegistry = createPortRegistry()
+
+/** 注册一个槽位的工厂（默认写入进程级注册表）。重复注册抛 {@link PortSlotConflictError}。 */
+export const registerPortSlot = <S extends PortSlot>(
+  slot: S,
+  factory: SlotFactory<S>,
+  options?: RegisterOptions
+): void => {
+  defaultPortRegistry.register(slot, factory, options)
 }
 
 /** 注销一个槽位（切换实现 / 单测清理用）。 */
 export const unregisterPortSlot = (slot: PortSlot): void => {
-  slotFactories.delete(slot)
+  defaultPortRegistry.unregister(slot)
 }
 
 /** 清空注册表。仅供测试与「回到未装配态」，生产路径不该调它。 */
 export const clearPortSlots = (): void => {
-  slotFactories.clear()
+  defaultPortRegistry.clear()
 }
 
 /** 当前已注册的槽位（顺序照 `PORT_SLOTS`）。 */
-export const registeredSlots = (): readonly PortSlot[] => PORT_SLOTS.filter((slot) => slotFactories.has(slot))
+export const registeredSlots = (): readonly PortSlot[] => defaultPortRegistry.registered()
 
 /** 装配诊断：每个槽位「谁提供 / 交付物 / 到没到」。界面与报告都按这份说人话。 */
 export type SlotReport = SlotContract & { readonly state: 'registered' | 'missing' }
 
-export const describePortSlots = (): readonly SlotReport[] =>
-  PORT_SLOTS.map((slot) => ({
-    ...SLOT_CONTRACTS[slot],
-    state: slotFactories.has(slot) ? 'registered' : 'missing',
+/**
+ * 装配清单的一行：契约（谁提供 / 交付物 / 成员 / 填进哪些字段）+ 当前状态 + 一句话用途。
+ *
+ * `wired` 与 `state` 是同一个事实的两种读法（`state: 'registered'` ⇔ `wired: true`），
+ * 保留两份是为了让调用点读起来自然：测试断言「wired」，界面读「missing 的还等谁」。
+ */
+export type AssemblySlotRow = SlotReport & {
+  readonly wired: boolean
+  /** 这个槽位接上之后 `MobilePorts` 里哪些字段有了实现（用途，人话）。 */
+  readonly purpose: string
+  /** 已注册时的来源说明（谁注册的）；未注册为 null。 */
+  readonly origin: RegisterOrigin | null
+  /** 还没接上时「等谁的什么」（已接为 null）。 */
+  readonly waitingFor: string | null
+}
+
+/** 槽位用途的人话（`provides` 是字段名，报告与诊断页要用一句话说「接了它能干什么」）。 */
+const SLOT_PURPOSE: Readonly<Record<PortSlot, string>> = {
+  sqlite: '主库：迁移目标库 / 存储第二见证人 / 迁移 journal / 迁移状态文件',
+  'legacy-idb': '旧数据只读源与旧库概况（迁移的输入侧）',
+  'host-ports': '原生基础设施：网络（SSE/JSON）、凭据存取、原件文件',
+  'native-adapters': '平台适配器：生命周期 / 剪贴板音频 / 支付 / 设备身份 / 应用内更新',
+}
+
+/**
+ * 装配清单自检：每个槽位的「是否已接 / 提供者 / 用途 / 还缺什么」。
+ *
+ * 供诊断页与单测读：界面拿它逐条列出「还没接上的端口，等谁、交付物在哪」，
+ * 测试拿它断言「缺的就是 missing，不许一律 registered」。
+ */
+export const describeAssembly = (registry: PortRegistry = defaultPortRegistry): readonly AssemblySlotRow[] =>
+  PORT_SLOTS.map((slot) => {
+    const contract = SLOT_CONTRACTS[slot]
+    const wired = registry.has(slot)
+    return {
+      ...contract,
+      state: wired ? 'registered' : 'missing',
+      wired,
+      purpose: SLOT_PURPOSE[slot],
+      origin: wired ? (registry.originOf(slot) ?? UNKNOWN_ORIGIN) : null,
+      waitingFor: wired ? null : `等 ${contract.owner} 的 ${contract.deliverable}`,
+    }
+  })
+
+/** 老口径的投影（`_layout.tsx` 的救急页按 `state` 过滤用）。 */
+export const describePortSlots = (registry: PortRegistry = defaultPortRegistry): readonly SlotReport[] =>
+  describeAssembly(registry).map(({ slot, owner, deliverable, members, provides, state }) => ({
+    slot,
+    owner,
+    deliverable,
+    members,
+    provides,
+    state,
   }))
 
 // ───────────────────────────────────────────── 装配失败的原因（逐项点名）
@@ -245,105 +394,138 @@ const isMissing = (value: unknown): boolean => value === undefined || value === 
 
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
+// ───────────────────────────────────────────── 装配结果（子项 A：真正的装配闭环）
+
+/** 槽位缺失的逐条清单（不抛错、只陈述，供 `assembleMobilePorts` 一次列全）。 */
+const missingSlotGaps = (registry: PortRegistry): AssemblyGap[] =>
+  PORT_SLOTS.filter((slot) => !registry.has(slot)).map((slot) => {
+    const contract = SLOT_CONTRACTS[slot]
+    return { kind: 'port-slot' as const, name: slot, detail: `等 ${contract.owner} 的 ${contract.deliverable}` }
+  })
+
+/** seed 必填项的逐条清单。`seed = null` 表示「连用例层的端口都还没有」。 */
+const missingSeedGaps = (seed: EnvironmentSeed | null): AssemblyGap[] => {
+  if (seed === null) {
+    return SEED_REQUIREMENTS.map(([name, detail]) => ({ kind: 'seed' as const, name, detail }))
+  }
+  const record = seed as unknown as Record<string, unknown>
+  return SEED_REQUIREMENTS.filter(([name]) => isMissing(record[name])).map(([name, detail]) => ({
+    kind: 'seed' as const,
+    name,
+    detail,
+  }))
+}
+
+/**
+ * 装配一个槽位：调工厂 → 查成员。
+ *
+ * 三条失败面都**不带兜底**（开库失败不是「没有数据」，缺成员不是「大概能用」）：
+ *   · 工厂抛错 → 原因码原样带上（开库失败 / 权限被拒 / 句柄占用，用户能做的事完全不同）；
+ *   · 工厂返回的不是对象 → 抛；
+ *   · 返回对象缺合同成员 → 抛，并列出缺的成员名（合同加方法时这里自动跟着红）。
+ */
+const resolveSlot = async (registry: PortRegistry, slot: PortSlot): Promise<unknown> => {
+  const factory = registry.factoryOf(slot)
+  if (factory === undefined) {
+    // 只可能在「装配过程中被注销」，仍然按缺槽位显式失败，不返回半成品。
+    throw new PortAssemblyError([{ kind: 'port-slot', name: slot, detail: '槽位在装配过程中消失' }])
+  }
+  let ports: unknown
+  try {
+    ports = await factory()
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code
+    const codeText = typeof code === 'string' && code.length > 0 ? code : 'unknown'
+    throw new PortAssemblyError([
+      { kind: 'port-slot', name: slot, detail: `槽位工厂抛错（${codeText}）：${errorMessage(error)}` },
+    ])
+  }
+  const contract = SLOT_CONTRACTS[slot]
+  const members = (ports ?? null) as Record<string, unknown> | null
+  if (members === null || typeof members !== 'object') {
+    throw new PortAssemblyError([
+      { kind: 'port-slot', name: slot, detail: `槽位工厂返回的不是对象（${typeof ports}）` },
+    ])
+  }
+  const missingMembers = contract.members.filter((member) => isMissing(members[member]))
+  if (missingMembers.length > 0) {
+    throw new PortAssemblyError([{ kind: 'port-slot', name: slot, detail: `缺成员 ${missingMembers.join(', ')}` }])
+  }
+  return ports
+}
+
+/**
+ * 由注册表装配出**完整的** `MobilePorts`（W14-01 子项 A 的落点）。
+ *
+ * 与 `createMobileEnvironmentLoader` 的区别只是「谁调用」：本函数返回**端口对象本身**，
+ * 于是单测与诊断页可以直接检查「装上以后 `ports.network` 是不是真存在」，
+ * 而不必先起一整个 `startShell`。
+ *
+ * 口径（三条，每条都有负向对照在 `tests/unit/w14-01-assembly.test.mjs`）：
+ *   1. **一次列全**：缺槽位与缺 seed 项全部收集完再抛 `PortAssemblyError`，
+ *      `gaps` 里既有 `kind: 'port-slot'` 也有 `kind: 'seed'`；
+ *   2. **空注册表必抛**：`assembleMobilePorts(createPortRegistry(), null)` 一定失败，
+ *      不许因为「先把流程跑通」就放行一份空端口；
+ *   3. **先查缺再执行**：只要有一个 gap 就不调任何工厂 —— 少一次「开了库又抛错」的副作用。
+ */
+export const assembleMobilePorts = async (
+  registry: PortRegistry = defaultPortRegistry,
+  seed: EnvironmentSeed | null = null
+): Promise<MobilePorts> => {
+  const gaps: AssemblyGap[] = [...missingSlotGaps(registry), ...missingSeedGaps(seed)]
+  if (gaps.length > 0) {
+    throw new PortAssemblyError(gaps)
+  }
+  const resolved = seed as EnvironmentSeed
+  const built = new Map<PortSlot, unknown>()
+  for (const slot of PORT_SLOTS) {
+    built.set(slot, await resolveSlot(registry, slot))
+  }
+
+  const sqlite = built.get('sqlite') as SqliteSlotPorts
+  const legacy = built.get('legacy-idb') as LegacyIdbSlotPorts
+  const host = built.get('host-ports') as HostPortsSlotPorts
+  const adapters = built.get('native-adapters') as NativeAdaptersSlotPorts
+
+  return {
+    network: host.network,
+    secureStore: host.secureStore,
+    files: host.files,
+    clock: resolved.clock,
+    ids: resolved.ids,
+    checksum: resolved.checksum,
+    journalStore: sqlite.journalStore,
+    stateStore: sqlite.stateStore,
+    snapshot: resolved.snapshot,
+    source: legacy.source,
+    target: sqlite.target,
+    witness: sqlite.witness,
+    sourceSnapshot: legacy.sourceSnapshot,
+    ...(resolved.verifiedSnapshots === undefined ? {} : { verifiedSnapshots: resolved.verifiedSnapshots }),
+    ...(resolved.listSnapshots === undefined ? {} : { listSnapshots: resolved.listSnapshots }),
+    ...(resolved.idbConsistency === undefined ? {} : { idbConsistency: resolved.idbConsistency }),
+    adapters: adapters.adapters,
+    features: resolved.features,
+  }
+}
+
 /**
  * 造一个 `ShellEnvironmentLoader`（给 `startShell` 用）。
  *
- * 口径：
- *   · 注册表里缺任一槽位 / seed 缺任一必填项 ⇒ **抛 `PortAssemblyError`**，逐条点名；
- *   · 槽位工厂抛错 ⇒ 同样抛（开库失败不是「没有数据」，不许降级成空端口）；
- *   · 槽位返回的对象缺成员 ⇒ 抛，并列出缺的成员名（合同加方法时这里自动跟着红）。
+ * 只是把 {@link assembleMobilePorts} 包成 `() => Promise<RootEnvironment>`：
+ * 装配口径只有一份真源，loader 不再自己抄一遍缺项判定。
  *
- * `seed = null` 表示「连用例层的端口都还没有」—— 这就是当前的移动端现场（P4 之前）。
+ * `seed = null` 表示「连用例层的端口都还没有」—— 这就是当前的移动端现场。
  */
-export const createMobileEnvironmentLoader = (seed: EnvironmentSeed | null = null): ShellEnvironmentLoader => {
+export const createMobileEnvironmentLoader = (
+  seed: EnvironmentSeed | null = null,
+  registry: PortRegistry = defaultPortRegistry
+): ShellEnvironmentLoader => {
   const inputs = seed
   return async (): Promise<RootEnvironment> => {
-    const gaps: AssemblyGap[] = []
-    for (const slot of PORT_SLOTS) {
-      if (!slotFactories.has(slot)) {
-        const contract = SLOT_CONTRACTS[slot]
-        gaps.push({ kind: 'port-slot', name: slot, detail: `等 ${contract.owner} 的 ${contract.deliverable}` })
-      }
-    }
-    if (inputs === null) {
-      for (const [name, detail] of SEED_REQUIREMENTS) {
-        gaps.push({ kind: 'seed', name, detail })
-      }
-    } else {
-      const record = inputs as unknown as Record<string, unknown>
-      for (const [name, detail] of SEED_REQUIREMENTS) {
-        if (isMissing(record[name])) {
-          gaps.push({ kind: 'seed', name, detail })
-        }
-      }
-    }
-    if (gaps.length > 0) {
-      throw new PortAssemblyError(gaps)
-    }
+    const ports = await assembleMobilePorts(registry, inputs)
     // 上面已经把所有缺失项列完并抛过，走到这里的 `inputs` 一定不是 null。
     const resolved = inputs as EnvironmentSeed
-
-    const built: Partial<SlotPorts> = {}
-    for (const slot of PORT_SLOTS) {
-      const factory = slotFactories.get(slot)
-      if (factory === undefined) {
-        // 不可能：缺的槽位在上面就已经抛了。留这条只为「不返回半成品」这条口径在代码上可见。
-        throw new PortAssemblyError([{ kind: 'port-slot', name: slot, detail: '槽位在装配过程中消失' }])
-      }
-      let ports: unknown
-      try {
-        ports = await factory()
-      } catch (error) {
-        // 原因码原样带上：开库失败 / 权限被拒 / 句柄占用，用户能做的事完全不同。
-        const code = (error as { code?: unknown } | null)?.code
-        const codeText = typeof code === 'string' && code.length > 0 ? code : 'unknown'
-        throw new PortAssemblyError([
-          { kind: 'port-slot', name: slot, detail: `槽位工厂抛错（${codeText}）：${errorMessage(error)}` },
-        ])
-      }
-      const contract = SLOT_CONTRACTS[slot]
-      const members = (ports ?? null) as Record<string, unknown> | null
-      if (members === null || typeof members !== 'object') {
-        throw new PortAssemblyError([
-          { kind: 'port-slot', name: slot, detail: `槽位工厂返回的不是对象（${typeof ports}）` },
-        ])
-      }
-      const missingMembers = contract.members.filter((member) => isMissing(members[member]))
-      if (missingMembers.length > 0) {
-        throw new PortAssemblyError([
-          { kind: 'port-slot', name: slot, detail: `缺成员 ${missingMembers.join(', ')}` },
-        ])
-      }
-      ;(built as Record<string, unknown>)[slot] = ports
-    }
-
-    // 到这里四个槽位都已通过成员检查（built 的键由 PORT_SLOTS 决定），逐个取回带类型的形状。
-    const sqlite = built.sqlite as SqliteSlotPorts
-    const legacy = built['legacy-idb'] as LegacyIdbSlotPorts
-    const host = built['host-ports'] as HostPortsSlotPorts
-    const adapters = built['native-adapters'] as NativeAdaptersSlotPorts
-
-    const ports: MobilePorts = {
-      network: host.network,
-      secureStore: host.secureStore,
-      files: host.files,
-      clock: resolved.clock,
-      ids: resolved.ids,
-      checksum: resolved.checksum,
-      journalStore: sqlite.journalStore,
-      stateStore: sqlite.stateStore,
-      snapshot: resolved.snapshot,
-      source: legacy.source,
-      target: sqlite.target,
-      witness: sqlite.witness,
-      sourceSnapshot: legacy.sourceSnapshot,
-      ...(resolved.verifiedSnapshots === undefined ? {} : { verifiedSnapshots: resolved.verifiedSnapshots }),
-      ...(resolved.listSnapshots === undefined ? {} : { listSnapshots: resolved.listSnapshots }),
-      ...(resolved.idbConsistency === undefined ? {} : { idbConsistency: resolved.idbConsistency }),
-      adapters: adapters.adapters,
-      features: resolved.features,
-    }
-
     return {
       platform: resolved.platform,
       ports,
