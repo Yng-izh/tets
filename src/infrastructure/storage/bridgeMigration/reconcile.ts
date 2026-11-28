@@ -11,8 +11,10 @@
  *   session-tree       `parentId` / `selectedChildId` / `rootMessageId` 的树形
  *   session-branch     会话级 `branchOf`（父会话分支来源）
  *   attachment-sha256  附件原件字节的 SHA-256（重新算 staging 里那份字节，不信任何存下来的 digest）
- *   branch-projection  旧库有、但 SQLite 侧没有专用列的字段（`branchOf`）：逐条数出来记账，
- *                      并核对它在 staging 的行里原样还在（**显式未投影，不是静默丢**）
+ *   branch-projection  会话级 `branchOf` 的投影三分账（W14-08：`sessions` 已加
+ *                      `branch_of_session_id` / `branch_of_message_id` 两列 + 索引）：
+ *                      已投影 / 源无分支 / 异常，异常必须点名到具体 sessionId；
+ *                      同时核对它在 staging 的行里原样还在（投影 ≠ 可以改值）
  *   settings-semantics 设置语义（显式值 + 「缺省 vs 脏值回落」折算）
  *   source-fingerprint staging 记录的源指纹与版本必须等于本次快照
  *
@@ -22,11 +24,12 @@
 import { canonicalJson } from '../../../services/chat/protection/canonical.js'
 import { messageOf } from './errors.js'
 import type { ReconcileDeps } from './ports.js'
+import { summarizeSessionBranchLedger, type BranchOriginRecord } from './sessionBranchProjection.js'
 import {
   RECONCILE_CHECKS,
   STAGING_META_KEYS,
   STAGING_TABLES,
-  LEGACY_UNPROJECTED_FIELDS,
+  LEGACY_SESSION_BRANCH_FIELDS,
   legacyPrimaryKeyOf,
   legacyStagingTableOf,
   type LegacyRow,
@@ -366,13 +369,13 @@ export const reconcileStaged = async (
 
   checks.push(
     await runCheck('branch-projection', async () => {
-      // 旧库的分支来源（v15 `sessionSummaries.branchOf`）在 SQLite 侧**没有专用列**：
-      // `sessions` 的 DDL 只有 root_message_id，分支来源列按设计留到真正接线时按 schemaVersion+1 加。
-      // 没有列就不许硬塞，也不许静默丢 —— 这里逐条数出来，并核对它在 staging 的行里**原样还在**
-      // （落 SQLite 时它进 `sessions.payload` 的整份对象往返，不进列）。
-      const carried: string[] = []
+      // W14-08：`branchOf` 不再是「没有列可落」的字段。`sessions` 有了
+      // `branch_of_session_id` / `branch_of_message_id`（+ 索引），所以这一项从「数出来记账」
+      // 升级成**三分账**：已投影 / 源无分支 / 异常，且异常必须点名到 sessionId。
+      // 仍然保留 staging 保真核对：投影的前提是「搬过来的值一个字节都没变」。
+      const records: BranchOriginRecord[] = []
       for (const store of snapshot.stores) {
-        const fields = LEGACY_UNPROJECTED_FIELDS[store.name] ?? []
+        const fields = LEGACY_SESSION_BRANCH_FIELDS[store.name] ?? []
         if (fields.length === 0) {
           continue
         }
@@ -391,22 +394,29 @@ export const reconcileStaged = async (
             }
             const stagedRow = staged.get(key)
             if (stagedRow === undefined) {
-              throw new ReconcileMismatch(`${store.name} 主键 ${key} 在 staging 里没有行，${field} 无从保留`)
+              throw new ReconcileMismatch(`${store.name} 主键 ${key} 在 staging 里没有行，${field} 无从投影`)
             }
             if (canonicalJson(stagedRow[field]) !== canonicalJson(record[field])) {
               throw new ReconcileMismatch(
-                `${store.name} 主键 ${key} 的 ${field} 在 staging 里变了：应当原样往返（未投影 ≠ 可以改）`,
+                `${store.name} 主键 ${key} 的 ${field} 在 staging 里变了：应当原样往返（投影 ≠ 可以改）`,
               )
             }
-            carried.push(`${store.name}.${field}#${key}`)
           }
+          records.push({ store: store.name, sessionId: key, branchOf: record[fields[0] as string] })
         }
       }
-      if (carried.length === 0) {
-        return '旧库没有分支来源字段（v12/v13/v14 本来就没有）：无需投影'
+      const ledger = summarizeSessionBranchLedger(records)
+      if (ledger.anomalies.length > 0) {
+        // 异常一律失败关闭，并把三分账与每一条的 sessionId 一起写进失败信息：
+        // 「有 3 条异常」这种说法在这里不被接受，必须能直接去查那三个会话。
+        const located = ledger.anomalies
+          .map((anomaly) => `${anomaly.sessionId}（${anomaly.store}：${anomaly.reason}）`)
+          .join('；')
+        throw new ReconcileMismatch(
+          `分支来源有 ${ledger.anomalies.length} 条异常，拒绝提交（总数 ${ledger.total} = 已投影 ${ledger.projected.length} + 源无分支 ${ledger.sourceWithoutBranch.length} + 异常 ${ledger.anomalies.length}）：${located}`,
+        )
       }
-      const sample = carried.slice(0, 3).join('、')
-      return `分支来源 ${carried.length} 条（${sample}${carried.length > 3 ? ' …' : ''}）：SQLite 侧无专用列，按「显式未投影」记账 —— 原文随 sessions.payload 保真往返；要变成可查询列需单独开工作包加列 + 迁移`
+      return ledger.detail
     }),
   )
 

@@ -14,7 +14,7 @@
  *     那会把新版本数据静默改写成旧语义（C02）。
  *  4. `PRAGMA foreign_keys = ON` 是第一条语句：SQLite 默认**不**启用外键，忘了这句外键就只是注释。
  */
-import type { SqliteDriverPort } from './driver.js'
+import type { SqliteDriverPort, SqlRow } from './driver.js'
 
 /** 本文件创建的全部表（含登记表与引用关系表）。 */
 export type SqlTableName =
@@ -130,8 +130,20 @@ export const SQLITE_SCHEMA_STATEMENTS: readonly string[] = [
   )`,
 
   // sessions.payload：除 messages 之外的整份会话对象（保真往返）；具名列是查询/约束投影。
-  // 刻意**不**放 group_id / 分支来源列：仓储现在不写它们，加了就是永远 NULL 的死列；
-  // 会话分组（session_groups）等 W8-16/17 真正接线时按 schemaVersion+1 迁移补列。
+  //
+  // 分支来源列（W14-08，上游 #831 会话级分支，领域对象上叫 `branchOf = { sessionId, messageId }`）：
+  //   · `branch_of_session_id` / `branch_of_message_id` 是**两列**而不是一段 JSON —— 存 JSON 就只能
+  //     「能存能读但查不了」（W13-01 当时的妥协），而「这条会话是从哪条会话分叉来的」是会话列表做
+  //     分组/支线展示的查询条件，必须能进索引、能 GROUP BY。
+  //   · **不建外键到 sessions(id)**：上游语义是「分支后父会话删了，子会话照样活着」，所以父被删以后
+  //     子会话的 `branch_of_session_id` 是一条**故意保留的悬空引用**。建外键只有三种结局
+  //     （级联删子会话 = 丢数据、SET NULL = 悄悄抹掉来源、RESTRICT = 父会话删不掉），三种都违反语义。
+  //   · 无分支会话两列都是 NULL —— 这是正常语义（不是「缺数据」），所以列必须可空。
+  //   · 老库（W13-01 及更早建的 `sessions`）没有这两列：`CREATE TABLE IF NOT EXISTS` 对已存在的表
+  //     一个字都不改，所以加列走 `migrateSessionBranchColumns`（幂等 ALTER，见文件下部）。
+  //   · `sessions.payload` 里的 `branchOf` 仍然双写（仓储写入时整份对象照旧进 payload），
+  //     老读路径不依赖新列，不会因为加列而炸。
+  //
   // 尚未接线的字段（如未来的 groupId）留在 payload 里原样往返，不会丢。
   `CREATE TABLE IF NOT EXISTS sessions (
     id TEXT NOT NULL PRIMARY KEY CHECK (length(id) > 0),
@@ -140,6 +152,8 @@ export const SQLITE_SCHEMA_STATEMENTS: readonly string[] = [
     updated_at INTEGER NOT NULL CHECK (updated_at >= 0),
     pinned_at INTEGER NULL CHECK (pinned_at IS NULL OR pinned_at >= 0),
     root_message_id TEXT NULL,
+    branch_of_session_id TEXT NULL,
+    branch_of_message_id TEXT NULL,
     message_count INTEGER NOT NULL CHECK (message_count >= 0),
     schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
     payload TEXT NOT NULL
@@ -308,6 +322,9 @@ export const SQLITE_SCHEMA_STATEMENTS: readonly string[] = [
 
   // 索引：都建在「读会话列表 / 读消息 / 清理孤儿原件」这三条热路径用到的列上。
   'CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC)',
+  // 「这条会话分叉出了哪些子会话」= 会话列表的分支分组，W14-08 的加列必须配这条索引，
+  // 否则新列只能存不能查（W13-01 的 `branch-projection` 抱怨的就是这个）。
+  'CREATE INDEX IF NOT EXISTS idx_sessions_branch_of_session_id ON sessions(branch_of_session_id)',
   'CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, ordinal)',
   'CREATE INDEX IF NOT EXISTS idx_messages_parent ON messages(parent_key)',
   'CREATE INDEX IF NOT EXISTS idx_message_attachments_session ON message_attachments(session_id)',
@@ -317,6 +334,119 @@ export const SQLITE_SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS idx_migration_journal_phase ON migration_journal(phase)',
 ]
 
+/**
+ * 会话级分支来源的两列（W14-08）。**列名与理由**：
+ *   · `branch_of_session_id` / `branch_of_message_id` 逐字对应领域对象的 `branchOf.sessionId` /
+ *     `branchOf.messageId`（上游 #831 / W13-05 `src/features/sessions/domain/fork.ts`），
+ *     仓里 grep 一个词就能把「领域字段 → 列 → 索引 → 对账项」串起来；
+ *   · 不用 `parent_session_id`：`parent` 在 `messages` 里已经专指消息父节点，
+ *     同名不同义会让「会话父链」与「消息父链」两套语义互相污染；
+ *   · 不用 `branch_source`：那个名字读起来像「分支策略/来源类型」（枚举），而这里存的是 id。
+ */
+export const SESSION_BRANCH_COLUMNS = {
+  sessionId: 'branch_of_session_id',
+  messageId: 'branch_of_message_id',
+} as const
+
+/** 「查某会话的所有分支」用的索引名（对账与用例都按名字核对，不靠猜）。 */
+export const SESSION_BRANCH_INDEX = 'idx_sessions_branch_of_session_id'
+
+/** 加列迁移的产物：缺哪几列、对应哪几条 ALTER。已存在的列**不重复下发**。 */
+export type SessionBranchColumnPlan = {
+  readonly missing: readonly string[]
+  readonly statements: readonly string[]
+}
+
+/**
+ * 幂等加列的**纯规划**部分：给一份现有列名，返回还缺的列与 ALTER 语句。
+ *
+ * 为什么把「规划」与「执行」拆开：规划是纯函数，可以在没有数据库的地方逐条断言
+ * 「第二次执行不产生任何语句」（幂等的机器证据），而执行侧只剩「读列清单 → 下发」。
+ * 列名比较一律小写：SQLite 的列名大小写不敏感，`Branch_Of_Session_Id` 不能算「缺」。
+ */
+export const planSessionBranchColumnMigration = (existingColumns: readonly string[]): SessionBranchColumnPlan => {
+  const present = new Set(existingColumns.map((column) => column.toLowerCase()))
+  const missing: string[] = []
+  const statements: string[] = []
+  for (const column of [SESSION_BRANCH_COLUMNS.sessionId, SESSION_BRANCH_COLUMNS.messageId]) {
+    if (present.has(column)) {
+      continue
+    }
+    missing.push(column)
+    // 只加列、不改既有列：`ADD COLUMN` 是 SQLite 的常数时间操作（不重写表），老行读出来就是 NULL。
+    statements.push(`ALTER TABLE sessions ADD COLUMN ${column} TEXT NULL`)
+  }
+  return { missing, statements }
+}
+
+/** 加列迁移的执行结果（给对账/报告用：到底加了什么、为什么没加）。 */
+export type SessionBranchColumnMigration = {
+  /** 驱动是否真的回读了列清单。false = 无法内省，本次**没有**下发任何 ALTER。 */
+  readonly introspected: boolean
+  readonly existing: readonly string[]
+  readonly added: readonly string[]
+  readonly statements: readonly string[]
+  readonly note: string
+}
+
+/**
+ * 幂等加列迁移：**先查、再补**。
+ *
+ * 为什么不直接无条件 `ALTER TABLE ... ADD COLUMN`：第二次启动必然撞
+ * `duplicate column name`（SQLite 没有 `ADD COLUMN IF NOT EXISTS`）。所以顺序必须是
+ * `PRAGMA table_info(sessions)` → 缺才 `ALTER`，重复执行第二次下发 0 条语句、也不报错。
+ *
+ * 两种「查不到」都**不改表**，并且如实写进 `note`：
+ *   · 驱动不支持列内省（`PRAGMA table_info` 不支持 / 解析不了）—— 内存替身就是这样，
+ *     它的表由全量 DDL 一次建全，本来也没有「老库」可迁；
+ *   · `PRAGMA table_info(sessions)` 返回 0 行 —— 说明这个连接上看不到该表的列清单
+ *     （例如刚建表且驱动不回读），此时猜着 ALTER 只会在真机上炸「duplicate column」。
+ * 注意：**ALTER 本身的失败不会被吞掉**（只有内省阶段容错），真机上它是真错误，必须冒出来。
+ */
+export const migrateSessionBranchColumns = async (
+  driver: SqliteDriverPort,
+): Promise<SessionBranchColumnMigration> => {
+  let infoRows: readonly SqlRow[]
+  try {
+    const statement = await driver.prepare('PRAGMA table_info(sessions)')
+    infoRows = await statement.all()
+  } catch (error) {
+    return {
+      introspected: false,
+      existing: [],
+      added: [],
+      statements: [],
+      note: `驱动无法内省列清单（${error instanceof Error ? error.message : String(error)}）：跳过加列（表由全量 DDL 建立）`,
+    }
+  }
+  const existing = infoRows
+    .map((row) => (typeof row.name === 'string' ? row.name : ''))
+    .filter((name) => name.length > 0)
+  if (existing.length === 0) {
+    return {
+      introspected: false,
+      existing: [],
+      added: [],
+      statements: [],
+      note: 'PRAGMA table_info(sessions) 没有回读任何列：无法判断缺哪列，跳过加列（不猜、不盲 ALTER）',
+    }
+  }
+  const plan = planSessionBranchColumnMigration(existing)
+  for (const statement of plan.statements) {
+    await driver.exec(statement)
+  }
+  return {
+    introspected: true,
+    existing,
+    added: plan.missing,
+    statements: plan.statements,
+    note:
+      plan.statements.length === 0
+        ? `两列都已存在（现有 ${existing.length} 列）：本次下发 0 条 ALTER`
+        : `补了 ${plan.missing.length} 列：${plan.missing.join('、')}`,
+  }
+}
+
 export type ApplySchemaOptions = {
   /** 时间注入（默认 `Date.now`）；用例注入固定时钟才能断言 schema_tables.updated_at。 */
   readonly now?: () => number
@@ -325,11 +455,23 @@ export type ApplySchemaOptions = {
 /**
  * 建库 + 写版本登记。幂等：DDL 都是 `IF NOT EXISTS`，登记表用 `INSERT OR REPLACE`。
  * 每次启动都跑（真机上还要与 08 §5.2 的迁移流程串起来，那是 W8-16/W8-17 的事）。
+ *
+ * **顺序是硬约束**：DDL（`PRAGMA foreign_keys = ON` 开头）→ 加列迁移 → 版本登记。
+ * 加列迁移夹在中间的理由：`CREATE TABLE IF NOT EXISTS` 对**已存在的**表不改结构，
+ * 老库的 `sessions` 缺分支来源两列，必须先补上列，后续仓储写入/索引使用才有列可用。
+ * 返回加列迁移的结果，让调用方能把「补了什么/为什么没补」写进报告（不吞证据）。
  */
-export const applySqliteSchema = async (driver: SqliteDriverPort, options: ApplySchemaOptions = {}): Promise<void> => {
+export const applySqliteSchema = async (
+  driver: SqliteDriverPort,
+  options: ApplySchemaOptions = {},
+): Promise<SessionBranchColumnMigration> => {
   for (const statement of SQLITE_SCHEMA_STATEMENTS) {
     await driver.exec(statement)
   }
+  // 迁移前的回滚点：真机接线时，`await migrateSessionBranchColumns(driver)` 之前必须是
+  // 「快照/复制一份库文件」的调用点（W8-16/W8-17 的迁移流程里插），本文件不负责做快照，
+  // 只保证这一步是**独立、最先、可跳过**的加列动作。
+  const branchMigration = await migrateSessionBranchColumns(driver)
   const now = options.now === undefined ? Date.now() : options.now()
   const upsert = await driver.prepare(
     'INSERT OR REPLACE INTO schema_tables (table_name, schema_version, updated_at) VALUES (?, ?, ?)',
@@ -337,4 +479,5 @@ export const applySqliteSchema = async (driver: SqliteDriverPort, options: Apply
   for (const entry of TABLE_SCHEMAS) {
     await upsert.run([entry.table, entry.version, now])
   }
+  return branchMigration
 }

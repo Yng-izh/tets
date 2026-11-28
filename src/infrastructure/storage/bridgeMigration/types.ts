@@ -311,17 +311,20 @@ export type SourceSnapshot = {
 }
 
 /**
- * 旧库里有、但**目标 SQLite 侧没有专用列**的字段（显式未投影，W13-01 A 的现场结论）。
+ * 旧库里承载**会话级分支来源**（`branchOf = { sessionId, messageId }`）的 store 与字段。
  *
- * 为什么要有这张表，而不是「搬的时候顺手丢掉」：`sessions` 表的 DDL 里**没有**分支来源列
- * （`schema.ts` 里那句注释写得很清楚：刻意不放 group_id / 分支来源列，加了就是永远 NULL 的死列，
- * 等真正接线时按 schemaVersion+1 迁移补列）。没有列就不许硬塞，也**不许静默丢** ——
- * 所以这里把它登记成「已知未投影」，由对账项 `branch-projection` 逐条数出来并写进报告：
- *   · `branchOf` 在旧库 ⇒ 进快照 ⇒ 落 staging（payload 原样往返，一个字不丢）；
- *   · 落到 SQLite 时它进 `sessions.payload`（整份会话对象的保真往返），不进列；
- *   · 要变成可查询的列 = 单独开工作包加列 + 迁移（本 WP 的白名单里没有 schema.ts）。
+ * W13-01 时这张表叫 `LEGACY_UNPROJECTED_FIELDS`：那时 `sessions` 没有分支来源列，`branchOf`
+ * 只能落在 `sessions.payload` 里原样往返，对账项 `branch-projection` 记「显式未投影」。
+ * **W14-08 加列之后这个结论收口了**：`sqlite/schema.ts` 的 `sessions` 有了
+ * `branch_of_session_id` / `branch_of_message_id`（+ `idx_sessions_branch_of_session_id` 索引），
+ * 于是同一份数据从「未投影」变成「已投影」，对账也从「数出来记账」变成「三分账 + 可定位异常」。
+ *
+ * 表的形状没变（store → 承载该字段的列名），语义变成了「这些字段现在是投影源」：
+ *   · `branchOf` 在旧库 ⇒ 进快照 ⇒ 落 staging（原样往返）⇒ `projectSessionBranches` 写进两列；
+ *   · `sessions.payload` 仍然双写整份对象（老读路径不依赖新列，不会因为加列而炸）；
+ *   · 无分支的会话两列 NULL —— 正常语义，不是「丢了一条」。
  */
-export const LEGACY_UNPROJECTED_FIELDS: Readonly<Record<string, readonly string[]>> = {
+export const LEGACY_SESSION_BRANCH_FIELDS: Readonly<Record<string, readonly string[]>> = {
   sessionSummaries: ['branchOf'],
   sessions: ['branchOf'],
 }
