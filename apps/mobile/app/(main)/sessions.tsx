@@ -1,19 +1,18 @@
 /**
- * 移动端「会话抽屉」—— 分组列表 / 置顶 / 重命名 / 删除 / 全文搜索（W11-07）。
+ * 移动端「会话抽屉」—— 分组列表 / 置顶 / 重命名 / 删除 / 全文搜索 / 点选或新建回跳主聊天工作台（W11-07 + W15-06）。
  *
- * 这一层只做三件事：把控制器状态画出来、把用户手势转成控制器动作、把「为什么不让我点」
- * 如实显示在按钮旁边。业务判断全部在 `src/presentation/settings/useSessionsScreen.ts`。
+ * 这一层只做四件事：把控制器状态画出来、把用户手势转成控制器动作、把「为什么不让我点」
+ * 如实显示在按钮旁边、以及在用户点选已有会话或点击「新建对话」时跳回 `/` 并切换会话。
+ * 业务判断全部在 `src/presentation/settings/useSessionsScreen.ts`。
  *
- * **端口在这里恒为空对象，这是刻意的，不是漏接线**：
- *   真实现（SQLite FTS5 搜索 / 墓碑落盘 / 附件字节回收 / 清空历史）属 P4，装配点在
- *   `apps/mobile/src/shell/**`（不在本 WP 的写入范围）。本文件**不伪造**这些实现 ——
- *   一个「看起来能用」的假端口会让下面每个按钮都变成伪成功（点了没反应，或者更糟：
- *   会话从列表里消失、墓碑没写、恢复时又装回来）。
- *   所以现在每个区块都会显示「未接线：缺少 …」并禁用操作。这是 WP-BRIEF 第 4 条要求的形状。
+ * 端口从哪来：当壳容器已就绪（`runtime.container !== null`）时，把容器里的 `sessions.store` 与 `clock`
+ * 接进 `createSessionsScreen`，会话分组列表、置顶、重命名即可正常工作；
+ * 尚未在壳里接线的端口（全文搜索 / 墓碑落盘 / 清空历史）保持不伪造 —— 对应区块如实显示「未接线：缺少 …」并禁用操作。
  */
 import { FlashList } from '@shopify/flash-list'
+import { Link, useRouter } from 'expo-router'
 import type { ReactNode } from 'react'
-import { useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 
 import {
@@ -23,9 +22,20 @@ import {
 } from '../../../../src/presentation/settings/index.js'
 import type { SessionsScreenPorts } from '../../../../src/presentation/settings/index.js'
 import type { SessionSummary } from '../../../../src/services/contracts/chat.js'
+import { useShellRuntime } from '../../src/shell/providers.js'
 
-/** 见文件头：P4 之前这里就是空的，界面据此显示「未接线」。 */
-const SESSIONS_PORTS: SessionsScreenPorts = {}
+const SESSION_TIMELINE_LABELS: Readonly<Record<string, string>> = {
+  sessionHistoryTimelineLabelToday: '今天',
+  sessionHistoryTimelineLabelYesterday: '昨天',
+  sessionHistoryTimelineLabel7days: '近 7 天',
+  sessionHistoryTimelineLabel30days: '近 30 天',
+}
+
+const translateTimelineLabel = (key: string): string => SESSION_TIMELINE_LABELS[key] ?? key
+
+/** 构造返回主工作台并切换到指定会话的目标路由（`null` 表示新建对话）。 */
+export const buildSessionSwitchHref = (sessionId: string | null): string =>
+  sessionId === null || sessionId.trim() === '' ? '/?sessionId=new' : `/?sessionId=${encodeURIComponent(sessionId)}`
 
 /** 扁平化后的行：分组标题行 + 会话行（FlashList 需要一个一维数组 + 稳定 key）。 */
 type Row =
@@ -44,10 +54,37 @@ const toRows = (state: ReturnType<ReturnType<typeof createSessionsScreen>['getSt
 }
 
 export default function SessionsScreen(): ReactNode {
-  // 控制器只建一次（`useState` 的初始化函数只跑一次）；订阅与快照交给 `useSessionsScreen`。
-  const [screen] = useState(() => createSessionsScreen(SESSIONS_PORTS))
+  const runtime = useShellRuntime()
+  const router = useRouter()
+
+  const ports: SessionsScreenPorts = useMemo(() => {
+    if (runtime.container === null) {
+      return {}
+    }
+    return {
+      store: runtime.container.ports.features.sessions.store,
+      clock: runtime.container.ports.clock,
+      translate: translateTimelineLabel,
+    }
+  }, [runtime.container])
+
+  const screen = useMemo(() => createSessionsScreen(ports), [ports])
   const state = useSessionsScreen(screen)
   const [renaming, setRenaming] = useState<{ readonly id: string; readonly title: string } | null>(null)
+
+  useEffect(() => {
+    if (state.blocks.list.wired) {
+      void screen.refresh()
+    }
+  }, [screen, state.blocks.list.wired])
+
+  const onSelectSession = (sessionId: string): void => {
+    router.replace(buildSessionSwitchHref(sessionId))
+  }
+
+  const onStartNewSession = (): void => {
+    router.replace(buildSessionSwitchHref(null))
+  }
 
   const rows = toRows(state)
   const deleteBlock = state.blocks.delete
@@ -56,7 +93,17 @@ export default function SessionsScreen(): ReactNode {
 
   return (
     <View style={styles.page}>
-      <Text style={styles.title}>会话</Text>
+      <View style={styles.headerRow}>
+        <Text style={styles.title}>会话</Text>
+        <View style={styles.rowActions}>
+          <Pressable style={styles.action} onPress={onStartNewSession}>
+            <Text style={styles.actionText}>新建对话</Text>
+          </Pressable>
+          <Link href="/">
+            <Text style={styles.actionText}>返回聊天</Text>
+          </Link>
+        </View>
+      </View>
 
       <TextInput
         style={styles.search}
@@ -130,9 +177,11 @@ export default function SessionsScreen(): ReactNode {
           return (
             <View style={styles.row}>
               <View style={styles.rowMain}>
-                <Text style={styles.rowTitle} numberOfLines={1}>
-                  {`${pinned ? '📌 ' : ''}${session.title}`}
-                </Text>
+                <Pressable onPress={() => onSelectSession(session.id)}>
+                  <Text style={styles.rowTitle} numberOfLines={1}>
+                    {`${pinned ? '📌 ' : ''}${session.title}`}
+                  </Text>
+                </Pressable>
                 {renaming?.id === session.id ? (
                   <View style={styles.inline}>
                     <TextInput
@@ -212,13 +261,14 @@ export default function SessionsScreen(): ReactNode {
 
 const styles = StyleSheet.create({
   page: { flex: 1, padding: 16, gap: 8 },
+  headerRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   title: { fontSize: 20, fontWeight: '600' },
   search: { borderWidth: 1, borderColor: '#e3e6ea', borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8 },
   groupHeader: { fontSize: 13, fontWeight: '600', color: '#5b6470', paddingTop: 12, paddingBottom: 4 },
   row: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 6 },
   rowMain: { flex: 1, gap: 4 },
   rowTitle: { fontSize: 15 },
-  rowActions: { flexDirection: 'row', gap: 4 },
+  rowActions: { flexDirection: 'row', gap: 4, alignItems: 'center' },
   inline: { flexDirection: 'row', alignItems: 'center', gap: 4 },
   inlineInput: { flex: 1, borderWidth: 1, borderColor: '#e3e6ea', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 4 },
   action: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 6, borderWidth: 1, borderColor: '#e3e6ea' },

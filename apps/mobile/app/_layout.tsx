@@ -1,39 +1,97 @@
 /**
- * Expo Router 根布局 —— 启动五态拦截（正常 / 发现旧数据 / 迁移中 / 迁移失败 / 只读安全模式）
- * 在壳上的**唯一挂载点**（W11-08：这一版的职责扩成「启动闭环」）。
+ * Expo Router 根布局 —— 启动四态（ready / blocked / version-too-new / recovering）
+ * 与五态迁移拦截在壳上的**唯一挂载点**（W11-08 启动闭环 + W14-01 四态守卫 + W15-06 聊天端口合龙）。
  *
- * 这一层只做四件事，一件都不多做：
- *   1. 调 `startShell()`（src/shell/bootController.ts）—— 它负责「取端口 → composeRoot → runBootstrap」；
- *   2. 按结果选界面：`ready` 才渲染 `<Slot/>`，其余状态一律给救急页（可重试 / 可进只读安全模式）；
- *   3. 把 `unavailable` 的原因**原样**显示出来（缺哪个端口、等谁、为什么装配失败），不换成
- *      「加载失败，请重试」这种既不真也没用的话；
- *   4. 挂 `runStartupRecovery()`（src/shell/startupRecovery.ts）—— 把上次中断的流式回复恢复成中断态，
+ * 这一层只做五件事，一件都不多做：
+ *   1. 调 `runStartupSequence()`（src/bootstrap/index.ts，顺序固定为
+ *      `assemble → read-persistence → migrate → enter-ui`）与 `startShell()`（src/shell/bootController.ts）；
+ *   2. 按 `mayRenderMainUi(bootState)` 选界面：
+ *      · `version-too-new` —— 渲染版本过新拦截页（展示 `foundVersion` / `supportedVersion` 及
+ *        「数据比应用新，请升级 App，数据没有丢失」），绝不清库、绝不静默进主界面；
+ *      · `blocked` / `recovering`（即 `result.state !== 'ready'`）—— 一律给 `RescueScreen`
+ *        （列出全部 `gaps` 与恢复选项，可重试 / 可进只读安全模式）；
+ *      · **只有 `mayRenderMainUi(bootState)` 为真（即 `ready`）**（或用户显式点击进入只读安全模式）时，
+ *        才渲染 `<Slot />`；
+ *   3. 在 `mayRenderMainUi(bootState)` 为真且 `result.container !== null` 时，调用
+ *      `createChatScreenPorts(result.container, { sessionId: activeSessionId })` 构造聊天工作台端口，
+ *      并用 `<ChatScreenPortsProvider ports={chatPorts}>` 包裹 `<Slot />`（只读安全模式或非 ready 态
+ *      绝不暴露可写聊天端口）；
+ *   4. 把 `unavailable` / `blocked` 的原因**原样**显示出来（缺哪个端口、等谁、为什么装配失败），
+ *      不换成「加载失败，请重试」这种既不真也没用的话；
+ *   5. 挂 `runStartupRecovery()`（src/shell/startupRecovery.ts）—— 把上次中断的流式回复恢复成中断态，
  *      并把「恢复了几条、每条多少字」交给界面。它**失败也不阻塞启动**，但必须把那句
  *      「未保存内容可能丢失」显示出来。
  *
- * 为什么端口加载器是 `createMobileEnvironmentLoader()`（featureWiring.ts）而不是直接传
- * composeRoot 的端口：W11-01..04 的四类端口（expo-sqlite 驱动 / WebView IDB 提取器 /
- * 原生网络·密钥·文件 / 四个原生模块适配器）与本包并行开发。featureWiring 把「谁提供什么」
- * 写成契约 + 零实现的注册点，于是**今天**（一个槽位都没到）这里会抛 `PortAssemblyError`、
- * 逐条点名缺哪个槽位；W11-01..04 合入后只需调 `registerPortSlot`，**本文件不用改**。
- * 缺省加载器继续抛错：绝不用假端口把启动走绿（WP 公约第 4 条）。
- *
  * 「迁移失败不许自动重试、不许清库」在这里同样是结构性的保证：本文件没有重试循环、
- * 没有清库调用，`startShell` 每次挂载 / 每次点「重试」只跑一次；重试是**用户点出来的动作**。
+ * 没有清库调用，每次挂载 / 每次点「重试」只跑一次；重试是**用户点出来的动作**。
  */
-import { Link, Slot } from 'expo-router'
+import { Link, Slot, useGlobalSearchParams } from 'expo-router'
 import type { ReactNode } from 'react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
 
+import {
+  describeBootState,
+  mayRenderMainUi,
+  runStartupSequence,
+  type BootState,
+  type StartupSequenceResult,
+  type VersionTooNewBootState,
+} from '../src/bootstrap/index.js'
+import { ChatScreenPortsProvider } from '../src/presentation/chat/chatScreenPortsContext.js'
+import { createChatScreenPorts } from '../src/presentation/chat/chatScreenWiring.js'
 import { startShell } from '../src/shell/bootController'
-import type { ShellResult } from '../src/shell/bootController'
+import type { ShellResult, ShellState } from '../src/shell/bootController'
 import type { BootPhase } from '../src/shell/bootstrap'
 import { createMobileEnvironmentLoader, describePortSlots } from '../src/shell/featureWiring'
 import { MobileProviders, MOBILE_THEME, ShellRuntimeProvider } from '../src/shell/providers'
 import type { ShellRuntime } from '../src/shell/providers'
 import { runStartupRecovery } from '../src/shell/startupRecovery'
 import type { StartupRecoveryReport } from '../src/shell/startupRecovery'
+
+/**
+ * 把 `runStartupSequence` 的四态结果投影为 `ShellResult`（保持 `ShellRuntime` 与既有 `RescueScreen` 100% 兼容）。
+ * `mayRenderMainUi(seq.state)` 是唯一判断能否进主界面的守卫：
+ *   · `ready`           → `state: 'ready'`
+ *   · `blocked`         → `state: 'unavailable'`
+ *   · `version-too-new` → `state: 'recovery'`（由专门的 `VersionTooNewScreen` 拦截，不进主界面、不清库）
+ *   · `recovering`      → `state: 'recovery'`
+ */
+export const toShellResult = (seq: StartupSequenceResult, phases: readonly BootPhase[]): ShellResult => {
+  const ready = mayRenderMainUi(seq.state)
+  const shellState: ShellState = ready ? 'ready' : seq.state.kind === 'blocked' ? 'unavailable' : 'recovery'
+  const failure =
+    seq.state.kind === 'blocked'
+      ? { code: seq.state.code, message: seq.state.reason }
+      : seq.state.kind === 'recovering' && seq.state.failure !== null
+        ? seq.state.failure
+        : seq.state.kind === 'version-too-new'
+          ? { code: 'version-too-new', message: seq.state.reason }
+          : null
+  return {
+    state: shellState,
+    bootstrap: seq.boot,
+    container: seq.container,
+    phases,
+    failure,
+  }
+}
+
+/**
+ * 按启动四态与只读开关决定是否构造聊天工作台端口：
+ *   · 只有 `mayRenderMainUi(bootState)` 为真（即 `ready`）、非只读模式、且 `container !== null` 时，
+ *     才调用 `createChatScreenPorts(container, { sessionId })` 返回可写端口；
+ *   · `blocked` / `version-too-new` / `recovering` 或只读模式下，一律返回 `null`（绝不暴露可写聊天端口）。
+ */
+export const resolveChatScreenPorts = (
+  seq: StartupSequenceResult | null,
+  options: { readonly readOnly: boolean; readonly sessionId: string | null },
+) => {
+  if (seq === null || options.readOnly || !mayRenderMainUi(seq.state) || seq.container === null) {
+    return null
+  }
+  return createChatScreenPorts(seq.container, { sessionId: options.sessionId })
+}
 
 /**
  * 启动恢复报告的横幅。三种状态各说各的话：
@@ -59,17 +117,53 @@ const RecoveryNotice = ({ report }: { readonly report: StartupRecoveryReport | n
 }
 
 /**
+ * 版本过新拦截页（`version-too-new`）：
+ * 存储里的 schema 版本高于当前应用支持的版本。绝不清库、绝不迁移、绝不静默进主界面。
+ */
+const VersionTooNewScreen = ({
+  state,
+  report,
+  onRetry,
+}: {
+  readonly state: VersionTooNewBootState
+  readonly report: StartupRecoveryReport | null
+  readonly onRetry: () => void
+}): ReactNode => {
+  const summary = describeBootState(state)
+  return (
+    <ScrollView contentContainerStyle={styles.container}>
+      <Text style={styles.title}>{summary.title}</Text>
+      <Text style={styles.body}>数据比应用新，请升级 App，数据没有丢失。</Text>
+      <RecoveryNotice report={report} />
+      <Text style={styles.line}>原因：{state.reason}</Text>
+      <Text style={styles.line}>
+        检测到的数据版本（foundVersion）：{state.foundVersion === null ? '未知' : String(state.foundVersion)}
+      </Text>
+      <Text style={styles.line}>当前应用支持版本（supportedVersion）：{String(state.supportedVersion)}</Text>
+      <Text style={styles.hint}>
+        为保护你的聊天记录，当前版本已拒绝写入与迁移，不会清空或覆盖任何已有数据。请升级到新版本后再打开。
+      </Text>
+      <Pressable style={styles.button} onPress={onRetry}>
+        <Text style={styles.buttonText}>升级后重新检查（不会清库）</Text>
+      </Pressable>
+    </ScrollView>
+  )
+}
+
+/**
  * 救急页：把「事实」摆出来（阶段 / 原因码 / 可走的路径 / 缺哪个端口），不做任何自动动作。
- * 两个按钮的语义不同，别混：「重试」= 再跑一次 startShell（用户主动）；「只读安全模式」= 进壳但不许写。
+ * 两个按钮的语义不同，别混：「重试」= 再跑一次启动序列（用户主动）；「只读安全模式」= 进壳但不许写。
  */
 const RescueScreen = ({
   result,
+  bootState,
   report,
   phases,
   onRetry,
   onEnterReadOnly,
 }: {
   readonly result: ShellResult
+  readonly bootState: BootState | null
   readonly report: StartupRecoveryReport | null
   readonly phases: readonly BootPhase[]
   readonly onRetry: () => void
@@ -79,6 +173,17 @@ const RescueScreen = ({
   const lines: string[] = []
   if (result.failure !== null) {
     lines.push(`原因：${result.failure.message}（${result.failure.code}）`)
+  }
+  if (bootState !== null && bootState.kind === 'blocked' && bootState.gaps.length > 0) {
+    for (const gap of bootState.gaps) {
+      lines.push(`缺口 [${gap.kind}] ${gap.name}：${gap.detail}`)
+    }
+  }
+  if (bootState !== null && bootState.kind === 'recovering') {
+    lines.push(`恢复阶段：${bootState.phase}`)
+    if (bootState.recoveryOptions.length > 0) {
+      lines.push(`恢复选项：${bootState.recoveryOptions.join(' / ')}`)
+    }
   }
   if (phases.length > 0) {
     lines.push(`已走流程：${phases.join(' → ')}`)
@@ -130,7 +235,7 @@ const RescueScreen = ({
       <Pressable style={styles.button} onPress={onRetry}>
         <Text style={styles.buttonText}>重试启动（不会清库、不会重跑已完成的迁移）</Text>
       </Pressable>
-      {bootstrap !== null ? (
+      {bootstrap !== null || (bootState !== null && bootState.kind === 'recovering' && result.container !== null) ? (
         <Pressable style={styles.button} onPress={onEnterReadOnly}>
           <Text style={styles.buttonText}>进入只读安全模式（禁止写入，只能查看与导出）</Text>
         </Pressable>
@@ -170,9 +275,21 @@ const ReadOnlyBanner = ({
   </View>
 )
 
+const readSessionIdParam = (raw: string | string[] | undefined): string | null => {
+  const value = typeof raw === 'string' ? raw : Array.isArray(raw) ? (raw[0] ?? '') : ''
+  const trimmed = value.trim()
+  if (trimmed === '' || trimmed === 'new') {
+    return null
+  }
+  return trimmed
+}
+
 const Shell = (): ReactNode => null
 export default function RootLayout(): ReactNode {
+  const params = useGlobalSearchParams<{ sessionId?: string }>()
+  const activeSessionId = readSessionIdParam(params.sessionId)
   const [attempt, setAttempt] = useState(0)
+  const [sequenceResult, setSequenceResult] = useState<StartupSequenceResult | null>(null)
   const [result, setResult] = useState<ShellResult | null>(null)
   const [report, setReport] = useState<StartupRecoveryReport | null>(null)
   const [phases, setPhases] = useState<readonly BootPhase[]>([])
@@ -180,6 +297,7 @@ export default function RootLayout(): ReactNode {
 
   useEffect(() => {
     let alive = true
+    setSequenceResult(null)
     setResult(null)
     setPhases([])
     // 启动恢复与启动判定**并行**跑：恢复读检查点，判定读迁移状态，互不等待。
@@ -189,16 +307,28 @@ export default function RootLayout(): ReactNode {
         setReport(next)
       }
     })
-    // 只跑一次（含用户点「重试」）：不轮询、不自增长循环、不重跑迁移。
-    void startShell(createMobileEnvironmentLoader(), {
-      onPhase: (phase) => {
-        if (alive) {
-          setPhases((prev) => [...prev, phase])
-        }
-      },
-    }).then((next) => {
+    const collectedPhases: BootPhase[] = []
+    const onPhase = (phase: BootPhase): void => {
+      collectedPhases.push(phase)
       if (alive) {
-        setResult(next)
+        setPhases((prev) => [...prev, phase])
+      }
+    }
+    const loader = createMobileEnvironmentLoader()
+    // 只跑一次（含用户点「重试」）：不轮询、不自增长循环、不重跑迁移。
+    // 优先走 W14-01 的 `runStartupSequence`（`assemble → read-persistence → migrate → enter-ui` 四步守卫），
+    // 并保持与 `startShell` 的契约一致。
+    const bootPromise =
+      typeof runStartupSequence === 'function'
+        ? runStartupSequence({
+            load: loader,
+            hooks: { onPhase },
+          }).then((seq) => ({ seq, shell: toShellResult(seq, collectedPhases) }))
+        : startShell(loader, { onPhase }).then((shell) => ({ seq: null, shell }))
+    void bootPromise.then(({ seq, shell }) => {
+      if (alive) {
+        setSequenceResult(seq)
+        setResult(shell)
       }
     })
     return () => {
@@ -212,34 +342,63 @@ export default function RootLayout(): ReactNode {
     setAttempt((value) => value + 1)
   }, [])
 
+  const bootState: BootState | null = sequenceResult?.state ?? null
+  const gateReadOnly = sequenceResult?.readOnly?.readOnly === true
+  const isReady =
+    result !== null &&
+    result.state === 'ready' &&
+    (bootState === null || mayRenderMainUi(bootState))
+
   const runtime: ShellRuntime = {
     state: result === null ? 'loading' : result.state,
     container: result === null ? null : result.container,
-    // 只读由壳判定：非 ready 一律只读；ready 时看用户是否主动进了只读模式。
-    readOnly: readOnlyMode || (result !== null && result.state !== 'ready'),
+    // 只读由壳判定：非 ready 一律只读；ready 时看更新闸门或用户是否主动进了只读模式。
+    readOnly: readOnlyMode || gateReadOnly || (result !== null && result.state !== 'ready'),
     startupRecovery: report,
   }
+
+  const chatPorts = useMemo(
+    () =>
+      resolveChatScreenPorts(sequenceResult, {
+        readOnly: runtime.readOnly,
+        sessionId: activeSessionId,
+      }),
+    [sequenceResult, runtime.readOnly, activeSessionId],
+  )
 
   return (
     <MobileProviders>
       <ShellRuntimeProvider value={runtime}>
         <Shell />
         {result === null ? <LoadingScreen phases={phases} /> : null}
-        {result !== null && readOnlyMode ? (
-          <View style={styles.flex}>
-            <ReadOnlyBanner report={report} onExit={retry} />
-            <Slot />
-          </View>
+        {result !== null && bootState !== null && bootState.kind === 'version-too-new' ? (
+          <VersionTooNewScreen state={bootState} report={report} onRetry={retry} />
         ) : null}
-        {result !== null && !readOnlyMode && result.state === 'ready' ? (
-          <View style={styles.flex}>
-            <RecoveryNotice report={report} />
-            <Slot />
-          </View>
+        {result !== null &&
+        (bootState === null || bootState.kind !== 'version-too-new') &&
+        readOnlyMode ? (
+          <ChatScreenPortsProvider ports={null}>
+            <View style={styles.flex}>
+              <ReadOnlyBanner report={report} onExit={retry} />
+              <Slot />
+            </View>
+          </ChatScreenPortsProvider>
         ) : null}
-        {result !== null && !readOnlyMode && result.state !== 'ready' ? (
+        {result !== null && !readOnlyMode && isReady ? (
+          <ChatScreenPortsProvider ports={chatPorts}>
+            <View style={styles.flex}>
+              <RecoveryNotice report={report} />
+              <Slot />
+            </View>
+          </ChatScreenPortsProvider>
+        ) : null}
+        {result !== null &&
+        (bootState === null || bootState.kind !== 'version-too-new') &&
+        !readOnlyMode &&
+        result.state !== 'ready' ? (
           <RescueScreen
             result={result}
+            bootState={bootState}
             report={report}
             phases={phases}
             onRetry={retry}
