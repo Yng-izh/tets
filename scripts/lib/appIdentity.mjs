@@ -165,9 +165,10 @@ export const IDENTITY_LITERAL_ALLOWED = Object.freeze([
   /^scripts\/lib\/appIdentity\.mjs$/,
   /^scripts\/check-identity\.mjs$/,
   /^tests\/unit\/app-identity\.test\.mjs$/,
-  // 文档与历史记录保留原文
+  // 文档与历史记录保留原文（含根目录的波次交付报告 W*-REPORT.md）
   /^docs\//,
   /^CHANGELOG\.md$/,
+  /^W\d+-\d+-REPORT\.md$/,
   // 测试样本（断言里必须写出期望值才能验证）
   /^tests\//,
   // Java 包结构目录 + package 声明：与 namespace 绑定，本单不动（issue 明确允许保留）
