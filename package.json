@@ -27,6 +27,7 @@
     "check:ip": "node scripts/check-hardcoded-ip.mjs",
     "check:guard": "node scripts/check-guard-es5.mjs",
     "check:architecture": "node scripts/check-architecture.mjs",
+    "check:mono": "node scripts/check-mono-boundaries.mjs",
     "check:module-boundaries": "node scripts/check-module-boundaries.mjs",
     "check:dup-impl": "node scripts/check-duplicate-impl.mjs",
     "check:test-layout": "node scripts/check-test-layout.mjs",

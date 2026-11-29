@@ -1,0 +1,375 @@
+#!/usr/bin/env node
+/**
+ * check-mono-boundaries.mjs —— Monorepo 包边界门禁（Phase 1 起生效；零依赖纯 Node）。
+ *
+ * 为什么要有它：`check-architecture.mjs` 只扫根 `src/`，`check-module-boundaries.mjs` 只扫
+ * `src/features/`。于是 `apps/mobile` 越界 import `src/infrastructure/**`、把测试 Fake 塞进生产
+ * 入口、或者下一轮 AI 直接 `../../packages/infrastructure/src/.../internal.ts` 穿透包边界，
+ * 现有门禁一条都拦不住（方案 §1.2 病灶 4/6）。本脚本把「包边界」从文档搬进 CI。
+ *
+ * 与既有门禁的分工（不重复造轮子）：
+ *   · check-architecture.mjs        —— 根 src/ 的分层（UI 不碰基础设施等）
+ *   · check-module-boundaries.mjs   —— src/features/<模块> 之间只走公开 index.ts
+ *   · 本脚本                        —— packages/* 与 apps/* 的**包级**边界，以及 Fake/平台库隔离
+ *
+ * 规则（全部 error；allowlist 为空且上限为 0，只能改代码不能加豁免）：
+ *   MONO-CROSS-PKG-REL      包内文件不得用相对路径逃出本包根（必须走包名）
+ *   MONO-CONTRACTS-ZERO     packages/contracts 必须纯 TS 零依赖（不得 import 任何外部包/其它 workspace 包）
+ *   MONO-CORE-PURE          packages/core 不得 import infrastructure/testing/react/expo/idb/capacitor/DOM/Node 内置
+ *   MONO-INFRA-NO-DOMAIN    packages/infrastructure 不得 import packages/core（基础设施不得反向依赖业务）
+ *   MONO-NO-FAKE-IN-PROD    生产代码（apps/*、packages/{core,infrastructure,contracts}）不得 import 测试替身
+ *   MONO-PLATFORM-ISOLATION 平台库只能出现在约定的隔离文件里（expo-file-system / expo-sqlite / expo-secure-store / idb）
+ *
+ * 退出码：0 通过（含债务未超标）；1 有新增违规或债务超标；2 工具故障（packages/ 不存在或一个源码都没扫到）。
+ *
+ * 棘轮（ratchet）口径（Phase 1 起，与仓库既有 ALLOW_MAX 同思路）：
+ *   Phase 1 之前就存在的越界记为「既有债务」，冻结在 DEBT_BASELINE 里，只减不增 ——
+ *   实际命中数 > 基线即 exit 1（新增越界必须当场改代码修掉）；
+ *   实际命中数 < 基线时只提示下调基线，不阻断；
+ *   未登记在基线里的规则一律 hard fail，新规则不留债。
+ *
+ * 用法：node scripts/check-mono-boundaries.mjs [--root <dir>] [--json] [--self-test]
+ */
+
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+export const RULES = [
+  { id: 'MONO-CROSS-PKG-REL', level: 'error', text: '包内文件不得用相对路径逃出本包根；跨包必须走包名' },
+  { id: 'MONO-CONTRACTS-ZERO', level: 'error', text: 'packages/contracts 必须纯 TS 零依赖：不得 import 第三方/平台/其它 workspace 包' },
+  { id: 'MONO-CORE-PURE', level: 'error', text: 'packages/core 不得 import infrastructure/testing/react/expo/idb/capacitor/DOM/Node 内置' },
+  { id: 'MONO-INFRA-NO-DOMAIN', level: 'error', text: 'packages/infrastructure 不得 import packages/core（基础设施不得依赖业务用例）' },
+  { id: 'MONO-NO-FAKE-IN-PROD', level: 'error', text: '生产代码不得 import 测试替身（*Fake* / memoryDriver / @jingluo/testing）' },
+  { id: 'MONO-PLATFORM-ISOLATION', level: 'error', text: '平台库只能出现在约定的隔离文件里' },
+]
+
+/** allowlist 上限：全部 0。改这条上限是一次需要 review 的动作，不是随手放行。 */
+export const ALLOW_MAX = {}
+
+// Phase 1 基线（2026-11-30，commit fdf703f 的既有债务）：只减不增。
+// 采集：node scripts/check-mono-boundaries.mjs --json 统计各 rule 命中数。
+// 减到 0 后把这里改成 0 —— 但只允许下调，上调必须在 PR 里说明为什么债务变多。
+export const DEBT_BASELINE = {
+  'MONO-CROSS-PKG-REL': 282,      // apps/mobile 与 packages/ui-native 逃出包根的相对 import（Phase 5 清）
+  'MONO-PLATFORM-ISOLATION': 2,   // apps/mobile/src/presentation/{accounts/expoSecureStoreKv,settings/useDataManagement}.ts
+                                  // 直接 import expo-secure-store / expo-file-system/legacy（Phase 5 收口到 infrastructure）
+}
+
+/** 平台库 → 唯一允许出现的文件（相对仓库根，posix）。 */
+const PLATFORM_ISOLATION = {
+  'expo-file-system': ['packages/infrastructure/src/filesystem/native.ts'],
+  'expo-sqlite': ['packages/infrastructure/src/storage/sqlite/expoSqliteDriver.ts'],
+  'expo-secure-store': ['packages/infrastructure/src/security/native.ts'],
+  idb: ['packages/infrastructure/src/storage/idb/idbSessionRepository.ts', 'packages/infrastructure/src/filesystem/idb.ts'],
+}
+
+/** 测试替身特征：命中即视为生产代码里引用了 Fake。 */
+const FAKE_PATTERN = /(^|\/)[A-Za-z0-9_-]*Fake[A-Za-z0-9_-]*(\.js|\.ts)?$|(^|\/)memoryDriver(\.js)?$|^@jingluo\/testing(\/|$)/
+
+/** Node 内置与 DOM 全局（只用于判定 contracts/core 的纯净性）。 */
+const NODE_BUILTINS = new Set([
+  'fs', 'path', 'node:fs', 'node:path', 'node:os', 'node:crypto', 'crypto', 'os', 'child_process', 'node:child_process',
+  'node:url', 'url', 'node:buffer', 'buffer', 'node:stream', 'stream', 'node:process', 'process',
+])
+
+const DOM_GLOBALS = [/\bwindow\./, /\bdocument\./, /\blocalStorage\b/, /\bindexedDB\b/, /\bnavigator\./]
+
+const toPosix = (p) => p.split(path.sep).join('/')
+
+/** 去注释（识别字符串，注释换成空白但保留换行，行号不漂移）。与既有门禁同口径。 */
+export const stripComments = (source) => {
+  let out = ''
+  let i = 0
+  let quote = ''
+  while (i < source.length) {
+    const ch = source[i]
+    const next = source[i + 1]
+    if (quote) {
+      out += ch
+      if (ch === '\\' && i + 1 < source.length) { out += next; i += 2; continue }
+      if (ch === quote || (ch === '\n' && quote !== '`')) quote = ''
+      i += 1
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; out += ch; i += 1; continue }
+    if (ch === '/' && next === '*') {
+      const end = source.indexOf('*/', i + 2)
+      const stop = end === -1 ? source.length : end + 2
+      out += source.slice(i, stop).replace(/[^\n]/g, '')
+      i = stop
+      continue
+    }
+    if (ch === '/' && next === '/') { while (i < source.length && source[i] !== '\n') i += 1; continue }
+    out += ch
+    i += 1
+  }
+  return out
+}
+
+const IMPORT_SPECIFIER = /\b(?:from|import|require)\s*\(?\s*['"]([^'"]+)['"]/g
+
+const specifiersOf = (code) => {
+  const found = []
+  let m
+  IMPORT_SPECIFIER.lastIndex = 0
+  while ((m = IMPORT_SPECIFIER.exec(code)) !== null) found.push(m[1])
+  return found
+}
+
+const lineOf = (code, index) => {
+  let n = 1
+  for (let i = 0; i < index; i += 1) if (code.charCodeAt(i) === 10) n += 1
+  return n
+}
+
+const walk = (dir, out) => {
+  let entries
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return out }
+  for (const e of entries) {
+    if (e.name === 'node_modules' || e.name === '.git' || e.name === 'dist' || e.name === 'coverage') continue
+    const p = path.join(dir, e.name)
+    if (e.isDirectory()) walk(p, out)
+    else if (/\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(e.name)) out.push(p)
+  }
+  return out
+}
+
+/** 包根：packages/<name> 或 apps/<name>。根 src/ 不算包（它由 check-architecture 覆盖）。 */
+const packageRootOf = (relPath) => {
+  const parts = relPath.split('/')
+  if ((parts[0] === 'packages' || parts[0] === 'apps') && parts.length > 2) return `${parts[0]}/${parts[1]}`
+  return null
+}
+
+/**
+ * MONO-CROSS-PKG-REL 的唯一判据：相对 specifier 是否逃出本包根。
+ * 返回逃出后的目标路径（用于报错定位）；未逃出 / 非相对路径返回 null。
+ * --self-test 直接喂字符串调它，用来证明棘轮确实会拦「新增」越界。
+ */
+export const crossPackageTarget = (relPath, spec) => {
+  if (!spec.startsWith('.')) return null
+  const pkg = packageRootOf(relPath)
+  if (pkg === null) return null
+  const resolved = toPosix(path.normalize(path.join(path.dirname(relPath), spec)))
+  if (resolved.startsWith(pkg)) return null
+  return resolved
+}
+
+export const scan = (root) => {
+  const packagesDir = path.join(root, 'packages')
+  if (!fs.existsSync(packagesDir)) {
+    return { fault: 'packages/ 不存在：本门禁没有可扫的包（Phase 1 之前会这样）' }
+  }
+  const files = walk(packagesDir, [])
+  for (const sub of ['core', 'infrastructure', 'testing']) {
+    const d = path.join(root, 'packages', sub, 'src')
+    if (fs.existsSync(d)) walk(d, files)
+  }
+  const appsDir = path.join(root, 'apps')
+  if (fs.existsSync(appsDir)) {
+    const mobile = path.join(appsDir, 'mobile')
+    if (fs.existsSync(mobile)) walk(mobile, files)
+  }
+  if (files.length === 0) return { fault: 'packages/ 下没有任何源码文件' }
+
+  const violations = []
+  const stats = { files: files.length, byPackage: {} }
+
+  for (const abs of files) {
+    const rel = toPosix(path.relative(root, abs))
+    const pkg = packageRootOf(rel)
+    if (pkg === null) continue
+    stats.byPackage[pkg] = (stats.byPackage[pkg] ?? 0) + 1
+
+    const raw = fs.readFileSync(abs, 'utf8')
+    const code = stripComments(raw)
+    const isTestFile = /(^|\/)(tests?|__tests__)\//.test(rel) || /\.test\.(mjs|js|ts|tsx)$/.test(rel)
+    const isContract = pkg === 'packages/contracts'
+    const isCore = pkg === 'packages/core'
+    const isInfra = pkg === 'packages/infrastructure'
+
+    for (const spec of specifiersOf(code)) {
+      const index = code.indexOf(spec)
+      const line = lineOf(code, index)
+
+      // ① 相对路径逃出本包根（判据见 crossPackageTarget，--self-test 复用同一函数）
+      if (spec.startsWith('.')) {
+        const target = crossPackageTarget(rel, spec)
+        if (target !== null) {
+          violations.push({ rule: 'MONO-CROSS-PKG-REL', file: rel, line, detail: `${spec} → ${target}` })
+        }
+        continue
+      }
+
+      // ② contracts 纯净性
+      if (isContract && !spec.startsWith('node:')) {
+        violations.push({ rule: 'MONO-CONTRACTS-ZERO', file: rel, line, detail: spec })
+        continue
+      }
+      if (isContract && spec.startsWith('node:')) {
+        violations.push({ rule: 'MONO-CONTRACTS-ZERO', file: rel, line, detail: spec })
+        continue
+      }
+
+      // ③ core 纯净性
+      if (isCore && !isTestFile) {
+        const banned =
+          spec.startsWith('@jingluo/infrastructure') ||
+          spec.startsWith('@jingluo/testing') ||
+          spec === 'react' || spec.startsWith('react/') || spec.startsWith('react-') ||
+          spec === 'expo' || spec.startsWith('expo-') || spec.startsWith('expo/') ||
+          spec === 'idb' || spec.startsWith('idb/') ||
+          spec.startsWith('@capacitor/') ||
+          spec === 'fflate' ||
+          NODE_BUILTINS.has(spec)
+        if (banned) {
+          violations.push({ rule: 'MONO-CORE-PURE', file: rel, line, detail: spec })
+          continue
+        }
+      }
+
+      // ④ infrastructure 不得依赖 core
+      if (isInfra && spec.startsWith('@jingluo/core')) {
+        violations.push({ rule: 'MONO-INFRA-NO-DOMAIN', file: rel, line, detail: spec })
+        continue
+      }
+
+      // ⑤ 生产代码不得引用测试替身
+      if (!isTestFile && pkg !== 'packages/testing' && FAKE_PATTERN.test(spec)) {
+        violations.push({ rule: 'MONO-NO-FAKE-IN-PROD', file: rel, line, detail: spec })
+        continue
+      }
+
+      // ⑥ 平台库隔离
+      const isolated = PLATFORM_ISOLATION[spec] ?? PLATFORM_ISOLATION[spec.split('/')[0]]
+      if (isolated !== undefined && !isolated.includes(rel)) {
+        violations.push({
+          rule: 'MONO-PLATFORM-ISOLATION',
+          file: rel,
+          line,
+          detail: `${spec} 只允许出现在 ${isolated.join(' / ')}`,
+        })
+      }
+    }
+
+    // ⑦ DOM / Node 全局（仅 contracts 与 core 这类纯包）
+    if (isContract || (isCore && !isTestFile)) {
+      for (const rx of DOM_GLOBALS) {
+        if (rx.test(code)) {
+          violations.push({ rule: isContract ? 'MONO-CONTRACTS-ZERO' : 'MONO-CORE-PURE', file: rel, line: 1, detail: `DOM 全局 ${rx}` })
+        }
+      }
+    }
+  }
+
+  return { violations, stats }
+}
+
+const main = () => {
+  const argv = process.argv.slice(2)
+  const rootArgIdx = argv.indexOf('--root')
+  const root = rootArgIdx >= 0 ? path.resolve(argv[rootArgIdx + 1]) : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const asJson = argv.includes('--json')
+
+  if (argv.includes('--self-test')) {
+    runSelfTest()
+    return
+  }
+
+  const result = scan(root)
+  if (result.fault !== undefined) {
+    console.error(`check-mono-boundaries: 工具故障 —— ${result.fault}`)
+    process.exit(2)
+  }
+
+  const { violations, stats } = result
+  const allowed = Object.keys(ALLOW_MAX)
+  const real = violations.filter((v) => !allowed.includes(v.rule))
+
+  const byRule = new Map()
+  for (const v of real) {
+    if (!byRule.has(v.rule)) byRule.set(v.rule, [])
+    byRule.get(v.rule).push(v)
+  }
+
+  const hardFail = []   // 真正要修的：未登记规则的命中 + 超出基线的部分
+  const trend = []      // 债务上升/下降提示
+  const balance = []    // 债务余额（只列登记在基线里的规则）
+  let otherCount = 0
+
+  for (const rule of RULES.map((r) => r.id)) {
+    const list = byRule.get(rule) ?? []
+    const actual = list.length
+    const hasBaseline = Object.prototype.hasOwnProperty.call(DEBT_BASELINE, rule)
+
+    if (!hasBaseline) {
+      // 未登记的规则不留债：有任何命中都是新增违规。
+      otherCount += actual
+      hardFail.push(...list)
+      continue
+    }
+
+    const baseline = DEBT_BASELINE[rule]
+    balance.push(`${rule} ${actual}/${baseline}`)
+    if (actual > baseline) {
+      // 超出部分才是真正要修的：稳定排序后取基线之后的那一段。
+      const sorted = [...list].sort((a, b) => (a.file === b.file ? a.line - b.line : a.file < b.file ? -1 : 1))
+      hardFail.push(...sorted.slice(baseline))
+      trend.push(`债务上限超标：${rule} 实际 ${actual} > 基线 ${baseline}`)
+    } else if (actual < baseline) {
+      trend.push(`债务下降：${rule} ${actual} < 基线 ${baseline}，请把基线下调到 ${actual}`)
+    }
+  }
+
+  if (asJson) {
+    const counts = {}
+    for (const [rule, list] of byRule) counts[rule] = list.length
+    console.log(JSON.stringify({ stats, violations: real, debt: { baseline: DEBT_BASELINE, counts, hardFail } }, null, 2))
+  } else {
+    console.log(`check-mono-boundaries：扫描 ${stats.files} 个文件，包分布 ${JSON.stringify(stats.byPackage)}`)
+    for (const v of hardFail) console.log(`${v.file}:${v.line}  ${v.rule}  ${v.detail}`)
+  }
+
+  for (const t of trend) console.log(t)
+
+  if (hardFail.length > 0) {
+    console.error(`\n✗ ${hardFail.length} 处新增/超标违规（棘轮：既有债务只减不增；新增越界请改代码，不要加豁免）`)
+    process.exit(1)
+  }
+  console.log(`债务余额：${balance.join('，')}，其它规则 ${otherCount} 违例`)
+  process.exit(0)
+}
+
+/** --self-test：证明棘轮判据真的会拦「新增」越界，而不是永远返回空。 */
+const runSelfTest = () => {
+  const cases = [
+    // 必须拦：apps/mobile 用相对路径逃出包根去够根 src/（Phase 1 既有债务的真实形态）
+    { rel: 'apps/mobile/src/shell/adapters/x.ts', spec: '../../../../../src/services/platform/filePort.js', expectBlocked: true, why: '逃出 apps/mobile 包根够根 src/' },
+    // 必须拦：包内文件用相对路径够另一个包
+    { rel: 'packages/ui-native/src/theme/tokens.ts', spec: '../../../design-tokens/tokens.js', expectBlocked: true, why: '逃出 packages/ui-native 包根够 design-tokens' },
+    // 必须放：包内相对 import 合法
+    { rel: 'packages/ui-native/src/theme/tokens.ts', spec: './colors.js', expectBlocked: false, why: '包内相对 import' },
+    // 必须放：包名 import 不是相对路径
+    { rel: 'apps/mobile/src/shell/adapters/x.ts', spec: '@jingluo/contracts/files', expectBlocked: false, why: '包名 import' },
+  ]
+
+  let failed = 0
+  for (const c of cases) {
+    const target = crossPackageTarget(c.rel, c.spec)
+    const blocked = target !== null
+    if (blocked !== c.expectBlocked) {
+      failed += 1
+      console.error(`✗ self-test 断言失败：${c.why}（${c.rel} → ${c.spec}）期望 blocked=${c.expectBlocked} 实际 ${blocked}`)
+    }
+  }
+  if (failed > 0) {
+    console.error(`\n✗ self-test：${failed} 个断言失败，棘轮判据失效`)
+    process.exit(1)
+  }
+  console.log(`✓ self-test：${cases.length} 条断言通过（棘轮判据能拦住新增跨包相对 import）`)
+  process.exit(0)
+}
+
+const invokedDirectly = process.argv[1] !== undefined && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
+if (invokedDirectly) main()

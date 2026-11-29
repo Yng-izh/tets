@@ -13,3 +13,5 @@
 packages:
   - 'apps/*'
   - 'packages/*'
+# Phase 1（decouple）：packages/contracts 已成为文件/存储/备份/迁移契约的唯一真源；
+# 旧路径（src/services/platform/filePort.ts 等）保留一行 export * 门面，Phase 5 收口时删除。
