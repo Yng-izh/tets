@@ -1,3 +1,4 @@
+// WhaleFall UI V1: historical CSS coordinates in comments are provenance, not the new visual contract.
 /**
  * auth 表单零件 + 密码输入框（W14-02 子项 A5）。
  *
@@ -24,12 +25,14 @@
  * 无障碍：切换按钮带 `accessibilityRole="button"` 与读屏标签，且**不显示明文时也念得出**「显示密码」。
  */
 import type { ReactNode } from 'react'
+import { presentation } from '../../../../../packages/design-tokens/presentation.js'
 import { useState } from 'react'
 import type { StyleProp, TextInputProps, ViewStyle } from 'react-native'
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 
 import { IconToastError16, TEST_IDS, useTokens } from '@jingluo/ui-native'
 
+import { SettingsPageFrame } from '../settings/SettingsPageFrame.js'
 import { ACCOUNT_TEST_IDS } from './accountTestIds.js'
 
 export interface PasswordFieldProps {
@@ -49,6 +52,7 @@ export interface PasswordFieldProps {
   readonly editable?: boolean
   readonly onSubmitEditing?: () => void
   readonly autoFocus?: boolean
+  readonly compactLabel?: boolean
 }
 
 /*
@@ -56,6 +60,7 @@ export interface PasswordFieldProps {
  */
 
 export interface AuthPageProps {
+  readonly title: string
   readonly testID: string
   readonly insets: { readonly top: number; readonly bottom: number }
   readonly children: ReactNode
@@ -73,26 +78,28 @@ export interface AuthPageProps {
 export function AuthPage(props: AuthPageProps): ReactNode {
   const tokens = useTokens()
   return (
+    <SettingsPageFrame title={props.title}>
     <ScrollView
       testID={props.testID}
       // `:17` `background-color: var(--dsw-alias-bg-base)`
-      style={{ backgroundColor: tokens.color.bg }}
+      style={{ flex: 1, backgroundColor: tokens.color.sidebarFill }}
       contentContainerStyle={{
         // `:12-13` display:flex / flex-direction:column（RN 默认即 column）
         flexDirection: 'column',
         // `:13` `justify-content: center`
-        justifyContent: 'center',
+        justifyContent: 'flex-start',
         // `:15` `min-height: 100vh`
         flexGrow: 1,
         // `:16` `padding: 32px 20px calc(32px + env(safe-area-inset-bottom))`
-        paddingTop: tokens.space.xxl,
-        paddingHorizontal: tokens.space.roomy,
-        paddingBottom: tokens.space.xxl + props.insets.bottom,
+        paddingTop: 0,
+        paddingHorizontal: presentation.pageGutter,
+        paddingBottom: tokens.space.xxl,
       }}
       keyboardShouldPersistTaps="handled"
     >
       <AuthCard>{props.children}</AuthCard>
     </ScrollView>
+    </SettingsPageFrame>
   )
 }
 
@@ -111,12 +118,44 @@ export function AuthCard(props: { readonly children: ReactNode }): ReactNode {
         gap: tokens.space.snug,
         // `:26-27` `width: 100%; max-width: 372px`
         width: '100%',
-        maxWidth: 372,
+        maxWidth: presentation.contentMaxWidth,
+        backgroundColor: tokens.color.bgElevated,
+        borderRadius: presentation.cardRadius,
+        paddingHorizontal: presentation.cardPadding,
+        paddingVertical: 20,
         // `:28` `margin: 0 auto`（= 水平居中）
         alignSelf: 'center',
       }}
     >
-      {props.children}
+      <View style={{ width: '100%', maxWidth: presentation.authMaxWidth, alignSelf: 'center', gap: 12 }}>
+        {props.children}
+      </View>
+    </View>
+  )
+}
+
+/** The account tabs use the existing route callbacks and never own auth state. */
+export function AuthTabs({ mode, loginLabel, registerLabel, onChange, otherTestID, disabled }: {
+  readonly mode: 'login' | 'register'
+  readonly loginLabel: string
+  readonly registerLabel: string
+  readonly onChange: () => void
+  readonly otherTestID: string
+  readonly disabled: boolean
+}): ReactNode {
+  const tokens = useTokens()
+  return (
+    <View accessibilityRole="tablist" style={{ flexDirection: 'row', padding: 2, borderRadius: 10, backgroundColor: tokens.color.inputFill }}>
+      {(['login', 'register'] as const).map((tab) => {
+        const selected = mode === tab
+        const label = tab === 'login' ? loginLabel : registerLabel
+        return <Pressable key={tab} testID={selected ? undefined : otherTestID} accessibilityRole="tab"
+          accessibilityState={{ selected, disabled: !selected && disabled }} accessibilityLabel={label}
+          disabled={selected || disabled} onPress={onChange}
+          style={{ flex: 1, minHeight: 38, borderRadius: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: selected ? tokens.color.bgElevated : 'transparent' }}>
+          <Text style={{ fontSize: 14, lineHeight: 20, color: selected ? tokens.color.text : tokens.color.textSecondary, fontWeight: selected ? '600' : '400' }}>{label}</Text>
+        </Pressable>
+      })}
     </View>
   )
 }
@@ -305,6 +344,7 @@ export interface AuthFieldFrameProps {
   readonly errorText?: string
   /** 字段下方的说明（`.hint`：发码提示 / 冷却倒计时这类中性说明） */
   readonly hint?: string
+  readonly compactLabel?: boolean
 }
 
 /**
@@ -319,7 +359,7 @@ export function AuthFieldFrame(props: AuthFieldFrameProps): ReactNode {
   const invalid = props.errorText !== undefined && props.errorText !== ''
   return (
     <View style={styles.field}>
-      <Text
+      {props.compactLabel ? null : <Text
         style={{
           // `:83` `color: var(--dsw-alias-label-secondary)`
           color: tokens.color.textSecondary,
@@ -331,7 +371,7 @@ export function AuthFieldFrame(props: AuthFieldFrameProps): ReactNode {
         }}
       >
         {props.label}
-      </Text>
+      </Text>}
       {props.children}
       {invalid ? (
         <Text
@@ -410,19 +450,19 @@ export function AuthInput(props: AuthInputProps): ReactNode {
         styles.inputBox,
         {
           // `:92` `min-height: 44px`
-          minHeight: tokens.control.height.xl,
+          minHeight: presentation.fieldHeight,
           // `:93` `padding: 11px 12px`（11 无令牌，12 = space.md）
           paddingVertical: 11,
           paddingHorizontal: tokens.space.md,
           // `:95` `border-radius: 10px`
-          borderRadius: tokens.radius.md,
+          borderRadius: presentation.fieldRadius,
           // `:94` `border: 1px solid var(--dsw-alias-border-l2)`；`:111` / `:121` 聚焦换 brand；
           // `:129` `.inputInvalid { border-color: var(--dsw-alias-state-error-primary) }`（红边优先级最高）
           borderColor: invalid
             ? tokens.color.danger
             : focused
               ? tokens.color.accent
-              : tokens.color.border,
+              : 'transparent',
           // `:96` `background-color: var(--dsw-specific-login-input)`
           backgroundColor: tokens.color.loginInput,
           /*
@@ -430,7 +470,7 @@ export function AuthInput(props: AuthInputProps): ReactNode {
            * RN 没有 outline，用 `boxShadow` 画同一条环：CSS 的「2px 宽 + 外扩 1px」等效于
            * 从边框盒外沿起 3px 的环（spread 3）。单层环用一条字符串即可。
            */
-          boxShadow: focused ? `0 0 0 3px ${tokens.color.accent}` : undefined,
+          boxShadow: undefined,
         },
         props.containerStyle,
       ]}
@@ -441,7 +481,7 @@ export function AuthInput(props: AuthInputProps): ReactNode {
         onChangeText={props.onChangeText}
         placeholder={props.placeholder}
         // `:104` `&::placeholder { color: var(--dsw-alias-label-caption) }`
-        placeholderTextColor={tokens.color.labelCaption}
+        placeholderTextColor={tokens.color.textMuted}
         secureTextEntry={props.secureTextEntry === true}
         autoComplete={props.autoComplete}
         textContentType={props.textContentType}
@@ -480,7 +520,7 @@ export function AuthInput(props: AuthInputProps): ReactNode {
 export function PasswordField(props: PasswordFieldProps) {
   const invalid = props.errorText !== undefined && props.errorText !== ''
   return (
-    <AuthFieldFrame label={props.label} errorText={props.errorText}>
+    <AuthFieldFrame label={props.label} errorText={props.errorText} compactLabel={props.compactLabel}>
       {/*
        * 旧版密码框就是一个 `type="password"` 的 `.input`，没有「显示/隐藏」控件；
        * 这一行是 RN 侧既有能力（property 与 testID 都在），保留，但视觉上按 `.linkButton` 收，

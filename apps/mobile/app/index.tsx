@@ -24,6 +24,8 @@
  * **一律 `translateUntrusted(key)` 取**，本文件不再留第二份中文副本（见下面 `WORKBENCH_I18N` 注释）。
  */
 import { useFocusEffect, useRouter } from 'expo-router'
+import { useReducedMotion } from 'react-native-reanimated'
+import { useRouteAction } from '../src/presentation/settings/useRouteAction.js'
 import type { ReactNode } from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -602,6 +604,9 @@ export default function ChatWorkbenchRoute(): ReactNode {
   const insets = ports?.insets ?? ZERO_INSETS
   // 抽屉可见性是**纯界面状态**（旧版 Sider 的 open/close），不来自也不写回聊天状态机
   const [drawerOpen, setDrawerOpen] = useState(false)
+  const [drawerMounted, setDrawerMounted] = useState(false)
+  const reducedMotion = useReducedMotion()
+  const runRouteAction = useRouteAction()
   /**
    * 聊天设置抽屉的可见性与**草稿**（旧版 `ChatSettings.tsx` 的三层导航在 RN 侧收成一个抽屉）。
    *
@@ -629,15 +634,20 @@ export default function ChatWorkbenchRoute(): ReactNode {
    * 抽屉滑入：旧版 `.drawer`（`Sider.module.css:518-536`）`transform: translateX(-100%) → 0`，
    * 时长 `--motion-duration-drawer` 240ms（`motion.css:30`）、曲线 `--motion-ease-drawer`（`motion.css:26`）。
    * 遮罩（`:578-594`）与面板同一条时长：`opacity: 0 → 1`，避免「背景先到位、面板还在飘」。
-   * 旧版还有一层「关闭时保留 DOM 播完滑出动画」（`MobileSider`），RN 侧这里是条件挂载、
-   * 关闭即卸载，退出动画没做（见报告 gaps）。
+   * V3: close keeps the drawer mounted until its native-driven exit completes.
    */
   const drawerSlide = useRef(new Animated.Value(0)).current
   const { drawerMs, easeDrawerBezier } = tokens.motion
   useEffect(() => {
+    if (!drawerMounted) return
+    if (reducedMotion) {
+      drawerSlide.setValue(drawerOpen ? 1 : 0)
+      if (!drawerOpen) setDrawerMounted(false)
+      return
+    }
     const animation = Animated.timing(drawerSlide, {
       toValue: drawerOpen ? 1 : 0,
-      duration: drawerMs,
+      duration: drawerOpen ? drawerMs : Math.min(drawerMs, 180),
       easing: Easing.bezier(
         easeDrawerBezier[0],
         easeDrawerBezier[1],
@@ -646,9 +656,9 @@ export default function ChatWorkbenchRoute(): ReactNode {
       ),
       useNativeDriver: true,
     })
-    animation.start()
+    animation.start(({ finished }) => { if (finished && !drawerOpen) setDrawerMounted(false) })
     return () => animation.stop()
-  }, [drawerOpen, drawerSlide, drawerMs, easeDrawerBezier])
+  }, [drawerOpen, drawerMounted, drawerSlide, drawerMs, easeDrawerBezier, reducedMotion])
   const drawerTranslateX = useMemo(
     () => drawerSlide.interpolate({ inputRange: [0, 1], outputRange: [-drawerWidth, 0] }),
     [drawerSlide, drawerWidth]
@@ -680,8 +690,10 @@ export default function ChatWorkbenchRoute(): ReactNode {
     setDrawerOpen(false)
   }
   const go = (href: string): void => {
-    closeDrawer()
-    router.push(href)
+    runRouteAction(() => {
+      closeDrawer()
+      router.push(href)
+    })
   }
   /**
    * 开一个全新对话。当前路由已经是新对话时 `router.replace` 不会重建端口（参数没变），
@@ -1369,7 +1381,7 @@ export default function ChatWorkbenchRoute(): ReactNode {
         <HeaderIconButton
           testID={HEADER_MENU_ID}
           label={menuLabel}
-          onPress={() => setDrawerOpen(true)}
+          onPress={() => { setDrawerMounted(true); setDrawerOpen(true) }}
         >
           <IconMenuOutline20 size={20} color={tokens.color.text} />
         </HeaderIconButton>
@@ -1470,8 +1482,8 @@ export default function ChatWorkbenchRoute(): ReactNode {
       />
 
       {/* 左侧抽屉（旧版 Sider 移动版）：半透明遮罩 + 从左滑入的白底面板 */}
-      {drawerOpen ? (
-        <View style={StyleSheet.absoluteFill} pointerEvents="box-none">
+      {drawerMounted ? (
+        <View style={StyleSheet.absoluteFill} pointerEvents={drawerOpen ? "box-none" : "none"} importantForAccessibility={drawerOpen ? "auto" : "no-hide-descendants"} accessibilityElementsHidden={!drawerOpen}>
           {/*
             遮罩（旧版 `.drawerMask` `Sider.module.css:578-594`）：`inset: 0`、`z-index: 799`、
             底色 `rgba(0,0,0,.28)`（暗色 `.5`）、`opacity: 0 → 1` 与面板同一条 `--motion-duration-drawer`。

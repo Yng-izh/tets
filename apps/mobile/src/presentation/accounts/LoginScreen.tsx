@@ -22,7 +22,7 @@ import {
   AuthInput,
   AuthLinkButton,
   AuthPage,
-  AuthTitle,
+  AuthTabs,
   PasswordField,
   LOGIN_PASSWORD_TEST_IDS,
 } from './PasswordField.js'
@@ -46,11 +46,9 @@ export function LoginScreen(props: LoginScreenProps): ReactNode {
   const { view, t } = props
   const errorKey = loginErrorCopyKey(view)
   return (
-    <AuthPage testID={ACCOUNT_TEST_IDS.loginScreen} insets={props.insets}>
-      <AuthTitle>{t('auth.login.title')}</AuthTitle>
+    <AuthPage title={t('auth.sheet.title')} testID={ACCOUNT_TEST_IDS.loginScreen} insets={props.insets}>
 
-      {/* 旧版 `.hint`（`AuthPages.module.css:138-142`）：12px/18px、`--dsw-alias-label-tertiary` */}
-      <Text style={[tokens.type.caption, { color: tokens.color.textMuted }]}>{t('auth.login.subtitle')}</Text>
+      <AuthTabs mode="login" loginLabel={t('auth.tab.login')} registerLabel={t('auth.tab.register')} onChange={props.onToRegister} otherTestID={ACCOUNT_TEST_IDS.loginToRegister} disabled={view.submitting} />
 
       {/* 旧版 `.banner`（`AuthPages.module.css:40-56`）：红字 + hover-danger 底 + 图标 */}
       {errorKey === '' ? null : <AuthBanner testID={ACCOUNT_TEST_IDS.loginError} tone="error" text={t(errorKey)} />}
@@ -58,6 +56,7 @@ export function LoginScreen(props: LoginScreenProps): ReactNode {
       {/* 旧版 `.form`（`AuthPages.module.css:69-73`）：列排 + gap 14 */}
       <View style={styles.form}>
         <AuthFieldFrame
+          compactLabel
           label={t('auth.field.email')}
           errorText={view.emailError === null ? undefined : t(view.emailError)}
         >
@@ -79,6 +78,7 @@ export function LoginScreen(props: LoginScreenProps): ReactNode {
         </AuthFieldFrame>
 
         <PasswordField
+          compactLabel
           testID={LOGIN_PASSWORD_TEST_IDS.field}
           toggleTestID={LOGIN_PASSWORD_TEST_IDS.toggle}
           label={t('auth.field.password')}
@@ -113,14 +113,7 @@ export function LoginScreen(props: LoginScreenProps): ReactNode {
       </View>
 
       {/* 旧版 `.switchRow`（`AuthPages.module.css:186-196`）：换行居中，行内 6 / 列间 14，margin-top 6 */}
-      <View style={styles.switchRow}>
-        <AuthLinkButton
-          testID={ACCOUNT_TEST_IDS.loginToRegister}
-          label={t('auth.login.toRegister')}
-          onPress={props.onToRegister}
-          disabled={view.submitting}
-        />
-      </View>
+      <Text style={[tokens.type.caption, { color: tokens.color.textMuted, textAlign: 'center' }]}>{t('auth.login.subtitle')}</Text>
 
       {/* 旧版 `.forgotRow`（`AuthPages.module.css:321-327`）：居中、margin-top 2、13/20 */}
       <View style={styles.forgotRow}>

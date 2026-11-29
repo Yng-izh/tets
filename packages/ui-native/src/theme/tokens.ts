@@ -1,28 +1,13 @@
-/**
- * design tokens（RN 侧唯一真源）。
- *
- * 为什么不用 CSS 变量：RN 没有级联，`var(--x)` 不存在；跨端要"同一套语义"只能在 token 层保证
- * 名字与含义一致（03-architecture §2.1 把 `design-tokens` 列成独立包）。本阶段 `packages/design-tokens`
- * 还没落地（不是本工作包 scope），所以这里先落一份**零依赖的纯数据**版本：
- *   · 不 import react-native → 纯函数、node:test 可直接测（见 w8-18 用例「tokens 是纯数据」）；
- *   · 取值逐条对齐旧 Web 版真源（旧版 UI 是设计唯一真源）：
- *       - `src/app/theme.css`   → `--ds-*` / `--dsw-*` 调色板（`palette`）、alias 语义色（`color`）、
- *                                 控件高度、过渡时长、阴影
- *       - `src/styles/reading.css` → 消息区阅读设置的**全部六档字号 / 三档字重 / 三档行高**（`reading`），
- *                                 默认档即 `type` 里的静态值
- *       - `src/app/motion.css`  → 动效时长、缓动曲线（含给 `Easing.bezier()` 用的控制点）
- *       - `src/components/<组件>/*.module.css` → 仅在该值**没有**令牌、旧版组件直接写死时引用
- *   · 三层结构，从下往上：`palette`（`--dsw-static-*` 原始梯级，不做语义命名）→
- *     `color`（`--dsw-alias-*` / `--dsw-specific-*` 语义色）→ 组件。组件优先用 `color.*`，
- *     alias 里确实没有的才落 `palette.*`，并在组件注释里写清旧版引的是哪个梯级。
- *   · 品牌主色是 #3964fe，出处 `theme.css:39` `--dsw-static-blue-500: rgb(57,100,254)`
- *     （`theme.css:129` 的 `--dsw-alias-brand-primary` 就是它）。旧版组件里出现的 #4d6bfe
- *     是过期快照，**不是**真源，别再按组件兜底值回填。
- *   · 后续 packages/design-tokens 落地时把这里换成 import，组件层不需要改。
- *
- * 每个令牌的注释都必须写出旧版出处（文件:行号），否则下一轮没人能对表、会被改回去。
- * 为什么不写死数字在组件里：字号/间距散在 8 个组件里之后，深色模式与系统字体放大就没法统一调。
+/** Native adapter for shared design tokens. Historical native-only aliases, palette and
+ * user-selectable reading presets remain compatible. Common semantic colors and presentation
+ * metrics are sourced from packages/design-tokens; this file handles RN shape/format conversion.
  */
+import { lightTokens, darkTokens } from '../../../design-tokens/tokens.js'
+import { presentation, presentationColors } from '../../../design-tokens/presentation.js'
+
+// Shared colors are expressed as CSS rgb strings; retain the native hex representation.
+const nativeColor = (value: string): string => value.replace(/^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/, (_, r: string, g: string, b: string) =>
+  `#${[r, g, b].map((channel) => Number(channel).toString(16).padStart(2, '0')).join('')}`)
 
 export type ColorScheme = 'light' | 'dark'
 
@@ -675,8 +660,8 @@ export interface LayoutTokens {
 }
 
 const layout: LayoutTokens = Object.freeze({
-  messageListPaddingHorizontal: 44,
-  messageListPaddingHorizontalNarrow: 36,
+  messageListPaddingHorizontal: presentation.wideMessageGutter,
+  messageListPaddingHorizontalNarrow: presentation.compactMessageGutter,
   messageListNarrowMaxWidth: 1023,
 })
 
@@ -685,18 +670,18 @@ const layout: LayoutTokens = Object.freeze({
  * 另补旧版组件实际用到的 10 / 14 / 18 / 20 / 22 五档。
  */
 const space: SpaceTokens = Object.freeze({
-  xxs: 2,
-  xs: 4,
-  sm: 8,
+  xxs: lightTokens.spacing.xxs,
+  xs: lightTokens.spacing.xs,
+  sm: lightTokens.spacing.s,
   gap: 10,
-  md: 12,
+  md: lightTokens.spacing.m,
   tight: 14,
-  lg: 16,
+  lg: lightTokens.spacing.l,
   snug: 18,
-  roomy: 20,
+  roomy: lightTokens.spacing.xl,
   wide: 22,
-  xl: 24,
-  xxl: 32,
+  xl: lightTokens.spacing.xxl,
+  xxl: lightTokens.spacing.xxxl,
 })
 
 /** 圆角：原 6/10/16/24/22/4096 保留，补旧版实际用到的 8 / 12 / 18 */
@@ -704,23 +689,23 @@ const radius: RadiusTokens = Object.freeze({
   sm: 6,
   item: 8,
   md: 10,
-  panel: 12,
+  panel: presentation.fieldRadius,
   lg: 16,
   capsule: 18,
-  card: 24,
+  card: presentation.sheetRadius,
   bubble: 22,
   pill: 4096,
 })
 
 const type: TypographyTokens = Object.freeze({
-  caption: Object.freeze({ fontSize: 12, lineHeight: 18, fontWeight: '400' as const }),
+  caption: Object.freeze({ fontSize: 13, lineHeight: 20, fontWeight: '400' as const }),
   // 正文 16px/28px：reading.css:22-23（--ds-reading-size-body / --ds-reading-line-body）。
   // 行高原来是 26（≈1.6），是 RN 侧自己估的；旧版真源是 28。
-  body: Object.freeze({ fontSize: 16, lineHeight: 28, fontWeight: '400' as const }),
+  body: Object.freeze({ ...lightTokens.typography.body, fontWeight: '400' as const }),
   // 加粗正文：同 16px/28px，字重 600（reading.css:25 --ds-reading-weight-strong）。
   bodyStrong: Object.freeze({ fontSize: 16, lineHeight: 28, fontWeight: '600' as const }),
   // 17px/24px/**500**：Settings.module.css:786-788（设置面板）、Modal.module.css:110-112（弹窗标题）。
-  title: Object.freeze({ fontSize: 17, lineHeight: 24, fontWeight: '500' as const }),
+  title: Object.freeze({ fontSize: 18, lineHeight: 26, fontWeight: '600' as const }),
   // 13px/20px：theme.css:272 --dsw-font-xs-13。**字重 400**：该令牌只声明 size/line，
   // 没有声明 weight（旧版组件需要加粗时才自己叠 500，走下面的 chipStrong）。
   chip: Object.freeze({ fontSize: 13, lineHeight: 20, fontWeight: '400' as const }),
@@ -729,7 +714,7 @@ const type: TypographyTokens = Object.freeze({
   // 24px/32px/600：Welcome.module.css:31-33。
   greeting: Object.freeze({ fontSize: 24, lineHeight: 32, fontWeight: '600' as const }),
   // 20px/28px/500：Welcome.module.css:130-134（@media max-width:439px 的 .greeting 覆盖）。
-  greetingCompact: Object.freeze({ fontSize: 20, lineHeight: 28, fontWeight: '500' as const }),
+  greetingCompact: Object.freeze({ fontSize: 24, lineHeight: 32, fontWeight: '600' as const }),
   // 13px/22px：theme.css:264 --dsw-font-markdown-code-block。
   mono: Object.freeze({ fontSize: 13, lineHeight: 22, fontWeight: '400' as const }),
   // ── 消息区字号阶梯（旧版 theme.css:236-266 组合 reading.css:29-42 / :45） ──
@@ -768,13 +753,13 @@ const type: TypographyTokens = Object.freeze({
 })
 
 const control: ControlTokens = Object.freeze({
-  minTouchTarget: 44,
+  minTouchTarget: presentation.touchTarget,
   // 60 = 24 × 2 + 12（ChatInput.module.css:2-3 → :176），不是 44。
   inputMinHeight: 60,
   hitSlop: 8,
   hairlineFallback: 1,
   // theme.css:9-13 --ds-control-height-xl/l/m/s/xs
-  height: Object.freeze({ xl: 44, l: 40, m: 36, s: 32, xs: 28 }),
+  height: Object.freeze({ ...lightTokens.controlHeight }),
 })
 
 /** 浅色：旧版三组 box-shadow 都是浅色侧定义的（暗色只在 inputHome 上改成 none）。 */
@@ -1155,19 +1140,19 @@ export const resolveReading = (selection: ReadingSelection): ReadingTypeSet => {
  */
 const lightColor: ColorTokens = Object.freeze({
   /** `--dsw-alias-bg-base` = `--dsw-static-neutral-bluish-00`（theme.css:119 / theme.css:49） */
-  bg: '#ffffff',
+  bg: nativeColor(lightTokens.color.background),
   /**
    * `--dsw-alias-bg-layer-2` = bluish-00 = #ffffff（theme.css:120）。
    * 原来写成 #f9fafb（bluish-50）是错的 —— 那是**侧栏**色 `--dsw-specific-sidebar-fill`
    * （theme.css:166）；旧版浮起面（卡片 / 气泡 / 菜单外层）就是纯白。
    */
-  bgElevated: '#ffffff',
+  bgElevated: nativeColor(lightTokens.color.backgroundRaised),
   /** 侧栏底色：`--dsw-specific-sidebar-fill` = bluish-50 = rgb(249,250,251)（theme.css:166） */
-  sidebarFill: '#f9fafb',
+  sidebarFill: presentationColors.light.surface,
   /** 第三层浮起面 / 菜单面板：`--dsw-alias-bg-layer-3` = bluish-00 = #ffffff（theme.css:121）。`--dsw-specific-menu`（theme.css:163）就等于它 */
-  bgLayer3: '#ffffff',
+  bgLayer3: nativeColor(lightTokens.color.backgroundOverlay),
   /** `--dsw-static-neutral-bluish-60` = rgb(245,246,247)（theme.css:58） */
-  bgSunken: '#f5f6f7',
+  bgSunken: presentationColors.light.fieldFocused,
   /**
    * 按压 / 选中底：`--dsw-alias-interactive-bg-active` = rgba(38,49,72,0.1)（theme.css:140）。
    * 旧值是调色板 bluish-100（#ebeef2）—— 那是 `--dsw-alias-markdown-inline-code`
@@ -1193,23 +1178,23 @@ const lightColor: ColorTokens = Object.freeze({
   /** `--dsw-alias-border-inverted` = rgba(0,0,0,0)（theme.css:123）：浅色下"反色描边"就是没有线 */
   borderInverted: 'rgba(0, 0, 0, 0)',
   /** `--dsw-static-neutral-bluish-1000` = rgb(15,17,21)（theme.css:50，`--dsw-alias-label-primary` theme.css:148） */
-  text: '#0f1115',
+  text: nativeColor(lightTokens.color.foreground),
   /** `--dsw-static-neutral-bluish-700` = rgb(97,102,107)（theme.css:59，`--dsw-alias-label-secondary` theme.css:149） */
-  textSecondary: '#61666b',
+  textSecondary: nativeColor(lightTokens.color.foregroundMuted),
   /** `--dsw-static-neutral-bluish-600` = rgb(129,133,140)（theme.css:57，`--dsw-alias-label-tertiary` theme.css:150） */
-  textMuted: '#81858c',
+  textMuted: presentationColors.light.muted,
   /** `--dsw-alias-label-caption` = `--dsw-static-neutral-bluish-400` = rgb(173,178,184)（theme.css:144 → theme.css:55） */
-  labelCaption: '#adb2b8',
+  labelCaption: nativeColor(lightTokens.color.foregroundSubtle),
   /** `--dsw-alias-label-dimmed` = `--dsw-static-neutral-bluish-200` = rgb(225,229,238)（theme.css:145 → theme.css:53） */
   labelDimmed: '#e1e5ee',
   /** `--dsw-alias-label-primary-inverted` = bluish-00 = #ffffff（theme.css:147） */
   labelPrimaryInverted: '#ffffff',
   /** `--dsw-alias-brand-primary` = `--dsw-static-blue-500` = rgb(57,100,254)（theme.css:131 → theme.css:39） */
-  accent: '#3964fe',
+  accent: nativeColor(lightTokens.color.accent),
   /** `--dsw-static-blue-100` = rgb(228,237,253)（theme.css:34）：选中态浅蓝底。同值 alias：`--dsw-alias-button-ghost-active-hover`（theme.css:137） */
   accentSoft: '#e4edfd',
   /** `--dsw-alias-brand-text` = `--dsw-static-blue-500` = rgb(57,100,254)（theme.css:132 → theme.css:39） */
-  brandText: '#3964fe',
+  brandText: nativeColor(lightTokens.color.accentText),
   /** `--dsw-alias-button-primary-hover` = `--dsw-static-blue-450` = rgb(86,134,254)（theme.css:139 → theme.css:38） */
   primaryHover: '#5686fe',
   /** `--dsw-alias-button-contrast-fill` = `--dsw-static-neutral-bluish-700` = rgb(97,102,107)（theme.css:133 → theme.css:59） */
@@ -1227,21 +1212,21 @@ const lightColor: ColorTokens = Object.freeze({
   /** `--dsw-specific-input-major` = bluish-00（theme.css:161） */
   inputBg: '#ffffff',
   /** `--dsw-specific-login-input` = `--dsw-static-neutral-bluish-50` = rgb(249,250,251)（theme.css:162 → theme.css:56） */
-  loginInput: '#f9fafb',
+  loginInput: presentationColors.light.field,
   /** `--dsw-specific-selector` = `--dsw-static-neutral-bluish-75` = rgb(241,243,245)（theme.css:165 → theme.css:61） */
   selectorFill: '#f1f3f5',
   /** `--dsw-specific-bubble` = `--dsw-static-blue-50` = rgb(237,243,254)（theme.css:160 → theme.css:40） */
-  bubbleMine: '#edf3fe',
+  bubbleMine: nativeColor(lightTokens.color.userBubbleBackground),
   /** `--dsw-alias-bg-skeleton` = rgba(0,0,0,0.04)（theme.css:122；旧版消费点 ChatInput.module.css:12-14） */
   /**
    * 输入卡常态底。旧版基准实测填充 `rgb(233,234,236)` = `#e9eaec`
    * （= `rgba(38,49,72,0.10)` 叠白底，即 `--dsw-alias-interactive-bg-active`）。
    * 原先取 `rgba(0,0,0,0.04)` 渲染成 `#f5f5f5`，比旧版浅 12 级。
    */
-  inputFill: '#e9eaec',
-  switchSelectedFill: '#e8edff',
+  inputFill: presentationColors.light.field,
+  switchSelectedFill: presentationColors.light.selected,
   switchSelectedLabel: '#4d6bfe',
-  groupTitle: '#6874a1',
+  groupTitle: presentationColors.light.groupLabel,
   /** `--dsw-alias-interactive-bg-hover` = rgba(38,49,72,0.06)（theme.css:142） */
   interactiveHover: 'rgba(38, 49, 72, 0.06)',
   /** `--dsw-alias-interactive-bg-hover-accent` = rgba(38,49,72,0.14)（theme.css:143） */
@@ -1257,7 +1242,7 @@ const lightColor: ColorTokens = Object.freeze({
   /** `--dsw-specific-sidebar-nav-item-hover` = `--dsw-static-neutral-bluish-75` = rgb(241,243,245)（theme.css:168 → theme.css:61） */
   sidebarNavItemHover: '#f1f3f5',
   /** `--dsw-alias-state-error-primary` = `--dsw-static-red-600` = rgb(236,19,19)（theme.css:157 → theme.css:70） */
-  danger: '#ec1313',
+  danger: nativeColor(lightTokens.color.danger),
   /** ⚠️ 旧版无此令牌（错误态只用红字红边）；RN 侧 9 处在消费，迁就编译先保留，详见接口注释 */
   dangerBg: '#fdecec',
   /** `--dsw-alias-state-error-secondary` = `--dsw-static-red-400` = rgb(242,90,90)（theme.css:158 → theme.css:69） */
@@ -1271,9 +1256,9 @@ const lightColor: ColorTokens = Object.freeze({
   /** `--dsw-static-green-100` = rgb(230,250,237)（theme.css:44） */
   okBg: '#e6faed',
   /** `--dsw-alias-markdown-inline-code` = `--dsw-static-neutral-bluish-100` = rgb(235,238,242)（theme.css:154 → theme.css:51） */
-  markdownInlineCode: '#ebeef2',
+  markdownInlineCode: nativeColor(lightTokens.color.inlineCodeBackground),
   /** `--dsw-alias-markdown-code-block` = `--dsw-static-neutral-bluish-50` = rgb(249,250,251)（theme.css:153 → theme.css:56） */
-  markdownCodeBlock: '#f9fafb',
+  markdownCodeBlock: nativeColor(lightTokens.color.codeBlockBackground),
   /** `--dsw-alias-markdown-code-block-banner` = `--dsw-static-neutral-bluish-50` = rgb(249,250,251)（theme.css:152 → theme.css:56） */
   markdownCodeBlockBanner: '#f9fafb',
   /** `--dsw-alias-markdown-tag` = `--dsw-static-neutral-bluish-75` = rgb(241,243,245)（theme.css:156 → theme.css:61） */
@@ -1289,7 +1274,7 @@ const lightColor: ColorTokens = Object.freeze({
   /** `--dsw-static-neutral-100` = rgb(245,245,245)（theme.css:66；消费点 Toast.module.css:19） */
   toastText: '#f5f5f5',
   /** `--dsw-alias-brand-text` = `--dsw-static-blue-500` = rgb(57,100,254)（theme.css:132 → theme.css:39） */
-  cursor: '#3964fe',
+  cursor: nativeColor(lightTokens.color.accentText),
 })
 
 /**
@@ -1298,20 +1283,20 @@ const lightColor: ColorTokens = Object.freeze({
  */
 const darkColor: ColorTokens = Object.freeze({
   /** `--dsw-alias-bg-base` = `--dsw-static-neutral-bluish-950` = rgb(21,21,23)（theme.css:172 → theme.css:65） */
-  bg: '#151517',
+  bg: nativeColor(darkTokens.color.background),
   /** `--dsw-alias-bg-layer-2` = `--dsw-static-neutral-bluish-850` = rgb(44,44,46)（theme.css:173 → theme.css:63/108） */
-  bgElevated: '#2c2c2e',
+  bgElevated: nativeColor(darkTokens.color.backgroundRaised),
   /**
    * 侧栏底色：`--dsw-specific-sidebar-fill` = `--dsw-static-neutral-bluish-900` = rgb(27,27,28)
    * （theme.css:219 → theme.css:64）。
    * 旧值写成 #2c2c2e（bluish-850）是"从浮起面借色"的近似，暗色下侧栏比卡片**暗一档**才是旧版真源
    * （浅色侧栏 bluish-50 也比卡片 bluish-00 暗一档，两套方案对称）。
    */
-  sidebarFill: '#1b1b1c',
+  sidebarFill: presentationColors.dark.surface,
   /** 第三层浮起面 / 菜单面板：`--dsw-alias-bg-layer-3` = `--dsw-static-neutral-bluish-800` = rgb(53,54,56)（theme.css:174 → theme.css:62） */
-  bgLayer3: '#353638',
+  bgLayer3: nativeColor(darkTokens.color.backgroundOverlay),
   /** `--dsw-specific-input-major` = `--dsw-static-neutral-bluish-850` = rgb(44,44,46)（theme.css:214） */
-  bgSunken: '#2c2c2e',
+  bgSunken: presentationColors.dark.fieldFocused,
   /** `--dsw-alias-interactive-bg-active` = rgba(255,255,255,0.14)（theme.css:193） */
   bgPressed: 'rgba(255, 255, 255, 0.14)',
   /** `--dsw-alias-border-l2` = rgba(255,255,255,0.08)（theme.css:181；旧值 0.12 是 l3 的值，收窄了） */
@@ -1325,26 +1310,26 @@ const darkColor: ColorTokens = Object.freeze({
   /** `--dsw-alias-border-inverted` = rgba(255,255,255,0.06)（theme.css:176） */
   borderInverted: 'rgba(255, 255, 255, 0.06)',
   /** `--dsw-alias-label-primary` = `--dsw-static-neutral-bluish-50` = rgb(249,250,251)（theme.css:201 → theme.css:101） */
-  text: '#f9fafb',
+  text: nativeColor(darkTokens.color.foreground),
   /** `--dsw-alias-label-secondary` = `--dsw-static-neutral-bluish-300` = rgb(207,211,214)（theme.css:202 → theme.css:99） */
-  textSecondary: '#cfd3d6',
+  textSecondary: nativeColor(darkTokens.color.foregroundMuted),
   /** `--dsw-alias-label-tertiary` = `--dsw-static-neutral-bluish-400` = rgb(173,178,184)（theme.css:203 → theme.css:100） */
-  textMuted: '#adb2b8',
+  textMuted: presentationColors.dark.muted,
   /**
    * `--dsw-alias-label-caption` = `--dsw-static-neutral-bluish-600` = rgb(129,133,140)（theme.css:197 → theme.css:102）。
    * 旧值 #6b6f76 不在调色板任何一档上（是手调的近似色），已按真源改回。
    */
-  labelCaption: '#81858c',
+  labelCaption: nativeColor(darkTokens.color.foregroundSubtle),
   /** `--dsw-alias-label-dimmed` = `--dsw-static-neutral-bluish-750` = rgb(67,69,74)（theme.css:198 → theme.css:105） */
   labelDimmed: '#43454a',
   /** `--dsw-alias-label-primary-inverted` = `--dsw-static-neutral-bluish-800` = rgb(53,54,56)（theme.css:200 → theme.css:107） */
   labelPrimaryInverted: '#353638',
   /** `--dsw-alias-brand-primary` = `--dsw-static-blue-450` = rgb(86,134,254)（theme.css:184 → theme.css:38） */
-  accent: '#5686fe',
+  accent: nativeColor(darkTokens.color.accent),
   /** 旧版未提炼为令牌：`Welcome.module.css:125` `--mode-switch-selected-bg: rgba(77,107,254,0.24)` */
   accentSoft: 'rgba(77, 107, 254, 0.24)',
   /** `--dsw-alias-brand-text` = `--dsw-static-blue-400` = rgb(103,158,254)（theme.css:185 → theme.css:82） */
-  brandText: '#679efe',
+  brandText: nativeColor(darkTokens.color.accentText),
   /** `--dsw-alias-button-primary-hover` = `--dsw-static-blue-500` = rgb(57,100,254)（theme.css:192 → theme.css:84） */
   primaryHover: '#3964fe',
   /** `--dsw-alias-button-contrast-fill` = `--dsw-static-neutral-bluish-50` = rgb(249,250,251)（theme.css:186 → theme.css:101） */
@@ -1362,18 +1347,18 @@ const darkColor: ColorTokens = Object.freeze({
   /** `--dsw-specific-input-major` = `--dsw-static-neutral-bluish-850` = rgb(44,44,46)（theme.css:214） */
   inputBg: '#2c2c2e',
   /** `--dsw-specific-login-input` = `--dsw-static-neutral-bluish-900` = rgb(27,27,28)（theme.css:215 → theme.css:109） */
-  loginInput: '#1b1b1c',
+  loginInput: presentationColors.dark.field,
   /** `--dsw-specific-selector` = `--dsw-static-neutral-bluish-750` = rgb(67,69,74)（theme.css:218 → theme.css:105） */
   selectorFill: '#43454a',
   /** `--dsw-specific-bubble` = `--dsw-static-neutral-bluish-850` = rgb(44,44,46)（theme.css:213） */
-  bubbleMine: '#2c2c2e',
+  bubbleMine: nativeColor(darkTokens.color.userBubbleBackground),
   /** `--dsw-alias-bg-skeleton` = rgba(255,255,255,0.08)（theme.css:175） */
-  inputFill: 'rgba(255, 255, 255, 0.08)',
+  inputFill: presentationColors.dark.field,
   // 暗色未取到旧版基准（旧版基准截图只在浅色下抓过），按同源比例推，待暗色基准补齐后校准
-  switchSelectedFill: 'rgba(77, 107, 254, 0.24)',
+  switchSelectedFill: presentationColors.dark.selected,
   switchSelectedLabel: '#8ab4ff',
   // 暗色未取到旧版基准，按浅色同一蓝味比例推
-  groupTitle: '#8a92b0',
+  groupTitle: presentationColors.dark.groupLabel,
   /** `--dsw-alias-interactive-bg-hover` = rgba(255,255,255,0.08)（theme.css:195） */
   interactiveHover: 'rgba(255, 255, 255, 0.08)',
   /** `--dsw-alias-interactive-bg-hover-accent` = rgba(255,255,255,0.24)（theme.css:196） */
@@ -1389,7 +1374,7 @@ const darkColor: ColorTokens = Object.freeze({
   /** `--dsw-specific-sidebar-nav-item-hover` = `--dsw-static-neutral-bluish-850` = rgb(44,44,46)（theme.css:221 → theme.css:108） */
   sidebarNavItemHover: '#2c2c2e',
   /** `--dsw-alias-state-error-primary` = `--dsw-static-red-400` = rgb(242,90,90)（theme.css:210 → theme.css:114） */
-  danger: '#f25a5a',
+  danger: nativeColor(darkTokens.color.danger),
   /** ⚠️ 旧版无此令牌；RN 侧 9 处在消费，迁就编译先保留，详见接口注释 */
   dangerBg: '#3a1f21',
   /** `--dsw-alias-state-error-secondary` = `--dsw-static-red-400` = rgb(242,90,90)（theme.css:211 → theme.css:114） */
@@ -1403,9 +1388,9 @@ const darkColor: ColorTokens = Object.freeze({
   /** `--dsw-static-green-900` = rgb(35,60,44)（theme.css:92） */
   okBg: '#233c2c',
   /** `--dsw-alias-markdown-inline-code` = `--dsw-static-neutral-bluish-850` = rgb(44,44,46)（theme.css:207 → theme.css:108） */
-  markdownInlineCode: '#2c2c2e',
+  markdownInlineCode: nativeColor(darkTokens.color.inlineCodeBackground),
   /** `--dsw-alias-markdown-code-block` = `--dsw-static-neutral-bluish-900` = rgb(27,27,28)（theme.css:206 → theme.css:109） */
-  markdownCodeBlock: '#1b1b1c',
+  markdownCodeBlock: nativeColor(darkTokens.color.codeBlockBackground),
   /** `--dsw-alias-markdown-code-block-banner` = `--dsw-static-neutral-bluish-850` = rgb(44,44,46)（theme.css:205 → theme.css:108） */
   markdownCodeBlockBanner: '#2c2c2e',
   /** `--dsw-alias-markdown-tag` = `--dsw-static-neutral-bluish-850` = rgb(44,44,46)（theme.css:209 → theme.css:108） */
@@ -1421,7 +1406,7 @@ const darkColor: ColorTokens = Object.freeze({
   /** `--dsw-static-neutral-100` = rgb(245,245,245)（theme.css:111；消费点 Toast.module.css:19，深浅同值） */
   toastText: '#f5f5f5',
   /** `--dsw-alias-brand-text` = `--dsw-static-blue-400` = rgb(103,158,254)（theme.css:185 → theme.css:82） */
-  cursor: '#679efe',
+  cursor: nativeColor(darkTokens.color.accentText),
 })
 
 const LIGHT: Tokens = Object.freeze({

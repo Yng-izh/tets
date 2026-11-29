@@ -8,7 +8,9 @@
  */
 import { Stack } from 'expo-router'
 import type { ReactNode } from 'react'
+import { useReducedMotion } from 'react-native-reanimated'
 
 export default function AuthLayout(): ReactNode {
-  return <Stack screenOptions={{ headerShown: false }} />
+  const reducedMotion = useReducedMotion()
+  return <Stack screenOptions={{ headerShown: false, animation: reducedMotion ? 'none' : 'fade', animationDuration: 180 }} />
 }

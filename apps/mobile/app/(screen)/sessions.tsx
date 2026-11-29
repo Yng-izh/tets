@@ -496,12 +496,12 @@ const createStyles = (tokens: Tokens) =>
       paddingLeft: 16,
       paddingRight: 12,
     },
-    title: { minWidth: 0, fontSize: 20, lineHeight: 22, fontWeight: '600', color: tokens.color.accent },
+    title: { minWidth: 0, fontSize: 20, lineHeight: 22, fontWeight: '600', color: tokens.color.text },
     // 搜索框：`.searchRow`（`:106-123`）+ 手机档（`:612-614`）—— `height: 40px`、
     // `padding: 0 4px 0 10px`、`border-radius: 100px`、底 `--dsw-alias-bg-skeleton`
     search: {
-      height: 40,
-      marginHorizontal: 12,
+      height: 44,
+      marginHorizontal: 16,
       marginTop: 8,
       paddingHorizontal: 10,
       borderRadius: 100,
@@ -520,14 +520,14 @@ const createStyles = (tokens: Tokens) =>
       lineHeight: 22,
       fontWeight: '500',
       color: tokens.color.textMuted,
-      backgroundColor: tokens.color.sidebarFill,
+      backgroundColor: tokens.color.bg,
     },
     // 会话行（手机档）：`.item`（`SessionItem.module.css:138-144`）
     // `height: 44px; padding: 11px 6px 11px 12px; border-radius: 16px`
     row: {
       flexDirection: 'row',
       alignItems: 'center',
-      height: 44,
+      minHeight: 48,
       marginHorizontal: 12,
       paddingTop: 11,
       paddingBottom: 11,

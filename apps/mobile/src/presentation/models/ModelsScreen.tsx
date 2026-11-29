@@ -1,3 +1,4 @@
+// WhaleFall UI V1: historical CSS coordinates in comments are provenance, not the new visual contract.
 /**
  * ModelsScreen：服务配置（对照旧版 `src/components/settings/ApiConfigFields.tsx`），只做渲染。
  *
@@ -17,12 +18,14 @@
  * 端口未接线（`alignWired` / `probeWired` 为 false）时，按钮 disabled 并如实显示「未接线」——
  * 绝不伪造「已对齐 / 已探测」的成功态。
  */
-import type { ReactNode } from 'react'
-import { Pressable, ScrollView, StyleSheet, TextInput, View } from 'react-native'
+import { Fragment, type ReactNode } from 'react'
+import { presentation } from '../../../../../packages/design-tokens/presentation.js'
+import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 
 import type { SourceRowId } from '../../../../../src/features/models/index.js'
-import { AppText, pickTokens, testId, useTokens } from '@jingluo/ui-native'
+import { AppText, contentColumnStyle, IconChevronDownOutline14, IconCheckOutline16, pickTokens, testId, useTokens } from '@jingluo/ui-native'
 
+import { SettingsPageFrame } from '../settings/SettingsPageFrame.js'
 import { MODELS_IDS, modelsRowId } from './modelsTestIds.js'
 import { protocolLabelKeyOf } from './modelsViewModel.js'
 import type { ModelsHint, ModelsScreenView } from './modelsViewModel.js'
@@ -31,7 +34,6 @@ import type { ModelsHint, ModelsScreenView } from './modelsViewModel.js'
 const metrics = pickTokens('light')
 
 /** 选中卡片的底色：与设置页同一套（token 里没有「选中底色」这一档） */
-const SELECTED_BG = Object.freeze({ light: '#e8edff', dark: '#1d2440' })
 
 export interface ModelsScreenProps {
   readonly view: ModelsScreenView
@@ -104,9 +106,9 @@ const Field = (props: {
           styles.input,
           {
             minHeight: tokens.control.inputMinHeight,
-            borderRadius: metrics.radius.md,
-            borderColor: tokens.color.border,
-            backgroundColor: tokens.color.bgSunken,
+            borderRadius: metrics.radius.pill,
+            borderColor: 'transparent',
+            backgroundColor: tokens.color.inputFill,
             color: tokens.color.text,
             fontSize: tokens.type.body.fontSize,
             lineHeight: tokens.type.body.lineHeight,
@@ -138,18 +140,18 @@ const CredentialFields = (props: {
       onChangeText={(value) => props.onEditDraft(props.row, { baseUrl: value })}
     />
     <Field
-      testID={MODELS_IDS.fieldModel}
-      label={props.t('models.fieldModel')}
-      placeholder={props.t('settingsModelPlaceholder')}
-      value={props.model}
-      onChangeText={(value) => props.onEditDraft(props.row, { model: value })}
-    />
-    <Field
       testID={MODELS_IDS.fieldApiKey}
       label={props.t('models.fieldApiKey')}
       value={props.apiKey}
       secure
       onChangeText={(value) => props.onEditDraft(props.row, { apiKey: value })}
+    />
+    <Field
+      testID={MODELS_IDS.fieldModel}
+      label={props.t('models.fieldModel')}
+      placeholder={props.t('settingsModelPlaceholder')}
+      value={props.model}
+      onChangeText={(value) => props.onEditDraft(props.row, { model: value })}
     />
   </View>
 )
@@ -258,71 +260,36 @@ export const ModelsScreen = (props: ModelsScreenProps): ReactNode => {
   const tokens = useTokens()
   const sub = view.subPage
   const hint = view.hint === null ? null : hintTextOf(view.hint, t)
-  const selectedBg = tokens.scheme === 'dark' ? SELECTED_BG.dark : SELECTED_BG.light
 
   return (
-    <ScrollView
-      testID={MODELS_IDS.screen}
-      style={{ flex: 1, backgroundColor: tokens.color.bg }}
-      contentContainerStyle={styles.container}
-    >
-      <AppText variant="title" accessibilityRole="header">
-        {t('settings.block.models.label')}
-      </AppText>
-      {hint === null ? null : (
-        <AppText testID={MODELS_IDS.hint} variant="caption" tone="secondary" selectable>
-          {hint}
-        </AppText>
-      )}
-
-      {/* 服务商三选一：顺序由领域 `rowsView()` 决定（内置 → 第三方 → 官方），界面不重排 */}
-      <View testID={MODELS_IDS.rowList} style={styles.cards}>
-        {view.rows.map((row) => (
-          <Pressable
-            key={row.id}
-            testID={modelsRowId(row.id)}
-            accessibilityRole="radio"
-            accessibilityState={{ checked: row.isActive }}
-            onPress={() => props.onOpenRow(row.id)}
-            style={[
-              styles.card,
-              {
-                borderRadius: metrics.radius.lg,
-                backgroundColor: row.isActive ? selectedBg : tokens.color.bg,
-                borderColor: row.isActive ? tokens.color.accent : tokens.color.border,
-              },
-            ]}
-          >
-            <View style={styles.cardText}>
-              <AppText variant={row.isActive ? 'bodyStrong' : 'body'}>{t(row.titleKey)}</AppText>
-              <AppText variant="caption" tone="muted">
-                {t(row.subtitleKey)}
-              </AppText>
-            </View>
-            {row.hasDraft ? (
-              <AppText variant="caption" tone="secondary">
-                {t('models.rowConfigured')}
-              </AppText>
-            ) : null}
-          </Pressable>
-        ))}
-      </View>
-
+    <SettingsPageFrame title={t('models.title')} onLocalBack={sub.visible ? props.onBack : undefined} backTestID={MODELS_IDS.back}>
+      <ScrollView testID={MODELS_IDS.screen} style={{ flex: 1 }}
+        contentContainerStyle={[styles.container, contentColumnStyle]} keyboardShouldPersistTaps="handled">
+        <View testID={MODELS_IDS.rowList} style={[styles.cards, { backgroundColor: tokens.color.bgElevated }]}>
+          {view.rows.map((row, index) => (
+            <Fragment key={row.id}>
+              {index === 0 ? null : <View style={[styles.divider, { backgroundColor: tokens.color.borderSoft }]} />}
+              <Pressable testID={modelsRowId(row.id)} accessibilityRole="button"
+                accessibilityState={{ expanded: sub.visible && sub.row === row.id, selected: row.isActive }}
+                onPress={() => sub.visible && sub.row === row.id ? props.onBack() : props.onOpenRow(row.id)}
+                style={({ pressed }) => [styles.card, pressed && { backgroundColor: tokens.color.interactiveHover }]}>
+                <Text style={[styles.rowTitle, { color: tokens.color.text }]}>{t(row.titleKey)}</Text>
+                <View style={styles.rowStatus}>
+                  {row.isActive ? <IconCheckOutline16 size={14} color={tokens.color.text} /> : null}
+                  <Text style={[styles.statusText, { color: row.isActive ? tokens.color.text : tokens.color.textSecondary }]}>
+                    {t(row.isActive ? 'models.rowCurrent' : row.hasDraft ? 'models.rowConfigured' : 'models.rowUnconfigured')}
+                  </Text>
+                </View>
+                <View style={sub.visible && sub.row === row.id ? { transform: [{ rotate: '180deg' }] } : undefined}>
+                  <IconChevronDownOutline14 size={16} color={tokens.color.textSecondary} />
+                </View>
+              </Pressable>
       {/* 展开区：选中的那一支的字段。内置服务这一支里没有 Key 输入框（结构上不存在） */}
-      {sub.visible ? (
+      {sub.visible && sub.row === row.id ? (
         <View
           testID={MODELS_IDS.subPage}
-          style={[styles.panel, { borderColor: tokens.color.border, borderRadius: metrics.radius.lg }]}
+          style={styles.panel}
         >
-          <View style={styles.panelHead}>
-            <AppText variant="bodyStrong">{view.subPageTitleKey === null ? '' : t(view.subPageTitleKey)}</AppText>
-            <Pressable testID={MODELS_IDS.back} accessibilityRole="button" onPress={props.onBack} style={styles.backHit}>
-              <AppText variant="caption" tone="secondary">
-                {t('models.back')}
-              </AppText>
-            </Pressable>
-          </View>
-
           {sub.row === 'thirdparty' ? (
             <View style={styles.fields}>
               {/* 协议结论只有一句（没有选择控件）；「自动识别」是次要说明 */}
@@ -379,34 +346,33 @@ export const ModelsScreen = (props: ModelsScreenProps): ReactNode => {
             ]}
           >
             <AppText variant="bodyStrong" tone="onAccent">
-              {t('confirm')}
+              {t('models.confirmUse')}
             </AppText>
           </Pressable>
         </View>
       ) : null}
-    </ScrollView>
+            </Fragment>
+          ))}
+        </View>
+        {hint === null || (!sub.visible && view.hint?.kind !== 'retry-needed') ? null : <AppText testID={MODELS_IDS.hint} variant="caption" tone="secondary" selectable>{hint}</AppText>}
+      </ScrollView>
+    </SettingsPageFrame>
   )
 }
 
 const styles = StyleSheet.create({
-  container: { padding: metrics.space.lg, gap: metrics.space.md },
-  cards: { gap: metrics.space.sm },
-  card: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: metrics.space.sm,
-    paddingVertical: metrics.space.md,
-    paddingHorizontal: metrics.space.md,
-    borderWidth: 1,
-  },
-  cardText: { flex: 1, gap: metrics.space.xxs },
-  panel: { gap: metrics.space.md, padding: metrics.space.md, borderWidth: 1 },
-  panelHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: metrics.space.sm },
-  backHit: { paddingVertical: metrics.space.xxs, paddingHorizontal: metrics.space.xs },
+  container: { paddingHorizontal: presentation.sheetModelGutter, paddingBottom: 24, gap: 12 },
+  cards: { borderRadius: presentation.cardRadius, overflow: 'hidden' },
+  divider: { height: StyleSheet.hairlineWidth, marginHorizontal: 16 },
+  card: { minHeight: presentation.settingsRowHeight, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 16, paddingVertical: 10 },
+  rowTitle: { flex: 1, fontSize: 16, lineHeight: 22 },
+  rowStatus: { flex: 0.9, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4, minWidth: 0 },
+  statusText: { fontSize: 15, lineHeight: 20, flexShrink: 1 },
+  panel: { gap: metrics.space.md, paddingHorizontal: 24, paddingBottom: 16 },
   fields: { gap: metrics.space.sm },
   field: { gap: metrics.space.xxs },
   statusRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: metrics.space.sm },
-  input: { borderWidth: 1, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm },
+  input: { minHeight: presentation.fieldHeight, borderWidth: 1, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm },
   action: {
     alignItems: 'center',
     justifyContent: 'center',
@@ -415,9 +381,11 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   saveButton: {
+    alignSelf: 'flex-start',
     alignItems: 'center',
     justifyContent: 'center',
     minHeight: 44,
+    paddingHorizontal: 18,
     borderWidth: 1,
   },
 })

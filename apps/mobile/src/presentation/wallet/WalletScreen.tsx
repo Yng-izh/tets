@@ -1,3 +1,4 @@
+// WhaleFall UI V1: historical CSS coordinates in comments are provenance, not the new visual contract.
 /**
  * WalletScreen：钱包整页（**样式真源** `src/components/consume/AccountConsume.module.css`，1323 行）。
  *
@@ -30,13 +31,15 @@
  * **套餐与邀请两块当前没有数据端口**（`WalletService` 只回余额与订单）：按任务书要求只渲染空态，
  * 价格、邀请码、邀请人数一个都不编 —— 空态文案取自既有 i18n key（`oursPayEmpty` / `oursInviteNeedsClaim`）。
  */
+import { presentation } from '../../../../../packages/design-tokens/presentation.js'
 import type { ComponentRef, ReactNode } from 'react'
-import { useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 
-import { AppText, Button, itemTestId, testId, useTokens } from '@jingluo/ui-native'
+import { Button, contentColumnStyle, IconChevronRightOutline14, IconDataOutline16, IconDocumentOutline16, itemTestId, testId, useTokens } from '@jingluo/ui-native'
 import type { Tokens } from '@jingluo/ui-native'
 
+import { SettingsPageFrame } from '../settings/SettingsPageFrame.js'
 import { WALLET_IDS, walletOrderRowId } from './walletTestIds.js'
 import type { OrderStatusTone, RedeemUiState, WalletScreenView } from './walletViewModel.js'
 
@@ -46,7 +49,7 @@ import type { OrderStatusTone, RedeemUiState, WalletScreenView } from './walletV
  * （`padding: 0 16px; border-radius: 13px; background-color: var(--dsw-alias-bg-layer-2)`）。
  * 旧版这一页是内嵌在设置弹层里渲染的，卡片就由设置面板给，`.balance:753` 自己只留 `padding: 16px 0`。
  */
-const CARD_RADIUS = 13
+const CARD_RADIUS = presentation.cardRadius
 
 /** `.item:128` / `.plan:265` / `.state:92` 等的 10px 圆角：`tokens.radius.md`（=10） */
 const RADIUS_10 = 10
@@ -166,22 +169,32 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
   const { view, t } = props
   const tokens = useTokens()
   /** 兑换输入框：只活在本次页面里，不落盘、不进日志；按下「兑换」才交给路由层提交 */
+  const [page, setPage] = useState<'home' | 'cards' | 'history'>('home')
+  const [focusRedeem, setFocusRedeem] = useState(false)
+  const backToHome = useCallback(() => setPage('home'), [])
   const [cardInput, setCardInput] = useState('')
   /** `.input:focus`（`:207`）的 2px 焦点环：RN 没有 `:focus`，用 onFocus/onBlur 记一个布尔 */
   const [inputFocused, setInputFocused] = useState(false)
   /** 「去兑换」要能把光标送进输入框：输入框自己是唯一持有 ref 的地方 */
   const redeemInputRef = useRef<ComponentRef<typeof TextInput>>(null)
+  useEffect(() => {
+    if (page === 'cards' && focusRedeem) {
+      redeemInputRef.current?.focus()
+      setFocusRedeem(false)
+    }
+  }, [page, focusRedeem])
   const canRedeem = props.redeemWired && cardInput.trim() !== '' && !props.redeemBusy
 
   return (
+    <SettingsPageFrame contentKey={page} contentDirection={page === 'home' ? -1 : 1} title={t(page === 'home' ? 'wallet.title' : page === 'cards' ? 'wallet.myCards' : 'wallet.transactions')} onLocalBack={page === 'home' ? undefined : backToHome}>
     <ScrollView
+      key={page}
       testID={WALLET_IDS.screen}
-      style={{ flex: 1, backgroundColor: tokens.color.bg }}
-      contentContainerStyle={styles.page}
+      style={{ flex: 1, backgroundColor: tokens.color.sidebarFill }}
+      contentContainerStyle={[styles.page, contentColumnStyle, page !== 'home' && { gap: 12 }]}
+      keyboardShouldPersistTaps="handled"
     >
-      <AppText variant="title" accessibilityRole="header">
-        {t('wallet.title')}
-      </AppText>
+      {page === 'home' ? <>
 
       {/* ── 页首一行：余额卡 + 付款入口（`.walletHead:783`；卡片本体来自设置面板 `.card`） ── */}
       <View style={[styles.card, { borderRadius: CARD_RADIUS, backgroundColor: tokens.color.bgElevated }]}>
@@ -190,13 +203,8 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
           <View testID={WALLET_IDS.balanceCard} style={styles.balance}>
             <Text style={[styles.balanceKey, { color: tokens.color.textSecondary }]}>{t('wallet.balance')}</Text>
             <View style={styles.balanceRow}>
-              <Text testID={WALLET_IDS.balanceAmount} style={[styles.balanceValue, { color: tokens.color.text }]}>
+              <Text testID={WALLET_IDS.balanceAmount} accessibilityLabel={`${view.balance.amountText} ${t(view.balance.unitKey)}`} style={[styles.balanceValue, { color: tokens.color.text }]}>
                 {view.balance.amountText}
-              </Text>
-              {/* 单位跟金额同一基线，比金额低两档（旧版金额文本自带 `¥`，页面上没有单独的「元」字；
-                  这里保留 `wallet.unitYuan` 作后缀，是为了不打破既有 testID 契约，见交付说明的 gaps） */}
-              <Text testID={WALLET_IDS.balanceUnit} style={[styles.balanceUnit, { color: tokens.color.textMuted }]}>
-                {t(view.balance.unitKey)}
               </Text>
             </View>
           </View>
@@ -222,11 +230,27 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
         </View>
       </View>
 
+      <View style={[styles.card, { borderRadius: CARD_RADIUS, backgroundColor: tokens.color.bgElevated }]}>
+        {(['cards', 'history'] as const).map((target, index) => (
+          <Pressable key={target} testID={testId('wallet', target === 'cards' ? 'openCards' : 'openHistory')} accessibilityRole="button"
+            onPress={() => { setPage(target); if (target === 'history') props.onOpenTransactions() }}
+            style={({ pressed }) => [styles.menuRow, pressed && { opacity: 0.65 }]}>
+            {index === 0 ? <IconDocumentOutline16 size={20} color={tokens.color.textSecondary} /> : <IconDataOutline16 size={20} color={tokens.color.textSecondary} />}
+            <View style={styles.menuBody}>
+              {index === 0 ? null : <View style={[styles.menuDivider, { backgroundColor: tokens.color.borderSoft }]} />}
+              <Text style={[styles.menuLabel, { color: tokens.color.text }]}>{t(target === 'cards' ? 'wallet.myCards' : 'wallet.transactions')}</Text>
+              <IconChevronRightOutline14 size={14} color={tokens.color.labelCaption} />
+            </View>
+          </Pressable>
+        ))}
+      </View>
+      </> : null}
+
       <RedeemBlock
         redeem={view.redeem}
         t={t}
         redeemWired={props.redeemWired}
-        onFocusRedeemInput={() => redeemInputRef.current?.focus()}
+        onFocusRedeemInput={() => { if (page === 'cards') redeemInputRef.current?.focus(); else { setFocusRedeem(true); setPage('cards') } }}
       />
 
       {/* 到账轻提示：`.feedbackOk:232`（绿底绿字），点一下关掉 */}
@@ -248,6 +272,7 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
         </Pressable>
       )}
 
+      {page === 'cards' ? <>
       {/* ── 卡密兑换：`.section:76` 标题 + `.list:118` 卡密列表 + `.form:187` 输入与按钮 ── */}
       <View style={[styles.card, { borderRadius: CARD_RADIUS, backgroundColor: tokens.color.bgElevated }]}>
         <View style={styles.cardBody}>
@@ -293,10 +318,10 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
               style={[
                 styles.input,
                 {
-                  height: tokens.control.height.m,
+                  minHeight: presentation.fieldHeight,
                   borderRadius: tokens.radius.item,
-                  borderColor: inputFocused ? tokens.color.accent : tokens.color.border,
-                  backgroundColor: tokens.color.bg,
+                  borderColor: inputFocused ? tokens.color.accent : 'transparent',
+                  backgroundColor: tokens.color.inputFill,
                   color: tokens.color.text,
                   fontSize: tokens.type.ui.fontSize,
                   lineHeight: tokens.type.ui.lineHeight,
@@ -399,6 +424,8 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
         </View>
       </View>
 
+      </> : null}
+      {page === 'history' ? <>
       {/* ── 消费记录 / 订单：标题行 + `.rows:362` / `.rec:891` / `.divider:432` / `.empty:925` ── */}
       <View style={[styles.card, { borderRadius: CARD_RADIUS, backgroundColor: tokens.color.bgElevated }]}>
         <View style={styles.cardBody}>
@@ -446,7 +473,9 @@ export const WalletScreen = (props: WalletScreenProps): ReactNode => {
           )}
         </View>
       </View>
+      </> : null}
     </ScrollView>
+    </SettingsPageFrame>
   )
 }
 
@@ -456,7 +485,7 @@ const styles = StyleSheet.create({
    * 卡片之间的 14px 来自设置面板 `Settings.module.css:84-86` `.pageBody > .card + .card { margin-top: 14px }`；
    * 横向 24px 是设置弹层自己的内边距（`.embedded` 注释 `:446-448`），本页内嵌时沿用。
    */
-  page: { flexDirection: 'column', paddingHorizontal: 24, paddingBottom: 8, gap: 14 },
+  page: { flexDirection: 'column', paddingHorizontal: presentation.sheetWalletGutter, paddingTop: 0, paddingBottom: 24, gap: 0 },
   /** 卡片本体（`Settings.module.css:75-82` `.card`：`padding: 0 16px` / radius 13 / bg-layer-2） */
   card: { paddingHorizontal: 16, overflow: 'hidden' },
   /** 卡片内容区纵向呼吸：`.body:68` 顶 12 + `.viewBody:957` 底 12 */
@@ -479,14 +508,17 @@ const styles = StyleSheet.create({
   /** 金额与单位同一基线（旧版 `.balanceValue:766` 是一整块，这里把单位后缀并进同一行） */
   balanceRow: { flexDirection: 'row', alignItems: 'baseline' },
   /** `.balanceValue:766`：`margin-top: 2px; font-size: 26px; font-weight: 600; line-height: 32px` + tabular-nums */
-  balanceValue: { marginTop: 2, fontSize: 26, fontWeight: '600', lineHeight: 32, fontVariant: ['tabular-nums'] },
+  balanceValue: { marginTop: 2, fontSize: 26, fontWeight: '600', lineHeight: 34, fontVariant: ['tabular-nums'] },
   /** 单位后缀（不属于旧版结构，见 `.balanceValue` 注释）：比金额低两档，13/18 */
-  balanceUnit: { marginLeft: 4, fontSize: 13, lineHeight: 18 },
+  menuRow: { flexDirection: 'row', alignItems: 'center', gap: 12, minHeight: presentation.settingsRowHeight },
+  menuBody: { flex: 1, alignItems: 'center', flexDirection: 'row', minHeight: presentation.settingsRowHeight, paddingVertical: 10, gap: 8 },
+  menuLabel: { flex: 1, fontSize: 16, lineHeight: 22 },
+  menuDivider: { position: 'absolute', top: 0, left: 0, right: 0, height: StyleSheet.hairlineWidth },
   /**
    * `.walletPay:800`：`flex: 0 0 auto; margin-left: auto; padding: 0 12px; min-height: 40px;
    * border: 0; border-radius: 12px; background: transparent; color: brand-text; font-size: 15px; line-height: 20px`
    */
-  walletPay: { flexGrow: 0, flexShrink: 0, flexBasis: 'auto', marginLeft: 'auto', flexDirection: 'row', alignItems: 'center', minHeight: 40, paddingHorizontal: 12 },
+  walletPay: { flexGrow: 0, flexShrink: 0, flexBasis: 'auto', marginLeft: 'auto', flexDirection: 'row', alignItems: 'center', minHeight: 44, paddingHorizontal: 12 },
   /** `.walletPay:800` 的字号档：`font-size: 15px; line-height: 20px; white-space: nowrap` */
   walletPayText: { fontSize: 15, lineHeight: 20 },
   /** `.walletPayChevron:823`：`margin-left: 4px; font-style: normal`（字号继承 15/20） */

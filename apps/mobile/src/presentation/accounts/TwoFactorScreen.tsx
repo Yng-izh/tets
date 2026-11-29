@@ -16,7 +16,7 @@ import { StyleSheet, Text, View } from 'react-native'
 import { Button, useTokens } from '@jingluo/ui-native'
 
 import { ACCOUNT_TEST_IDS } from './accountTestIds.js'
-import { AuthBanner, AuthFieldFrame, AuthInput, AuthLinkButton, AuthPage, AuthTitle } from './PasswordField.js'
+import { AuthBanner, AuthFieldFrame, AuthInput, AuthLinkButton, AuthPage } from './PasswordField.js'
 import { twoFactorErrorCopyKey, type TwoFactorViewState } from './twoFactorViewModel.js'
 
 export interface TwoFactorScreenProps {
@@ -35,8 +35,7 @@ export function TwoFactorScreen(props: TwoFactorScreenProps): ReactNode {
   const { view, t } = props
   const errorKey = twoFactorErrorCopyKey(view)
   return (
-    <AuthPage testID={ACCOUNT_TEST_IDS.twoFactorScreen} insets={props.insets}>
-      <AuthTitle>{t('auth.twoFactor.title')}</AuthTitle>
+    <AuthPage title={t('auth.twoFactor.title')} testID={ACCOUNT_TEST_IDS.twoFactorScreen} insets={props.insets}>
 
       {/* 旧版 `.hint`（`AuthPages.module.css:138-142`）：12px/18px + label-tertiary */}
       <Text style={[tokens.type.caption, { color: tokens.color.textMuted }]}>{t('auth.twoFactor.subtitle')}</Text>

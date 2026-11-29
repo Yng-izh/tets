@@ -17,7 +17,7 @@ import { StyleSheet, Text, View } from 'react-native'
 import { Button, useTokens } from '@jingluo/ui-native'
 
 import { ACCOUNT_TEST_IDS } from './accountTestIds.js'
-import { AuthBanner, AuthFieldFrame, AuthInput, AuthLinkButton, AuthPage, AuthTitle, PasswordField } from './PasswordField.js'
+import { AuthBanner, AuthFieldFrame, AuthInput, AuthLinkButton, AuthPage, PasswordField } from './PasswordField.js'
 import {
   resetCooldownSeconds,
   resetErrorCopyKey,
@@ -49,7 +49,7 @@ export function PasswordResetScreen(props: PasswordResetScreenProps): ReactNode 
   const sendCodeErrorKey = sendResetCodeErrorCopyKey(view)
   const requesting = view.step === 'request'
   return (
-    <AuthPage testID={requesting ? ACCOUNT_TEST_IDS.forgotScreen : ACCOUNT_TEST_IDS.resetScreen} insets={props.insets}>
+    <AuthPage title={t(requesting ? 'auth.forgot.title' : 'auth.reset.title')} testID={requesting ? ACCOUNT_TEST_IDS.forgotScreen : ACCOUNT_TEST_IDS.resetScreen} insets={props.insets}>
       {/* 旧版 `.backRow`（`AuthPages.module.css:333-336`）：`display:block; text-align:left`，内含 `.linkButton` */}
       <View style={styles.backRow}>
         <AuthLinkButton
@@ -61,7 +61,6 @@ export function PasswordResetScreen(props: PasswordResetScreenProps): ReactNode 
         />
       </View>
 
-      <AuthTitle>{t(requesting ? 'auth.forgot.title' : 'auth.reset.title')}</AuthTitle>
 
       {/* 旧版 `.hint`（`AuthPages.module.css:138-142`）：12px/18px + label-tertiary */}
       <Text style={[tokens.type.caption, { color: tokens.color.textMuted }]}>

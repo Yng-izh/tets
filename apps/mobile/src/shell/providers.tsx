@@ -14,6 +14,9 @@ import type { ReactNode } from 'react'
 import { Component, createContext, useContext, useMemo, useState } from 'react'
 import { StyleSheet, Text, View } from 'react-native'
 
+import { pickTokens, type Tokens } from '../../../../packages/ui-native/src/theme/tokens.js'
+import { useTokens } from '../../../../packages/ui-native/src/theme/useTokens.js'
+
 import type { RootContainer } from './composeRoot.js'
 import type { ShellState } from './bootController.js'
 import type { StartupRecoveryReport } from './startupRecovery.js'
@@ -33,18 +36,22 @@ export type MobileTheme = {
   readonly radius: { readonly sm: number; readonly md: number }
 }
 
-export const MOBILE_THEME: MobileTheme = {
+const themeFromTokens = (tokens: Tokens): MobileTheme => ({
   color: {
-    background: '#ffffff',
-    surface: '#f6f7f9',
-    text: '#111418',
-    textMuted: '#5b6470',
-    border: '#e3e6ea',
-    danger: '#b3261e',
+    background: tokens.color.bg,
+    surface: tokens.color.sidebarFill,
+    text: tokens.color.text,
+    textMuted: tokens.color.textMuted,
+    border: tokens.color.border,
+    danger: tokens.color.danger,
   },
-  space: (step) => step * 4,
-  radius: { sm: 6, md: 12 },
-}
+  space: (step) => step * tokens.space.xs,
+  radius: { sm: tokens.radius.sm, md: tokens.radius.panel },
+})
+
+/** Static fallback for error boundaries; normal screens should use the reactive theme. */
+export const MOBILE_THEME = themeFromTokens(pickTokens('light'))
+export const useMobileTheme = (): MobileTheme => themeFromTokens(useTokens())
 
 /**
  * 阅读设置。`fontScale` 是倍数而不是像素：系统字号（无障碍大字号）与用户选择应当相乘叠加，

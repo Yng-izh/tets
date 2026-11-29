@@ -1,3 +1,4 @@
+// WhaleFall UI V1: historical CSS coordinates in comments are provenance, not the new visual contract.
 /**
  * 单行/多行文本输入。
  *
@@ -30,6 +31,8 @@
  * 不是通用单行输入的高度。此前这里把它当通用 `minHeight` 用，钱包 / 模型页那种单行输入凭空高 16px。
  * 现在 `card` 才取 60，`field` 取 `tokens.control.height.m`（36）。**单行输入不许再用 60。**
  */
+import { presentation } from '../../../design-tokens/presentation.js'
+
 import { useState } from 'react'
 import { StyleSheet, TextInput, useWindowDimensions } from 'react-native'
 
@@ -124,7 +127,7 @@ export function Input(props: InputProps) {
           {
             // card = 60（聊天输入卡两行高，ChatInput.module.css:216；窄屏 42 → :252）；
             // field = 36（单行输入，OursServices.module.css:208 / theme.css:11）—— 不许用 60。
-            minHeight: isCard ? cardMinHeight : tokens.control.height.m,
+            minHeight: isCard ? cardMinHeight : presentation.fieldHeight,
             /* `:218` `padding: var(--input-padding-top) 12px 0 16px`
              * → 上 12 / 右 12 / 下 0 / 左 16。field 沿用原有的 12/8 均内边距。 */
             paddingTop: isCard ? tokens.space.md : tokens.space.sm,
@@ -132,19 +135,19 @@ export function Input(props: InputProps) {
             paddingBottom: isCard ? 0 : tokens.space.sm,
             paddingLeft: isCard ? tokens.space.lg : tokens.space.md,
             // card = 24（ChatInput.module.css:11）；field = 10（沿用现状，旧版单行输入没有统一档，见报告）
-            borderRadius: isCard ? tokens.radius.card : tokens.radius.md,
+            borderRadius: isCard ? tokens.radius.card : presentation.fieldRadius,
             /* card 走旧版 issue #47「无边设计」：`ChatInput.module.css:12-14` 只有 `background: var(--dsw-alias-bg-skeleton)`
              * 与圆角，**没有 border** → 无描边 + `inputFill`；field 仍是 `OursServices.module.css:204-214` 的 1px 描边 + 白底。
              * 错误态永远保留描边（红边是把 `borderColor` 染红，边没了就什么都看不见）。 */
             borderWidth: invalid || !isCard ? 1 : 0,
-            borderColor: invalid ? tokens.color.danger : tokens.color.border,
+            borderColor: invalid ? tokens.color.danger : focused && !isCard ? tokens.color.accent : 'transparent',
             /* `.wrapper` 底色 `--dsw-alias-bg-skeleton`（`:14`），聚焦换 `--dsw-alias-interactive-bg-active`
              * （`:20-22`）。RN 这里立即切换（组件内不做 Animated 插值，过渡见 ChatComposer 的 0.18s 版） */
             backgroundColor: isCard
               ? focused
                 ? tokens.color.bgPressed
                 : tokens.color.inputFill
-              : tokens.color.inputBg,
+              : tokens.color.bgSunken,
             color: tokens.color.text,
             fontSize: tokens.type.body.fontSize,
             // `:10` 输入区行高 = `--line-height: 24px`（不是正文的 28）；field 沿用正文行高

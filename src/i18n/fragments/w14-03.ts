@@ -26,7 +26,10 @@ export const zh = {
   'models.rowOfficial': 'DeepSeek 官方服务',
   'models.rowOfficialDesc': '使用 DeepSeek 官方地址与模型',
   'models.rowConfigured': '已配置',
+  'models.rowCurrent': '当前使用',
+  'models.rowUnconfigured': '未配置',
   'models.back': '返回',
+  'models.confirmUse': '确认使用',
 
   // ── 模型来源：内置服务的托管 Key ──
   'models.managedKeyIssuedBy': '由服务下发',
@@ -49,14 +52,15 @@ export const zh = {
   'models.probeUnwired': '未接线：缺少协议探测通道，已按本地判定显示',
   'models.fieldBaseUrl': '服务地址',
   'models.fieldModel': '模型',
-  'models.fieldApiKey': 'Key',
+  'models.fieldApiKey': 'API Key',
 
   // ── 钱包 ──
-  'wallet.title': '钱包',
-  'wallet.balance': '余额',
+  'wallet.title': '我的钱包',
+  'wallet.myCards': '我的卡密',
+  'wallet.balance': '剩余余额',
   'wallet.unitYuan': '元',
-  'wallet.recharge': '充值',
-  'wallet.transactions': '消费记录',
+  'wallet.recharge': '去支付',
+  'wallet.transactions': '历史消费',
   'wallet.crediting': '正在自动兑现…',
   'wallet.noticeCredited': '已到账 {amount}',
   'wallet.noticeProcessing': '处理中，稍后到账',
@@ -90,7 +94,10 @@ export const en: Record<keyof typeof zh, string> = {
   'models.rowOfficial': 'DeepSeek official service',
   'models.rowOfficialDesc': 'Uses the official DeepSeek endpoint and models',
   'models.rowConfigured': 'Configured',
+  'models.rowCurrent': 'In use',
+  'models.rowUnconfigured': 'Not configured',
   'models.back': 'Back',
+  'models.confirmUse': 'Use this service',
 
   'models.managedKeyIssuedBy': 'Issued by the service',
   'models.managedKeyIdle': 'Not aligned yet',
@@ -113,7 +120,8 @@ export const en: Record<keyof typeof zh, string> = {
   'models.fieldModel': 'Model',
   'models.fieldApiKey': 'API key',
 
-  'wallet.title': 'Wallet',
+  'wallet.title': 'My wallet',
+  'wallet.myCards': 'My cards',
   'wallet.balance': 'Balance',
   'wallet.unitYuan': 'CNY',
   'wallet.recharge': 'Top up',

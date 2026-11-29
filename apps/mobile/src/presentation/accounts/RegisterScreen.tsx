@@ -21,7 +21,7 @@ import { StyleSheet, View } from 'react-native'
 import { Button } from '@jingluo/ui-native'
 
 import { ACCOUNT_TEST_IDS } from './accountTestIds.js'
-import { AuthBanner, AuthFieldFrame, AuthInput, AuthLinkButton, AuthPage, AuthTitle, PasswordField } from './PasswordField.js'
+import { AuthBanner, AuthFieldFrame, AuthInput, AuthPage, AuthTabs, PasswordField } from './PasswordField.js'
 import {
   cooldownSeconds,
   registerErrorCopyKey,
@@ -50,15 +50,16 @@ export function RegisterScreen(props: RegisterScreenProps): ReactNode {
   const errorKey = registerErrorCopyKey(view)
   const sendCodeErrorKey = sendCodeErrorCopyKey(view)
   return (
-    <AuthPage testID={ACCOUNT_TEST_IDS.registerScreen} insets={props.insets}>
-      <AuthTitle>{t('auth.register.title')}</AuthTitle>
+    <AuthPage title={t('auth.sheet.title')} testID={ACCOUNT_TEST_IDS.registerScreen} insets={props.insets}>
 
+      <AuthTabs mode="register" loginLabel={t('auth.tab.login')} registerLabel={t('auth.tab.register')} onChange={props.onToLogin} otherTestID={ACCOUNT_TEST_IDS.registerToLogin} disabled={view.submitting} />
       {/* 旧版 `.banner`（`AuthPages.module.css:40-56`） */}
       {errorKey === '' ? null : <AuthBanner testID={ACCOUNT_TEST_IDS.registerError} tone="error" text={t(errorKey)} />}
 
       {/* 旧版 `.form`（`AuthPages.module.css:69-73`）：列排 + gap 14 */}
       <View style={styles.form}>
         <AuthFieldFrame
+          compactLabel
           label={t('auth.field.email')}
           errorText={view.emailError === null ? undefined : t(view.emailError)}
         >
@@ -80,6 +81,7 @@ export function RegisterScreen(props: RegisterScreenProps): ReactNode {
         </AuthFieldFrame>
 
         <PasswordField
+          compactLabel
           testID={ACCOUNT_TEST_IDS.registerPassword}
           toggleTestID={ACCOUNT_TEST_IDS.registerPasswordToggle}
           label={t('auth.field.password')}
@@ -102,6 +104,7 @@ export function RegisterScreen(props: RegisterScreenProps): ReactNode {
          * 输入框 `flex: 1; min-width: 0`（`:151-154`），按钮 `flex-shrink: 0; white-space: nowrap`（`:156-159`）。
          */}
         <AuthFieldFrame
+          compactLabel
           label={t('auth.field.verifyCode')}
           errorText={view.verifyCodeError === null ? undefined : t(view.verifyCodeError)}
           hint={
@@ -156,14 +159,7 @@ export function RegisterScreen(props: RegisterScreenProps): ReactNode {
       </View>
 
       {/* 旧版 `.switchRow`（`AuthPages.module.css:186-196`） */}
-      <View style={styles.switchRow}>
-        <AuthLinkButton
-          testID={ACCOUNT_TEST_IDS.registerToLogin}
-          label={t('auth.register.toLogin')}
-          onPress={props.onToLogin}
-          disabled={view.submitting}
-        />
-      </View>
+
     </AuthPage>
   )
 }

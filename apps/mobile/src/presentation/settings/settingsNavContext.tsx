@@ -19,12 +19,15 @@ import type { ReactNode } from 'react'
 import { createContext, useContext } from 'react'
 
 /** 弹层内部的 8 个「页」：主页 + 7 个子页（与旧版 Dialog 的主页 / 子页一一对应） */
-export type SettingsPage = 'home' | 'general' | 'account' | 'profile' | 'appearance' | 'voice' | 'data' | 'announce'
+import type { SettingsPage } from './settingsNavigation.js'
+export type { SettingsPage } from './settingsNavigation.js'
+export type SettingsExternalRoute = '/models' | '/wallet' | '/login' | '/data-protection'
 
 /** 容器交给内部组件的切页能力：`page` 只读，`openPage` / `back` / `close` 各一个动作 */
 export interface SettingsNav {
   readonly page: SettingsPage
   readonly openPage: (page: SettingsPage) => void
+  readonly openRoute: (route: SettingsExternalRoute) => void
   readonly back: () => void
   readonly close: () => void
 }

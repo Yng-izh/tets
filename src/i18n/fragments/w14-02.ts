@@ -62,6 +62,9 @@ export const zh = {
 
   // ── 登录 ────────────────────────────────────────────────────────
   'auth.login.title': '登录鲸落',
+  'auth.sheet.title': '账号',
+  'auth.tab.login': '登录',
+  'auth.tab.register': '注册',
   'auth.login.subtitle': '用邮箱和密码登录，token 只保存在系统安全存储里',
   'auth.login.submit': '登录',
   'auth.login.submitting': '正在登录…',
@@ -173,6 +176,9 @@ export const en: Record<keyof typeof zh, string> = {
   'auth.error.unsupported': 'This build does not support that operation',
 
   'auth.login.title': 'Sign in to Jingluo',
+  'auth.sheet.title': 'Account',
+  'auth.tab.login': 'Sign in',
+  'auth.tab.register': 'Register',
   'auth.login.subtitle': 'Sign in with email and password; the token stays in the OS secure store',
   'auth.login.submit': 'Sign in',
   'auth.login.submitting': 'Signing in…',

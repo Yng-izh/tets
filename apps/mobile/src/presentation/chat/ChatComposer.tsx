@@ -1,3 +1,4 @@
+// WhaleFall UI V1: historical CSS coordinates in comments are provenance, not the new visual contract.
 /**
  * 输入区（W11-06，WP-E 视觉对齐旧版 `chatInput/ChatInput.tsx`）。
  *
@@ -404,31 +405,8 @@ export function ChatComposer(props: ChatComposerProps): ReactNode {
         ? props.voiceTranscribingLabel ?? props.voiceLabel ?? '语音'
         : props.voiceLabel ?? '语音'
 
-  /* ── 输入卡阴影：`.session` / `.home`，暗色两支都是 `box-shadow: none` ───────────────────────
-   * 浅色 `.session`（`ChatInput.module.css:25-32`）：`0 2px 10px rgba(0,0,0,.035)`；
-   * 浅色 `.home`（`:34-40`）：`0 8px 24px rgba(0,0,0,.04)`；
-   * 暗色（`:29-31` / `:37-39`）：`box-shadow: none` → `tokens.shadow.none`。
-   * 颜色取 `tokens.shadow.*.shadowColor`（= `#000000`，与旧版 `rgba(0,0,0,α)` 同源），
-   * blur 半径按仓库既有换算（CSS blur → RN `shadowRadius` 折半，见 tokens.ts 的 `popover` 注释）：
-   * 10 → 5、24 → 12。`elevation` 沿用 tokens 里同名阴影那一档（Android 只认 elevation）。 */
-  const cardShadow =
-    tokens.scheme === 'dark'
-      ? tokens.shadow.none
-      : props.homeMode === true
-        ? {
-            shadowColor: tokens.shadow.inputSession.shadowColor,
-            shadowOffset: { width: 0, height: 8 },
-            shadowOpacity: 0.04,
-            shadowRadius: 12,
-            elevation: tokens.shadow.inputHome.elevation,
-          }
-        : {
-            shadowColor: tokens.shadow.inputSession.shadowColor,
-            shadowOffset: { width: 0, height: 2 },
-            shadowOpacity: 0.035,
-            shadowRadius: 5,
-            elevation: tokens.shadow.inputSession.elevation,
-          }
+  // Quiet, flat composer surface; focus is indicated by the fill transition.
+  const cardShadow = tokens.shadow.none
 
   /**
    * `.wrapper`（`ChatInput.module.css:1-23`）：底色 `--dsw-alias-bg-skeleton`，
@@ -449,7 +427,7 @@ export function ChatComposer(props: ChatComposerProps): ReactNode {
   }, [focusProgress, focused, tokens.motion.fadeMs])
   const cardBackgroundColor = focusProgress.interpolate({
     inputRange: [0, 1],
-    outputRange: [tokens.color.inputFill, tokens.color.bgPressed],
+    outputRange: [tokens.color.inputFill, tokens.color.bgSunken],
     extrapolate: 'clamp',
   })
 

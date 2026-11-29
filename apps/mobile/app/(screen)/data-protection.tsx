@@ -11,6 +11,7 @@
  *   4. 保留启动恢复报告（`runtime.startupRecovery`）与安全模式横幅（`view.safeMode`）组合展示，
  *      确保与 W11-08 启动闭环完全兼容。
  */
+import { SettingsPageFrame } from '../../src/presentation/settings/SettingsPageFrame.js'
 import type { ReactNode } from 'react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { ActivityIndicator, StyleSheet, Text, View } from 'react-native'
@@ -37,8 +38,8 @@ import type {
   DataProtectionView,
   ScreenDeps,
 } from '../../src/shell/dataProtectionScreen.js'
-import { MOBILE_THEME, useShellRuntime } from '../../src/shell/providers.js'
-import { useScreenInsets } from '../../src/shell/screenInsets.js'
+import { useShellRuntime } from '../../src/shell/providers.js'
+import { useTokens } from '@jingluo/ui-native'
 
 /**
  * 尽力而为地探测设备剩余空间；读不到就返回 `null`（**不编数字**）。
@@ -77,8 +78,8 @@ const toRecoveryPointInputs = (view: DataProtectionView): readonly RecoveryPoint
 
 export default function DataProtectionRoute(): ReactNode {
   const runtime = useShellRuntime()
+  const tokens = useTokens()
   /** 状态栏 / 导航条让位：全站唯一入口见 `src/shell/screenInsets.ts` */
-  const insets = useScreenInsets()
   const [view, setView] = useState<DataProtectionView | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [protectIds, setProtectIds] = useState<readonly string[]>([])
@@ -308,21 +309,24 @@ export default function DataProtectionRoute(): ReactNode {
 
   if (view === null) {
     return (
-      <View style={styles.centered}>
+      <SettingsPageFrame title={translateUntrusted('protection.title')}>
+      <View style={[styles.centered, { backgroundColor: tokens.color.sidebarFill }]}>
         <ActivityIndicator />
-        <Text style={styles.body}>正在读取本机保护状态…</Text>
+        <Text style={[styles.body, { color: tokens.color.text }]}>正在读取本机保护状态…</Text>
       </View>
+      </SettingsPageFrame>
     )
   }
 
   return (
-    <View style={styles.flex}>
+    <SettingsPageFrame title={translateUntrusted('protection.title')}>
+    <View style={[styles.flex, { backgroundColor: tokens.color.sidebarFill }]}>
       {view.safeMode.active ? (
-        <View style={[styles.banner, styles.bannerWarn]}>
-          <Text style={styles.subtitle}>{view.readOnly ? '只读安全模式' : '安全模式提示'}</Text>
-          <Text style={styles.line}>{view.safeMode.message}</Text>
+        <View style={[styles.banner, styles.bannerWarn, { backgroundColor: tokens.color.dangerBg, borderColor: tokens.color.danger }]}>
+          <Text style={[styles.subtitle, { color: tokens.color.danger }]}>{view.readOnly ? '只读安全模式' : '安全模式提示'}</Text>
+          <Text style={[styles.line, { color: tokens.color.text }]}>{view.safeMode.message}</Text>
           {view.safeMode.reasons.map((reason) => (
-            <Text style={styles.line} key={reason}>
+            <Text style={[styles.line, { color: tokens.color.text }]} key={reason}>
               · {reason}
             </Text>
           ))}
@@ -331,8 +335,8 @@ export default function DataProtectionRoute(): ReactNode {
 
       {/* 启动恢复报告由根布局 `_layout.tsx` 统一渲染一次；这里再渲染一次就是同一横幅出现两遍 */}
       {actionNotice === null ? null : (
-        <View style={[styles.banner, actionNotice.ok ? styles.bannerInfo : styles.bannerWarn]}>
-          <Text style={styles.line}>{actionNotice.text}</Text>
+        <View style={[styles.banner, actionNotice.ok ? { backgroundColor: tokens.color.bgElevated } : [styles.bannerWarn, { backgroundColor: tokens.color.dangerBg, borderColor: tokens.color.danger }]]}>
+          <Text style={[styles.line, { color: tokens.color.text }]}>{actionNotice.text}</Text>
         </View>
       )}
 
@@ -344,7 +348,7 @@ export default function DataProtectionRoute(): ReactNode {
         restoreBusy={restoreBusy}
         archive={archiveView}
         t={(key) => translateUntrusted(key)}
-        insets={insets}
+        insets={{ top: 0, bottom: 0 }}
         onBackupNow={onBackupNow}
         onExport={onExport}
         onImport={onImport}
@@ -357,6 +361,7 @@ export default function DataProtectionRoute(): ReactNode {
         onDismissResult={() => setRestoreResult(null)}
       />
     </View>
+    </SettingsPageFrame>
   )
 }
 
@@ -366,7 +371,6 @@ const styles = StyleSheet.create({
   subtitle: { fontSize: 15, fontWeight: '600' },
   body: { fontSize: 14 },
   line: { fontSize: 13, lineHeight: 18 },
-  banner: { padding: 12, gap: 6, borderRadius: MOBILE_THEME.radius.sm, marginHorizontal: 16, marginTop: 8 },
-  bannerWarn: { backgroundColor: '#fdf2f2', borderColor: MOBILE_THEME.color.danger, borderWidth: 1 },
-  bannerInfo: { backgroundColor: MOBILE_THEME.color.surface },
+  banner: { padding: 12, gap: 6, borderRadius: 12, marginHorizontal: 16, marginTop: 8 },
+  bannerWarn: { borderWidth: 1 },
 })

@@ -27,3 +27,5 @@ export { Tooltip, type TooltipPlacement, type TooltipProps } from './Tooltip.js'
 export { ImagePreview, type ImagePreviewProps } from './ImagePreview.js'
 // 软键盘占高（Android edge-to-edge 下贴底浮层顶到键盘上沿用）
 export { keyboardInsetOf, useKeyboardInset } from './useKeyboardInset.js'
+
+export { SectionCard, contentColumnStyle } from './ContentColumn.js'

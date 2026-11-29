@@ -31,3 +31,5 @@ export {
   generateWebStylesheet,
   sharedVariables,
 } from './webVars.js'
+
+export { presentation, presentationColors, sheetTopGap } from './presentation.js'

@@ -1,3 +1,4 @@
+// WhaleFall UI V1: historical CSS coordinates in comments are provenance, not the new visual contract.
 /**
  * 设置页内容层 —— 旧版 Android App「设置」那套 6 个子页 + 主页的全部呈现，只做渲染。
  *
@@ -15,6 +16,7 @@
  * 本文件不读端口、不做业务判定，缺数据就如实画空 —— 要补数据得去内核补，不在这里编。
  */
 import { useRouter } from 'expo-router'
+import { presentation } from '../../../../../packages/design-tokens/presentation.js'
 import type { ReactNode } from 'react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Alert, Pressable, Share, StyleSheet, Text as RNText, TextInput, View } from 'react-native'
@@ -24,6 +26,7 @@ import {
   ANNOUNCEMENT_LABELS_ZH,
   AnnouncementList,
   AppText,
+  SectionCard,
   Button,
   type AnnouncementView,
   IconAnnounceOutline16,
@@ -57,7 +60,8 @@ import { readFeedbackPorts } from './feedbackRuntime.js'
 import type { DangerousActionId } from './dangerousAction.js'
 import type { SettingsBlockId } from './settingsBlocks.js'
 import type { SettingsPage } from './settingsNavContext.js'
-import { useSettingsNav } from './settingsNavContext.js'
+import { useSettingsNav, type SettingsExternalRoute } from './settingsNavContext.js'
+import { useRouteAction } from './useRouteAction.js'
 import type { SettingsPanelBlock, SettingsPanelsView, ThemePreference } from './settingsPanelsViewModel.js'
 /**
  * 应用更新（旧版 `AppUpdateField` + `UpdateDialog` 的复刻）—— 与以前一样用相对路径深引，
@@ -85,16 +89,16 @@ function pickMetrics(): { readonly radius: { readonly pill: number }; readonly s
 /* ── 度量常量（旧版无障碍树 + `Settings.module.css` 双证据，改前先回去对）──────────────── */
 
 /** 组间距：旧 `.group { margin-bottom: 22px }`，最后一组 4 */
-const GROUP_GAP = 22
+const GROUP_GAP = presentation.sectionGap
 const GROUP_GAP_LAST = 4
 /** 组标题：`margin: 0 0 7px 4px` */
 const GROUP_TITLE_INSET = 4
 const GROUP_TITLE_GAP = 7
 /** 卡片：圆角 13 / 横向内边距 0 16 */
-const CARD_RADIUS = 13
+const CARD_RADIUS = presentation.cardRadius
 const CARD_PADDING_H = 16
 /** 一级行 56 高；图标位 20 + 12 间距（分隔线内缩 32） */
-const ROW_MIN_HEIGHT = 56
+const ROW_MIN_HEIGHT = presentation.settingsRowHeight
 const ICON_SIZE = 20
 const ICON_GAP = 12
 const ROW_DIVIDER_INSET = ICON_SIZE + ICON_GAP
@@ -349,9 +353,9 @@ export const SettingsGroup = (props: {
           {props.title}
         </RNText>
       )}
-      <View testID={props.testID} style={[styles.card, { backgroundColor: tokens.color.bgElevated, borderRadius: CARD_RADIUS }]}>
+      <SectionCard testID={props.testID} style={[styles.card, { paddingVertical: 0, gap: 0, borderRadius: CARD_RADIUS }]}>
         {props.children}
-      </View>
+      </SectionCard>
     </View>
   )
 }
@@ -362,17 +366,10 @@ export const SettingsCard = (props: {
   readonly style?: { readonly marginBottom?: number }
   readonly children: ReactNode
 }): ReactNode => {
-  const tokens = useTokens()
   return (
-    <View
-      testID={props.testID}
-      style={[
-        styles.card,
-        { backgroundColor: tokens.color.bgElevated, borderRadius: CARD_RADIUS, marginBottom: props.style?.marginBottom ?? 0 },
-      ]}
-    >
+    <SectionCard testID={props.testID} style={[styles.card, { paddingVertical: 0, gap: 0, borderRadius: CARD_RADIUS, marginBottom: props.style?.marginBottom ?? 0 }]}>
       {props.children}
-    </View>
+    </SectionCard>
   )
 }
 
@@ -393,11 +390,11 @@ export const CardDivider = (props: { readonly inset?: number; readonly overlay?:
       <View
         // 纯装饰：不拦截触摸，落在这 1dp 上的点击直接归下层的行（Pressable）
         pointerEvents="none"
-        style={[styles.dividerOverlay, { left: inset, backgroundColor: tokens.color.borderThin }]}
+        style={[styles.dividerOverlay, { left: inset, backgroundColor: tokens.color.borderSoft }]}
       />
     )
   }
-  return <View style={[styles.divider, { marginLeft: inset, backgroundColor: tokens.color.borderThin }]} />
+  return <View style={[styles.divider, { marginLeft: inset, backgroundColor: tokens.color.borderSoft }]} />
 }
 
 /**
@@ -428,7 +425,7 @@ export const SettingsRow = (props: {
   const rowStyle = [styles.row, hasDetail ? styles.rowWithDetail : null]
   const content = (
     <>
-      <View style={styles.rowIcon}>{props.icon ?? null}</View>
+      {props.icon == null ? null : <View style={styles.rowIcon}>{props.icon}</View>}
       <View style={styles.rowMain}>
         <View style={styles.rowTop}>
           <RNText numberOfLines={1} style={[styles.rowLabel, { color: tokens.color.text }]}>
@@ -484,7 +481,7 @@ export const SettingsRow = (props: {
           {content}
         </View>
         {/* 画在行内容之后（绘制顺序在上），绝对定位不占高度 */}
-        {props.dividerBefore === true ? <CardDivider overlay inset={props.dividerInset} /> : null}
+        {props.dividerBefore === true ? <CardDivider overlay inset={props.dividerInset ?? (props.icon == null ? 0 : ROW_DIVIDER_INSET)} /> : null}
       </View>
     )
   }
@@ -501,7 +498,7 @@ export const SettingsRow = (props: {
       <View style={rowStyle}>{content}</View>
       {/* 分隔线仍是 Pressable 的子节点（点上沿那 1dp 照样触发本行），但绝对定位、不占高度：
           行恒为 minHeight 56，带线与不带线一致 */}
-      {props.dividerBefore === true ? <CardDivider overlay inset={props.dividerInset} /> : null}
+      {props.dividerBefore === true ? <CardDivider overlay inset={props.dividerInset ?? (props.icon == null ? 0 : ROW_DIVIDER_INSET)} /> : null}
     </Pressable>
   )
 }
@@ -793,6 +790,7 @@ export function SettingsScreen(props: SettingsScreenProps): ReactNode {
        * 早就写好了，但**这里没把 `props.insets.bottom` 传下去** ⇒ 缺省 0 ⇒ 弹层一路铺到 2280。
        * 装配层（`app/(main)/settings.tsx`）已经用 `useSafeAreaInsets()` 拿到真值了，只差这一根线。
        */
+      topInset={props.insets.top}
       bottomInset={props.insets.bottom}
     >
       <SettingsHomePage {...props} />
@@ -819,6 +817,12 @@ export function SettingsAccountPage(props: SettingsScreenProps): ReactNode {
   const { t } = props
   const account = useAccountEntry()
   const openSettingsPage = useOpenSettingsPage()
+  const nav = useSettingsNav()
+  const runRouteAction = useRouteAction()
+  const openRoute = (route: SettingsExternalRoute) => {
+    if (nav) nav.openRoute(route)
+    else runRouteAction(() => router.push(route))
+  }
 
   /**
    * 旧版这一页只有一张卡、三行：模型来源 / 我的钱包 / 账号。
@@ -836,7 +840,7 @@ export function SettingsAccountPage(props: SettingsScreenProps): ReactNode {
           label="模型来源"
           chevron
           onPress={() => {
-            router.push('/models')
+            openRoute('/models')
           }}
         />
         <SettingsRow
@@ -846,7 +850,7 @@ export function SettingsAccountPage(props: SettingsScreenProps): ReactNode {
           dividerBefore
           chevron
           onPress={() => {
-            router.push('/wallet')
+            openRoute('/wallet')
           }}
         />
         <SettingsRow
@@ -861,7 +865,7 @@ export function SettingsAccountPage(props: SettingsScreenProps): ReactNode {
               openSettingsPage('profile')
               return
             }
-            router.push('/login')
+            openRoute('/login')
           }}
         />
       </SettingsGroup>
@@ -1540,10 +1544,9 @@ const styles = StyleSheet.create({
   groupTitle: {
     marginLeft: GROUP_TITLE_INSET,
     marginBottom: GROUP_TITLE_GAP,
-    fontSize: 12,
-    lineHeight: 16,
+    fontSize: 13,
+    lineHeight: 20,
     fontWeight: '500',
-    letterSpacing: 0.24,
   },
   card: {
     flexShrink: 0,
@@ -1551,14 +1554,14 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   divider: {
-    height: 1,
+    height: StyleSheet.hairlineWidth,
   },
   /** 行上沿的叠层分隔线：脱离文档流，所以带线的行与不带线的行同高（56） */
   dividerOverlay: {
     position: 'absolute',
     top: 0,
     right: 0,
-    height: 1,
+    height: StyleSheet.hairlineWidth,
   },
   row: {
     flexDirection: 'row',
@@ -1593,8 +1596,8 @@ const styles = StyleSheet.create({
     minHeight: 22,
   },
   rowLabel: {
-    flexShrink: 0,
-    maxWidth: '55%',
+    flexShrink: 1,
+    maxWidth: '65%',
     fontSize: 16,
     lineHeight: 22,
   },

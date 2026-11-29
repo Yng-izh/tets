@@ -14,15 +14,15 @@
  *   2. **切页状态**：当前是哪一页（`useState<SettingsPage>`，初值来自 `?page=` 深链），
  *      通过 `SettingsNavProvider` 交给外壳与各级行；系统返回键在子页里退回主页；
  *   3. **渲染**：外框 `SettingsDialogShell` 一次画好，内容随当前页换（`SettingsHomePage` /
- *      7 个子页组件），换页只做一个 100ms 淡入。
+ *      7 个子页组件），换页使用共享内容过渡，外框保持不动。
  *
  * 装配逻辑一字未改：端口提取、journal 事实读取、危险动作三道确认门、`executeDangerousAction`
  * 的回调实现（清空历史 / 删会话 / 重置 Key）全部照搬原实现，只是从页面内联搬进了 hook。
  */
-import { useLocalSearchParams, useRouter } from 'expo-router'
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router'
 import type { ReactNode } from 'react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Animated, BackHandler } from 'react-native'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { BackHandler } from 'react-native'
 
 import { translateUntrusted } from '../../../../src/i18n/index.js'
 import { readJournal } from '../../../../src/services/chat/storage/migration/journal.js'
@@ -43,10 +43,11 @@ import {
   SettingsHomePage,
   SettingsProfilePage,
   SettingsVoicePage,
-  useSettingsDialogNav,
 } from '../../src/presentation/settings/SettingsScreen.js'
 import type { SettingsScreenProps } from '../../src/presentation/settings/SettingsScreen.js'
-import type { SettingsNav, SettingsPage } from '../../src/presentation/settings/settingsNavContext.js'
+import type { SettingsExternalRoute, SettingsNav, SettingsPage } from '../../src/presentation/settings/settingsNavContext.js'
+import { parentSettingsPage, settingsPageDirection } from '../../src/presentation/settings/settingsNavigation.js'
+import { useRouteAction } from '../../src/presentation/settings/useRouteAction.js'
 import { SettingsNavProvider } from '../../src/presentation/settings/settingsNavContext.js'
 import { selectSettingsPanels } from '../../src/presentation/settings/settingsPanelsViewModel.js'
 import {
@@ -142,8 +143,7 @@ const readStorageFacts = async (
  * reducer 语义一字未改：仍然只走 `settingsViewModel.reduceSettings`（夹取 30–60ms、`clampedFrom`
  * 留痕、`navigationIntent` 全部照旧），本 hook 只是不再自己造 state。
  */
-export const useSettingsRouteModel = (): SettingsScreenProps => {
-  const router = useRouter()
+export const useSettingsRouteModel = (openRoute: (route: SettingsExternalRoute) => void): SettingsScreenProps => {
   const runtime = useShellRuntime()
   // 订阅外部 store（dispatch 是稳定引用，选择器只取它，不引起额外重渲染）
   const settingsState = useSettingsStore((store) => store.state)
@@ -301,12 +301,12 @@ export const useSettingsRouteModel = (): SettingsScreenProps => {
 
   const onOpenDataProtection = useCallback(() => {
     dispatch({ type: 'openDataProtection' })
-    router.push('/data-protection')
-  }, [router])
+    openRoute('/data-protection')
+  }, [openRoute])
 
   const onOpenStorage = useCallback(() => {
-    router.push('/data-protection')
-  }, [router])
+    openRoute('/data-protection')
+  }, [openRoute])
 
   const onArmDangerous = useCallback((id: DangerousActionId) => {
     setDangerGate((prev) => armDangerousAction(prev, id))
@@ -402,8 +402,6 @@ const SETTINGS_PAGES: readonly SettingsPage[] = [
 const toSettingsPage = (raw: string | undefined): SettingsPage =>
   SETTINGS_PAGES.find((page) => page === raw) ?? 'home'
 
-/** 切页淡入时长：100ms 足够暗示「换了一块内容」，又不至于让人等（不做转场动画） */
-const PAGE_FADE_MS = 100
 
 /**
  * 当前页的内容块。7 个子页组件都只吃 `SettingsScreenProps`（纯内容、自己不画外壳），
@@ -438,75 +436,37 @@ const renderPage = (current: SettingsPage, model: SettingsScreenProps): ReactNod
  * 现在外壳与装配都只在这里出现一次，子页只是同一棵树里换掉的一块内容。
  */
 export default function SettingsRoute(): ReactNode {
-  // 装配只跑一次：端口提取、区块计算、storageFacts 读取都在这一句里
-  const model = useSettingsRouteModel()
-  /**
-   * 深链支持：`/settings?page=data` 直接落在「数据管理」。
-   * 不用泛型参数（`useLocalSearchParams<{ page?: string }>()`）是因为这里是可选参数、
-   * 值还可能是数组，`typeof === 'string'` 是唯一不需要断言就安全的读法。
-   */
+  const router = useRouter()
+  const runRouteAction = useRouteAction()
+  const openRoute = useCallback((route: SettingsExternalRoute) => {
+    runRouteAction(() => router.push(route))
+  }, [router, runRouteAction])
+  const close = useCallback(() => {
+    runRouteAction(() => {
+      if (router.canGoBack()) router.back()
+      else router.replace('/')
+    })
+  }, [router, runRouteAction])
+  const model = useSettingsRouteModel(openRoute)
   const params = useLocalSearchParams()
   const pageParam = typeof params.page === 'string' ? params.page : undefined
-  const [page, setPage] = useState<SettingsPage>(() => toSettingsPage(pageParam))
-
-  /**
-   * 参数变了就跟着换页：从子页路由重定向进来（`/settings/data` → `/settings?page=data`）时，
-   * 同一个容器可能被复用，只在挂载时读一次会停在主页。依赖用 `params.page` 这个字符串本身，
-   * 而不是 `params` 对象（后者每次渲染都是新引用，会让内部切页被强制拉回）。
-   */
-  useEffect(() => {
-    setPage(toSettingsPage(pageParam))
-  }, [pageParam])
-
+  const [location, setLocation] = useState<{ page: SettingsPage; direction: -1 | 1 }>(() => ({ page: toSettingsPage(pageParam), direction: 1 }))
+  const { page, direction } = location
   const openPage = useCallback((next: SettingsPage) => {
-    setPage(next)
+    setLocation(prev => prev.page === next ? prev : { page: next, direction: settingsPageDirection(prev.page, next) })
   }, [])
+  useEffect(() => { openPage(toSettingsPage(pageParam)) }, [pageParam, openPage])
+  // Account details return to Account & spending, not straight to the settings home.
   const back = useCallback(() => {
-    setPage('home')
+    setLocation(prev => prev.page === 'home' ? prev : { page: parentSettingsPage(prev.page), direction: -1 })
   }, [])
-
-  /**
-   * 系统返回键：子页里退回主页，主页里**不拦** —— 交给默认行为关掉整个弹层（回聊天页）。
-   * 这是旧版 Dialog 的行为：返回键先退出子页，再退设置。
-   * 订阅必须在 cleanup 里 `remove`：切页会重新订阅，漏掉 cleanup 就会叠出多个监听。
-   */
-  useEffect(() => {
-    if (page === 'home') {
-      return undefined
-    }
-    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
-      back()
-      return true
-    })
-    return () => {
-      subscription.remove()
-    }
-  }, [page, back])
-
-  /**
-   * 切页淡入：换内容时从透明过渡到不透明。只动 opacity、走 native driver ——
-   * 旧版切页是「同一弹层换内容」，没有任何位移，所以这里也不做转场。
-   */
-  const fade = useRef(new Animated.Value(1)).current
-  useEffect(() => {
-    fade.setValue(0)
-    const animation = Animated.timing(fade, {
-      toValue: 1,
-      duration: PAGE_FADE_MS,
-      useNativeDriver: true,
-    })
-    animation.start()
-    return () => {
-      animation.stop()
-    }
-  }, [page, fade])
-
-  /** 右上 × 的语义没变：关掉整个弹层（回上一屏 / 深链进来时回主页），复用旧的实现 */
-  const dialogNav = useSettingsDialogNav()
-  const nav = useMemo<SettingsNav>(
-    () => ({ page, openPage, back, close: dialogNav.onClose }),
-    [page, openPage, back, dialogNav.onClose]
-  )
+  // Only the focused route owns Android Back. Inactive settings must not intercept wallet/model/auth Back.
+  useFocusEffect(useCallback(() => {
+    if (page === 'home') return undefined
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => { back(); return true })
+    return () => subscription.remove()
+  }, [page, back]))
+  const nav = useMemo<SettingsNav>(() => ({ page, openPage, openRoute, back, close }), [page, openPage, openRoute, back, close])
 
   const title = page === 'home' ? model.t(model.view.titleKey) : SUBPAGE_TITLES[page]
 
@@ -517,9 +477,12 @@ export default function SettingsRoute(): ReactNode {
         onClose={nav.close}
         // 主页没有返回行（旧版就是这样）；子页回到的是**容器内的主页**，不是一个新路由
         onBack={page === 'home' ? null : nav.back}
+        contentKey={page}
+        contentDirection={direction}
+        topInset={model.insets.top}
         bottomInset={model.insets.bottom}
       >
-        <Animated.View style={{ opacity: fade }}>{renderPage(page, model)}</Animated.View>
+        {renderPage(page, model)}
       </SettingsDialogShell>
     </SettingsNavProvider>
   )

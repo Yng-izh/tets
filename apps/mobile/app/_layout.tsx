@@ -25,9 +25,10 @@
  * 「迁移失败不许自动重试、不许清库」在这里同样是结构性的保证：本文件没有重试循环、
  * 没有清库调用，每次挂载 / 每次点「重试」只跑一次；重试是**用户点出来的动作**。
  */
-import { Link, Slot, Stack, useGlobalSearchParams } from 'expo-router'
+import { Link, Slot, Stack, useGlobalSearchParams, usePathname } from 'expo-router'
 import type { ReactNode } from 'react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useReducedMotion } from 'react-native-reanimated'
 import { ActivityIndicator, Appearance, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
 
 import endpointsConfig from '../../../config/endpoints.json'
@@ -64,6 +65,7 @@ import { ForcedUpdateDialog } from '../src/shell/ForcedUpdateDialog'
 import { MobileProviders, MOBILE_THEME, ShellRuntimeProvider } from '../src/shell/providers'
 import type { ShellRuntime } from '../src/shell/providers'
 import { useScreenInsets } from '../src/shell/screenInsets'
+import { resolveActiveChatSession } from '../src/shell/chatRouteSession.js'
 import { runStartupRecovery, registerChatRecoveryPort } from '../src/shell/startupRecovery'
 import type { StartupRecoveryReport } from '../src/shell/startupRecovery'
 import { useStartupUpdateGate } from '../src/shell/useStartupUpdateGate'
@@ -402,7 +404,14 @@ const readSessionIdParam = (raw: string | string[] | undefined): string | null =
 const Shell = (): ReactNode => null
 export default function RootLayout(): ReactNode {
   const params = useGlobalSearchParams<{ sessionId?: string }>()
-  const activeSessionId = readSessionIdParam(params.sessionId)
+  const pathname = usePathname()
+  const reducedMotion = useReducedMotion()
+  const routeSessionId = readSessionIdParam(params.sessionId)
+  const lastChatSessionId = useRef<string | null>(null)
+  const activeSessionId = resolveActiveChatSession(pathname, routeSessionId, lastChatSessionId.current)
+  useLayoutEffect(() => {
+    if (pathname === '/') lastChatSessionId.current = routeSessionId
+  }, [pathname, routeSessionId])
   /**
    * 状态栏 / 导航条 inset：**全站只读这一次**（见 `src/shell/screenInsets.ts` 的文件头）。
    * 往下只传 `{top, bottom}` 对象，不在任何页面里写 `paddingTop: 24` 之类的字面量。
@@ -600,17 +609,21 @@ export default function RootLayout(): ReactNode {
                     代价是一次透明合成，而设置本来就是低频动作；
                   · `(screen)` 是普通推屏 —— 钱包 / 模型 / 数据保护 / 会话抽屉是换屏，聊天页应当正常 detach。
                     以前它们也在 `(main)` 里，于是每次进这些整屏页都要做整屏透明合成、聊天页还不释放，
-                    那才是切页卡顿的结构性原因。推屏用 `slide_from_right` 给「进入 / 返回」方向感。
+                    那才是切页卡顿的结构性原因。V3 用原生淡入淡出连接同风格外壳，避免整屏横向滑动。
               */}
               <Stack screenOptions={{ headerShown: false, animation: 'none' }}>
                 <Stack.Screen
                   name="(main)"
                   options={{
                     presentation: 'transparentModal',
-                    animation: 'fade',
+                    animation: reducedMotion ? 'none' : 'fade',
+                    animationDuration: 200,
                     contentStyle: { backgroundColor: 'transparent' },
                   }}
                 />
+                {/* The auxiliary groups are opaque: one native transition, not stacked transparent sheets. */}
+                <Stack.Screen name="(screen)" options={{ animation: reducedMotion ? 'none' : 'fade', animationDuration: 180 }} />
+                <Stack.Screen name="(auth)" options={{ animation: reducedMotion ? 'none' : 'fade', animationDuration: 180 }} />
               </Stack>
             </View>
           </ChatScreenPortsProvider>

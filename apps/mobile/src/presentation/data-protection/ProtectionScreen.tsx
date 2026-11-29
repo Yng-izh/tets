@@ -11,7 +11,7 @@
  */
 import { ScrollView, StyleSheet, View } from 'react-native'
 
-import { AppText, Button, itemTestId, pickTokens, testId } from '@jingluo/ui-native'
+import { AppText, Button, contentColumnStyle, itemTestId, pickTokens, useTokens, testId } from '@jingluo/ui-native'
 
 import { formatByteSize } from '../../../../../src/utils/formatBytes.js'
 import type { BackupSpaceView } from './backupSpace.js'
@@ -164,21 +164,20 @@ const rowDetailText = (row: ProtectionCardRow, t: (key: string) => string): stri
 
 export function ProtectionScreen(props: ProtectionScreenProps) {
   const { card, space, points, restore, archive, t, insets } = props
+  const tokens = useTokens()
   return (
     <ScrollView
       testID={testId('dataProtection', 'w14Screen')}
-      style={{ flex: 1, backgroundColor: base.color.bg }}
+      style={{ flex: 1, backgroundColor: tokens.color.sidebarFill }}
       contentContainerStyle={[
         styles.content,
+        contentColumnStyle,
         { paddingTop: insets.top + base.space.md, paddingBottom: insets.bottom + base.space.xl },
       ]}
     >
-      <AppText variant="title" accessibilityRole="header">
-        {t('protection.title')}
-      </AppText>
 
       {/* B1 保护状态卡 */}
-      <View testID={testId('dataProtection', 'w14StatusCard')} style={styles.section}>
+      <View testID={testId('dataProtection', 'w14StatusCard')} style={[styles.section, { backgroundColor: tokens.color.bgElevated }]}>
         <AppText variant="bodyStrong">{t('protection.card.title')}</AppText>
         {card.rows.map((row) => {
           const value = rowValueText(row, t)
@@ -205,7 +204,7 @@ export function ProtectionScreen(props: ProtectionScreenProps) {
       </View>
 
       {/* B2 立即备份 + 空间分级（三级，「无法确认」是独立一级） */}
-      <View testID={testId('dataProtection', 'w14Backup')} style={styles.section}>
+      <View testID={testId('dataProtection', 'w14Backup')} style={[styles.section, { backgroundColor: tokens.color.bgElevated }]}>
         <Button
           testID={testId('dataProtection', 'w14BackupNow')}
           label={t('protection.backup.now')}
@@ -225,7 +224,7 @@ export function ProtectionScreen(props: ProtectionScreenProps) {
       </View>
 
       {/* B3 恢复点列表（含受保护标记） */}
-      <View testID={testId('dataProtection', 'w14Points')} style={styles.section}>
+      <View testID={testId('dataProtection', 'w14Points')} style={[styles.section, { backgroundColor: tokens.color.bgElevated }]}>
         <AppText variant="bodyStrong">{t(points.titleKey)}</AppText>
         {points.status === 'unreadable' && points.unreadableKey !== null ? (
           <AppText variant="caption" tone="danger" selectable>
@@ -266,7 +265,7 @@ export function ProtectionScreen(props: ProtectionScreenProps) {
 
       {/* B4 恢复流程 + 结果页 */}
       {restore.plan === null ? null : (
-        <View testID={testId('dataProtection', 'w14Restore')} style={styles.section}>
+        <View testID={testId('dataProtection', 'w14Restore')} style={[styles.section, { backgroundColor: tokens.color.bgElevated }]}>
           <AppText variant="bodyStrong">{`${t('protection.restore.confirm')} · ${String(restore.plan.targetGeneration)}`}</AppText>
           {restore.plan.steps.map((step) => (
             <AppText key={step.id} variant="caption" tone="secondary" selectable>
@@ -294,7 +293,7 @@ export function ProtectionScreen(props: ProtectionScreenProps) {
       )}
 
       {restore.result === null ? null : (
-        <View testID={testId('dataProtection', 'w14RestoreResult')} style={styles.section}>
+        <View testID={testId('dataProtection', 'w14RestoreResult')} style={[styles.section, { backgroundColor: tokens.color.bgElevated }]}>
           <AppText
             variant="bodyStrong"
             tone={restore.result.status === 'failed' ? 'danger' : restore.result.status === 'partial' ? 'warning' : 'ok'}
@@ -324,7 +323,7 @@ export function ProtectionScreen(props: ProtectionScreenProps) {
       )}
 
       {/* B5 导出 / 导入归档（六类错误逐类提示） */}
-      <View testID={testId('dataProtection', 'w14Archive')} style={styles.section}>
+      <View testID={testId('dataProtection', 'w14Archive')} style={[styles.section, { backgroundColor: tokens.color.bgElevated }]}>
         <Button
           testID={testId('dataProtection', 'w14Export')}
           label={t('protection.archive.export')}
@@ -370,9 +369,8 @@ const styles = StyleSheet.create({
   },
   section: {
     gap: base.space.sm,
-    paddingVertical: base.space.sm,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: base.color.border,
+    padding: base.space.lg,
+    borderRadius: base.radius.panel,
   },
   row: {
     flexDirection: 'row',
