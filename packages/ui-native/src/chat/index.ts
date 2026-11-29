@@ -30,7 +30,6 @@ export { MessageList, type MessageListProps, type MessageListItem, type MessageS
 export { ScrollToBottomButton, type ScrollToBottomButtonProps } from './ScrollToBottomButton.js'
 export { MessageBubble, type MessageBubbleProps, type MessageRole, type MessageStatus } from './MessageBubble.js'
 export { StreamCursor, type StreamCursorProps } from './StreamCursor.js'
-export { Composer, type ComposerProps } from './Composer.js'
 // 模块复刻 6：输入区三件——语音键三态（`chatInput/VoiceButton.module.css`(186) 逐属性复刻）、
 // 录音频谱（`chatInput/Spectrum.module.css`(34)）、拖拽遮罩（`chatInput/DragMask.module.css`(42)）。
 export { VoiceButton, type VoiceButtonProps, type VoiceInputStatus } from './VoiceButton.js'

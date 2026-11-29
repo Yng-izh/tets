@@ -7,7 +7,6 @@
  */
 export * from './components/index.js'
 export * from './chat/index.js'
-export * from './search/index.js'
 // 公告栏（旧版 `src/components/announcements/`）：徽标 / 列表 / 强制阅读弹窗 + 5 秒倒计时
 export * from './announcements/index.js'
 export * from './icons/index.js'
