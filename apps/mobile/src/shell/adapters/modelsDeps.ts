@@ -26,7 +26,7 @@ import type { SecureStorePort } from '../../../../../src/services/platform/secur
 import { createSqlSettingsStore, createStorageSettingsStore } from './settingsDeps.js'
 import type { StorageLike } from './storage.js'
 
-export const MODEL_CREDENTIAL_KEY_PREFIX = 'jingluo.models.credential:'
+export const MODEL_CREDENTIAL_KEY_PREFIX = 'jingluo.models.credential.'
 export const MODEL_SELECTION_SETTING_KEY = 'jingluo.models.selection.v1'
 
 export const buildDefaultModelSources = (consumeBaseUrl: string): readonly SourceFacts[] => {

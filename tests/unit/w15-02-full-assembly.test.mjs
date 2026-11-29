@@ -363,6 +363,9 @@ test('W15-02 子项 A + B + C：assembleFullMobileEnvironment 一键装配 + run
   })
   assert.equal(loginRes.ok, true)
   assert.equal(loginRes.snapshot.identity.accountId, 'acc-1001')
+  // 聊天只认「托管 Key」（登录后由网关下发，存在账号的 modelKey 里）；登录 JWT 打 /v1/** 是 401，不再回落。
+  // 本用例的假网络没有走下发流程，所以这里显式放一把，等价于「已登录且 Key 已对齐」。
+  await container.ports.features.accounts.store.writeModelKey('acc-1001', 'managed-key-w15-02')
 
   // ── 2) chat + 3) sessions + 4) messages：发送一轮对话，落入 SQLite 会话仓储 ──
   const chatSendRes = await features.chat.send({

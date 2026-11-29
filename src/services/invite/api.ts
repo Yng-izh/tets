@@ -3,7 +3,7 @@
  *
  * 服务端：http://140.210.13.146:60013 —— **明文 HTTP**（同一台机器上的对话上游也是 http，
  * 见 providers.ts 的 ours.defaults）。只承载设备码、邀请码、积分账本，不承载支付凭据：
- * 卡密与支付一律走 https://apia.ecsafe.cn（见 services/ours/api.ts）。
+ * 卡密与支付一律走 https://api.nekoai.com.cn（见 services/ours/api.ts）。
  *
  * 契约（2026-11-18 实测）：
  *   POST /apply   {device_id}
@@ -575,7 +575,7 @@ export const isInviteCodeShape = (value: string): boolean => /^[A-Z0-9]{4,16}$/.
 /**
  * 卡密兑换改打本机池：POST http://140.210.13.146:60013/redeem-card
  *
- * 为什么搬：旧链路 https://apia.ecsafe.cn/api/redeem 要走公网 + 跨机校验，实测直接超时
+ * 为什么搬：旧链路 https://api.nekoai.com.cn/api/redeem 要走公网 + 跨机校验，实测直接超时
  * （curl: (28) timed out after 8015 ms, http_code=000）；本机池实测 0.98s 就能返回
  * 真实的业务错误码。旧接口保留为兜底，池不可达（网络层失败 / 路由不存在）时退回它。
  *

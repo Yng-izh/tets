@@ -34,12 +34,37 @@ export const COMPOSER_MAX_LENGTH = 20000
 
 export type SendBlockedReason = 'ime-composing' | 'streaming' | 'empty'
 
+/**
+ * 一条消息附件在界面上的形状（L3）。
+ *
+ * 与 `@jingluo/ui-native` 的 `ChatBubbleFile` **结构相同**（屏幕层直接透传，不做二次转换），
+ * 内容是领域实体 `FileAttachment`（`src/services/contracts/chat.ts:68-80`）的一个**子集 + 两档展示态**：
+ *   · `kind` ← `isImage`（旧版 `UserMessage.tsx:90-91` 就是把 `files` 按图片 / 文档分成两摞画）；
+ *   · `sizeBytes` ← `size`；
+ *   · `state` ← 消息已经落在会话里，说明这一份附件**已经挂在这条消息上**，所以是 `done`；
+ *     旧版那三态（`MessageFile.tsx:39-48` 的 `useUploadState`）读的是发送期的 uploads store，
+ *     会话快照里没有它 —— 不拿「猜一个 pending」冒充；
+ *   · `uri`（原件本地地址，旧版 `useFileUrl` 读 IndexedDB 建 objectURL）在 RN 侧由装配层给，
+ *     本层没有读取端口，所以不填（界面按「原件还没加载出来」的占位态画）。
+ */
+export interface MessageFileView {
+  readonly id: string
+  readonly name: string
+  readonly sizeBytes?: number
+  readonly kind: 'image' | 'doc'
+  readonly uri?: string
+  readonly state: 'pending' | 'done' | 'failed'
+  readonly failureReason?: string
+}
+
 export interface ChatMessageView {
   readonly id: string
   readonly role: MessageRole
   readonly text: string
   readonly status: MessageStatus
   readonly stopReason: string | null
+  /** L3：提问带的附件（助手消息没有这一档；缺省与空数组同义） */
+  readonly files?: readonly MessageFileView[]
 }
 
 export interface StreamBuffer {
@@ -123,6 +148,8 @@ export type ChatEvent =
       readonly userMessageId: string
       readonly assistantMessageId: string
       readonly text: string
+      /** 这一条提问带的附件（缺省 = 无）；气泡立刻显示文件卡片 */
+      readonly files?: readonly MessageFileView[]
     }
   | {
       readonly type: 'delta'
@@ -138,6 +165,12 @@ export type ChatEvent =
    * 终态文字以落盘为准）。只在消息存在时生效，不改状态机、不改任何位置字段。
    */
   | { readonly type: 'replyText'; readonly messageId: string; readonly text: string }
+  /**
+   * L4：就地编辑的**兜底**落点 —— 装配层没有提供「修改提问」的用例时，只把这条提问的正文
+   * 换成用户改完的文字（内存视图）。这条事件**不代表已落盘**：调用方必须同时把「没有落库通道」
+   * 作为提示显示出来，不许静默当成保存成功。
+   */
+  | { readonly type: 'editText'; readonly messageId: string; readonly text: string }
   /**
    * W11-06：占用一次请求但不新建消息（重新生成 / 重试走这条：新回答版本由用例落盘后整段重灌）。
    * 与 submit 的区别只有“有没有先插两条消息”，占用与世代推进的语义完全一致。
@@ -279,7 +312,7 @@ export const reduceChat = (state: ChatState, event: ChatEvent): ChatState => {
         ...state,
         messages: [
           ...state.messages,
-          { id: event.userMessageId, role: 'user', text, status: 'done', stopReason: null },
+          { id: event.userMessageId, role: 'user', text, status: 'done', stopReason: null, files: event.files ?? [] },
           { id: event.assistantMessageId, role: 'assistant', text: '', status: 'pending', stopReason: null },
         ],
         activeRequestId: event.requestId,
@@ -340,6 +373,21 @@ export const reduceChat = (state: ChatState, event: ChatEvent): ChatState => {
         ...state,
         messages: replaceMessage(state.messages, event.messageId, (message) => ({ ...message, text: event.text })),
         stream,
+      }
+    }
+
+    case 'editText': {
+      // 兜底路径：消息不存在时不猜（与 replyText 同一口径），存在就只换正文
+      const target = state.messages.find((message) => message.id === event.messageId)
+      if (target === undefined) {
+        return ignoreEvent(state)
+      }
+      return {
+        ...state,
+        messages: replaceMessage(state.messages, event.messageId, (message) => ({
+          ...message,
+          text: event.text,
+        })),
       }
     }
 
@@ -479,6 +527,12 @@ export interface MessageItemView {
   readonly text: string
   readonly status: MessageStatus
   readonly statusLabel: string | null
+  /**
+   * L3：这条消息的附件（旧版 `UserMessage.tsx:143-186` 的 `.files` / 文档卡片那块的数据源）。
+   * **总是数组**（没有就是空数组）：渲染层不必再写 `?? []`，也不会出现「undefined.length」。
+   * 形状与 `@jingluo/ui-native` 的 `ChatBubbleFile` 结构相同，`ChatWorkbench` 直接透传。
+   */
+  readonly files: readonly MessageFileView[]
 }
 
 /** 气泡列表快照。statusLabel 只给终态非 done 的消息，避免每行都挂一句"完成" */
@@ -494,6 +548,7 @@ export const selectMessageItems = (state: ChatState): readonly MessageItemView[]
         : message.status === 'error'
           ? 'chat.message.failed'
           : null,
+    files: message.files ?? [],
   }))
 
 export interface ComposerView {

@@ -560,8 +560,8 @@ test('3.3 网页支付回跳真链路：第一步必查服务端订单（忽略 
 // ───────────────────────── 4. 路由接线与翻译表守卫 ─────────────────────────
 
 test('4.1 路由源码守卫：models.tsx 与 wallet.tsx 已消除硬编码假开关，且接入 translateUntrusted 与 Runtime Controller', () => {
-  const modelsRoute = sourceOf('apps/mobile/app/(main)/models.tsx')
-  const walletRoute = sourceOf('apps/mobile/app/(main)/wallet.tsx')
+  const modelsRoute = sourceOf('apps/mobile/app/(screen)/models.tsx')
+  const walletRoute = sourceOf('apps/mobile/app/(screen)/wallet.tsx')
 
   assert.doesNotMatch(modelsRoute, /ALIGN_WIRED\s*=\s*false/, 'models.tsx 不许再硬编码 ALIGN_WIRED = false')
   assert.doesNotMatch(modelsRoute, /PROBE_WIRED\s*=\s*false/, 'models.tsx 不许再硬编码 PROBE_WIRED = false')

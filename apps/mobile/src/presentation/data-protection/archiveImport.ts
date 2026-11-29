@@ -90,7 +90,15 @@ export interface ArchiveInspection {
   readonly codes: readonly ArchiveImportErrorCode[]
 }
 
-const CONTROL_CHAR = /[\u0000-\u001f\u007f]/
+const hasControlChar = (value: string): boolean => {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) {
+      return true
+    }
+  }
+  return false
+}
 const DRIVE_LETTER = /^[a-zA-Z]:/
 
 /**
@@ -103,7 +111,7 @@ export const isUnsafeEntryName = (name: unknown): boolean => {
   if (typeof name !== 'string' || name === '') {
     return true
   }
-  if (name.startsWith('/') || name.includes('\\') || DRIVE_LETTER.test(name) || CONTROL_CHAR.test(name)) {
+  if (name.startsWith('/') || name.includes('\\') || DRIVE_LETTER.test(name) || hasControlChar(name)) {
     return true
   }
   for (const segment of name.split('/')) {

@@ -22,6 +22,9 @@ import {
   type AutoRedeemPlan,
   type PendingOrderLike,
   type RedeemAttemptOutcome,
+  type RedeemInput,
+  type RedeemOutcome,
+  type WalletResult,
 } from '../../../../../src/features/wallet/index.js'
 import type { ConsumeCommercialGateway } from '../../../../../src/infrastructure/providers/consumeCommercialGateway.js'
 import type { WalletEvent, WalletOrderLike, WalletState } from './walletViewModel.js'
@@ -35,7 +38,8 @@ export type PendingOrderInput = PendingOrderLike
 export type RedeemOutcomeInput = RedeemAttemptOutcome
 
 export type WalletFactsSnapshot = {
-  readonly balanceYuan: number
+  /** 余额（元）。`null` = 没读到（服务端与缓存都没给）—— 与「余额为 0」是两件事 */
+  readonly balanceYuan: number | null
   readonly balanceUpdatedAtMs: number | null
   readonly cardRaw: string | null
   readonly alreadyRedeemedOrderIds: readonly string[]
@@ -53,6 +57,15 @@ export type PayReturnServerOutcome = {
 export interface WalletRuntimeDeps {
   /** 加载钱包首屏事实：余额 + 本地待兑卡密 + 已兑订单号集合 + 订单列表 + 最新一笔待兑订单 */
   readonly loadWalletFacts?: () => Promise<WalletFactsSnapshot>
+  /**
+   * 卡密来源（**自动兑现的唯一合法卡密出处**）。
+   *
+   * 订单形状（`PendingOrderLike` / `WalletOrderLike` / 订单域 `OrderSnapshot`）里
+   * **没有**卡密字段，只有一个订单号；把 `orderId` 当 `cardNo` 送出去就是把单号当卡密。
+   * 因此自动兑现必须从本端口取卡密；端口没接 = 卡密未知 = 如实不自动兑现
+   * （`RedeemAttemptOutcome` 的 `failed` / `reason: 'card-missing'`）。
+   */
+  readonly readCardRaw?: () => Promise<string | null> | string | null
   /** 对接 `ConsumeCommercialGateway.redeem` + 刷余额 */
   readonly executeAutoRedeem?: (order: PendingOrderInput) => Promise<RedeemOutcomeInput>
   /** 对接网页支付回跳后的第一步服务端订单查询（`queryOrderStatus`）+ 余额刷新 */
@@ -65,8 +78,46 @@ export interface WalletRuntimeDeps {
 export interface WalletContainerLike {
   readonly walletRuntime?: WalletRuntimeDeps | null
   readonly features?: {
-    readonly wallet?: unknown
-    readonly purchases?: unknown
+    readonly wallet?: {
+      readonly service?: {
+        // 真实契约来自 `src/features/wallet/types.ts` 的 `BalanceProjection`：
+        // `points: number | null` / `authoritative` / `asOfMs: number | null`。
+        // 以前这里按 `displayPoints` / `fetchedAtMs` 鸭子类型声明，运行时恒为 undefined
+        // → 钱包页余额永远是 0。字段名必须与领域类型一致。
+        getBalance?: (options?: { force?: boolean }) => Promise<{
+          readonly ok: boolean
+          readonly value?: {
+            readonly points: number | null
+            readonly authoritative?: boolean
+            readonly asOfMs: number | null
+          }
+        }>
+        restoreFromCache?: () => Promise<{
+          readonly ok: boolean
+          readonly value?: {
+            readonly points: number | null
+            readonly authoritative?: boolean
+            readonly asOfMs: number | null
+          }
+        }>
+        /**
+         * 手输卡密兑换。真实契约就是领域 `WalletService.redeem`
+         * （`src/features/wallet/service.ts`）：`RedeemInput = { cardNo, requestId }`，
+         * `cardNo` 是**卡密**、不是订单号；`requestId` 缺了服务层会以
+         * `missingIdempotencyKey` 失败关闭。类型直接引用领域类型，不在这里另抄一份。
+         */
+        redeem?: (input: RedeemInput) => Promise<WalletResult<RedeemOutcome>>
+      }
+    }
+    readonly purchases?: {
+      readonly service?: {
+        orders?: () => readonly WalletOrderInput[]
+        reconcile?: (orderId: string) => Promise<{
+          readonly ok: boolean
+          readonly value?: { readonly order: WalletOrderInput }
+        }>
+      }
+    }
   }
 }
 
@@ -100,9 +151,135 @@ export const createWalletRuntimeDeps = (
   overrides: WalletRuntimeDeps = {},
 ): WalletRuntimeDeps => {
   const fromContainer: WalletRuntimeDeps = container?.walletRuntime ?? {}
+  const walletService = container?.features?.wallet?.service
+  const purchasesService = container?.features?.purchases?.service
+
+  const getBalanceFn = walletService?.getBalance
+
+  /** 卡密端口：override 优先，其次容器装配的 `walletRuntime.readCardRaw` */
+  const readCardRawFn = overrides.readCardRaw ?? fromContainer.readCardRaw
+  /** 读卡密并给出「干净的卡密或 null」；端口缺失 / 抛错 / 空串一律 null（不猜、不编） */
+  const readCardNo = async (): Promise<string | null> => {
+    if (typeof readCardRawFn !== 'function') {
+      return null
+    }
+    try {
+      const raw = await readCardRawFn()
+      return typeof raw === 'string' && raw.trim() !== '' ? raw.trim() : null
+    } catch {
+      return null
+    }
+  }
+
+  const autoLoadWalletFacts: (() => Promise<WalletFactsSnapshot>) | undefined =
+    overrides.loadWalletFacts ??
+    fromContainer.loadWalletFacts ??
+    (typeof getBalanceFn === 'function'
+      ? async () => {
+          // 「读不到」不是「0」：两处都读不到时保持 null，界面据此显示 `—`
+          let balanceYuan: number | null = null
+          let balanceUpdatedAtMs: number | null = null
+          const live = await getBalanceFn.call(walletService, { force: true })
+          if (live.ok && live.value !== undefined && live.value.points !== null) {
+            balanceYuan = live.value.points
+            balanceUpdatedAtMs = live.value.asOfMs
+          } else if (typeof walletService?.restoreFromCache === 'function') {
+            const cached = await walletService.restoreFromCache()
+            if (cached.ok && cached.value !== undefined && cached.value.points !== null) {
+              balanceYuan = cached.value.points
+              balanceUpdatedAtMs = cached.value.asOfMs
+            }
+          }
+          const orders = typeof purchasesService?.orders === 'function' ? purchasesService.orders() : []
+          const latestPending =
+            orders.find((o) => o.status === 'paid') ?? null
+          // 卡密与自动兑现同源（`readCardRaw`）：没有就如实 null，`planAutoRedeem` 因此给
+          // `go-manual/card-missing`，而不是拿订单号硬凑一个「卡密」
+          const cardRaw = await readCardNo()
+          return {
+            balanceYuan,
+            balanceUpdatedAtMs,
+            cardRaw,
+            alreadyRedeemedOrderIds: [],
+            orders,
+            latestPendingOrder:
+              latestPending === null
+                ? null
+                : {
+                    orderId: latestPending.orderId,
+                    status: latestPending.status,
+                    amountYuan: latestPending.amountYuan,
+                  },
+          }
+        }
+      : undefined)
+
+  const redeemServiceFn = walletService?.redeem
+  const autoExecuteAutoRedeem: ((order: PendingOrderInput) => Promise<RedeemOutcomeInput>) | undefined =
+    overrides.executeAutoRedeem ??
+    fromContainer.executeAutoRedeem ??
+    (typeof redeemServiceFn === 'function'
+      ? async (order) => {
+          // 订单形状里**没有**卡密字段（`PendingOrderLike` 只有 orderId / status / amountYuan）。
+          // 这里曾经写 `cardNo: order.orderId.trim()` —— 把订单号当卡密送到 `/api/v1/redeem`，
+          // 服务端必然拒收，且日志里还会出现「卡密 = 单号」这种假证据。
+          // 现在：卡密只来自 `readCardRaw`；拿不到就如实回「无法自动兑现」，由用户走「去兑换」。
+          const cardNo = await readCardNo()
+          if (cardNo === null) {
+            return { kind: 'failed', reason: 'card-missing' }
+          }
+          const requestId = redeemRequestIdOf(order.orderId.trim())
+          // 只走领域服务（`RedeemInput` 幂等键校验、错误分类都在那边）。
+          // 原先这里还有一条 `ports.features.wallet.gateway.redeem` 的鸭子分支：生产装配里
+          // 从没有这个字段（零生产来源），已删除，免得读代码的人以为有第二条兑换通道。
+          const res = await redeemServiceFn.call(walletService, { cardNo, requestId })
+          if (!res.ok) {
+            return { kind: 'failed', reason: res.error.kind }
+          }
+          if (res.value.pending) {
+            return { kind: 'processing' }
+          }
+          await walletService?.getBalance?.({ force: true })
+          return { kind: 'credited', points: res.value.points || Math.round(order.amountYuan * 100) }
+        }
+      : undefined)
+
+  const reconcileFn = purchasesService?.reconcile
+  const autoExecutePayReturn: ((orderId: string) => Promise<PayReturnServerOutcome>) | undefined =
+    overrides.executePayReturn ??
+    fromContainer.executePayReturn ??
+    (typeof reconcileFn === 'function'
+      ? async (orderId) => {
+          const rec = await reconcileFn.call(purchasesService, orderId)
+          if (!rec.ok || rec.value === undefined) {
+            return { status: 'failed' }
+          }
+          const order = rec.value.order
+          const status =
+            order.status === 'fulfilled'
+              ? 'settled'
+              : order.status === 'paid'
+                ? 'paid'
+                : order.status === 'failed' || order.status === 'cancelled' || order.status === 'refunded'
+                  ? 'failed'
+                  : 'pending'
+          return {
+            status,
+            order: {
+              orderId: order.orderId,
+              status: order.status,
+              amountYuan: order.amountYuan,
+            },
+          }
+        }
+      : undefined)
+
   return {
     ...fromContainer,
     ...overrides,
+    ...(autoLoadWalletFacts === undefined ? {} : { loadWalletFacts: autoLoadWalletFacts }),
+    ...(autoExecuteAutoRedeem === undefined ? {} : { executeAutoRedeem: autoExecuteAutoRedeem }),
+    ...(autoExecutePayReturn === undefined ? {} : { executePayReturn: autoExecutePayReturn }),
   }
 }
 
@@ -141,7 +318,8 @@ export const createGatewayAutoRedeem = (input: {
 // ───────────────────────────── 控制器函数 ─────────────────────────────
 
 const EMPTY_FACTS: WalletFactsSnapshot = {
-  balanceYuan: 0,
+  // 空事实 = 什么都没读到：余额是 null（显示 `—`），不是 0（显示 `¥0.0`）
+  balanceYuan: null,
   balanceUpdatedAtMs: null,
   cardRaw: null,
   alreadyRedeemedOrderIds: [],
@@ -209,7 +387,8 @@ export const runWalletStartup = async (
     latestPendingOrder: facts.latestPendingOrder,
   })
 
-  if (plan.kind !== 'redeem' || !isRedeemWired(deps) || facts.latestPendingOrder === null) {
+  const execRedeem = deps.executeAutoRedeem
+  if (plan.kind !== 'redeem' || !isRedeemWired(deps) || typeof execRedeem !== 'function' || facts.latestPendingOrder === null) {
     return {
       loaded,
       plan,
@@ -218,7 +397,7 @@ export const runWalletStartup = async (
     }
   }
 
-  const outcome = await safeExecuteAutoRedeem(deps.executeAutoRedeem!, facts.latestPendingOrder)
+  const outcome = await safeExecuteAutoRedeem(execRedeem, facts.latestPendingOrder)
   dispatch({
     type: 'redeem-outcome',
     outcome,
@@ -363,8 +542,9 @@ export const runWalletPayReturn = async (
       latestPendingOrder: normalizedOrder,
     })
 
-    if (redeemPlan.kind === 'redeem' && isRedeemWired(deps)) {
-      const outcome = await safeExecuteAutoRedeem(deps.executeAutoRedeem!, normalizedOrder)
+    const execRedeem = deps.executeAutoRedeem
+    if (redeemPlan.kind === 'redeem' && isRedeemWired(deps) && typeof execRedeem === 'function') {
+      const outcome = await safeExecuteAutoRedeem(execRedeem, normalizedOrder)
       dispatch({
         type: 'redeem-outcome',
         outcome,

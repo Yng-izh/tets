@@ -459,7 +459,7 @@ test('§4 路由接线：app/(main)/settings.tsx 与 app/(main)/data-protection.
   )
 
   const protectionRouteSource = readFileSync(
-    path.join(ROOT, 'apps/mobile/app/(main)/data-protection.tsx'),
+    path.join(ROOT, 'apps/mobile/app/(screen)/data-protection.tsx'),
     'utf8',
   )
   assert.ok(

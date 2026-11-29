@@ -229,7 +229,7 @@ export interface RestoreFlowRuntimeInput {
   /**
    * 注入的恢复写回回调（W15-05 核心闭环）：把从备份集读回的会话与附件真正写回目标存储。
    */
-  readonly writeBackRestoredData?: (payload: RestoredPayload) => Promise<WriteBackReceipt | void> | WriteBackReceipt | void
+  readonly writeBackRestoredData?: (payload: RestoredPayload) => Promise<WriteBackReceipt | undefined | null> | WriteBackReceipt | undefined | null | Promise<unknown> | unknown
   /**
    * 可选：直接对接会话仓储 `saveSession`（若未传 `writeBackRestoredData` 或与之配合使用）。
    */
@@ -392,10 +392,14 @@ export const executeRestoreFlow = async (input: RestoreFlowRuntimeInput): Promis
       attachments: readBack.attachments,
     }
 
-    let receipt: WriteBackReceipt | void = undefined
+    let receipt: WriteBackReceipt | undefined = undefined
     try {
       if (input.writeBackRestoredData) {
-        receipt = await input.writeBackRestoredData(payload)
+        const rawReceipt = await input.writeBackRestoredData(payload)
+        receipt =
+          typeof rawReceipt === 'object' && rawReceipt !== null
+            ? (rawReceipt as WriteBackReceipt)
+            : undefined
       }
       if (input.sessionStore) {
         for (const doc of payload.documents) {

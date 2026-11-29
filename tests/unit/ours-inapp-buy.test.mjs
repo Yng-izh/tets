@@ -188,7 +188,7 @@ console.log('\n[B] 传输层：JSON 接口走 CapacitorHttp，不跟随重定向
   cap().httpReply = () => ({ status: 200, data: JSON.stringify({ ok: true, url: PAY_URL }), headers: {} })
   const result = await transport.httpTransport({
     method: 'GET',
-    url: 'https://apia.ecsafe.cn/api/pay-link',
+    url: 'https://api.nekoai.com.cn/api/pay-link',
     headers: { Accept: 'application/json' },
     timeoutMs: 10000,
     followRedirects: false,
@@ -202,7 +202,7 @@ console.log('\n[B] 传输层：JSON 接口走 CapacitorHttp，不跟随重定向
   cap().httpReply = () => ({ status: 302, data: '', headers: { Location: 'https://pay.example.com/x' } })
   const redirected = await transport.httpTransport({
     method: 'GET',
-    url: 'https://apia.ecsafe.cn/api/pay-link',
+    url: 'https://api.nekoai.com.cn/api/pay-link',
     headers: { Accept: 'application/json' },
     timeoutMs: 10000,
     followRedirects: false,
@@ -307,7 +307,7 @@ console.log('\n[D] 停用建单链路：src 里没有任何路径还会打 /api/
     '/api/pay-link 只在 api.ts 里拼（界面拿到的是现取的地址，不自己拼 URL）'
   )
   eq(
-    sources.filter((item) => item.code.includes('apia.ecsafe.cn')).map((item) => item.file).filter((file) => file.startsWith('components/')),
+    sources.filter((item) => item.code.includes('api.nekoai.com.cn')).map((item) => item.file).filter((file) => file.startsWith('components/')),
     [],
     '组件里没有写死服务端地址（一律走 services 层）'
   )

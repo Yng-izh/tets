@@ -1,6 +1,6 @@
 // Issue #189「支付记录：订单 / 卡密全程时间线」的响应 fixture —— 只有一处定义，单测与截图共用。
 //
-// 形状按 https://apia.ecsafe.cn 的契约（issue #189 里记录的字段），时间一律**秒**（与 /api/orders 一致）。
+// 形状按 https://api.nekoai.com.cn 的契约（issue #189 里记录的字段），时间一律**秒**（与 /api/orders 一致）。
 // 2026-11-19 本机实测的错误形状（无凭据，只能实测错误分支）：
 //   GET /api/trail（无 / 假 Key）           → 401 {"code":"UNAUTHORIZED","message":"需要 Bearer API Key"/"API Key 无效"}
 //   GET /api/order/trail（缺 out_trade_no） → 400 {"code":"BAD_INPUT","message":"缺少 out_trade_no"}

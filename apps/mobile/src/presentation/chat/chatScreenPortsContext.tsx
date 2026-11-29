@@ -15,6 +15,10 @@ import type { ReactNode } from 'react'
 import { createContext, useContext } from 'react'
 
 import type { ChatScreenPorts } from './chatScreenCore.js'
+import type { ChatScreenPortsExtras } from './chatScreenWiring.js'
+
+/** 生产端口（`createChatScreenPorts`）带的附加能力；测试里手搓的端口可能没有，所以全部可选。 */
+export type ChatScreenPortsWithExtras = ChatScreenPorts & Partial<ChatScreenPortsExtras>
 
 /** undefined = 没有 Provider；null = Provider 显式声明「本机装配未完成」。两者对界面等价。 */
 const ChatScreenPortsContext = createContext<ChatScreenPorts | null | undefined>(undefined)

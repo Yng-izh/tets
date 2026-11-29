@@ -8,8 +8,8 @@ import type { ReactNode } from 'react'
 import { useMemo } from 'react'
 
 import { useShellRuntime } from '../../src/shell/providers.js'
+import { useScreenInsets } from '../../src/shell/screenInsets.js'
 import { RegisterScreen } from '../../src/presentation/accounts/RegisterScreen.js'
-import { ZERO_INSETS } from '../../src/presentation/accounts/insets.js'
 import { createAuthTranslator } from '../../src/presentation/accounts/authI18n.js'
 import { useRegisterController, type AuthNavigation } from '../../src/presentation/accounts/authScreenControllers.js'
 import { useAccountScreenDeps, type AccountsContainerLike } from '../../src/presentation/accounts/accountsRuntime.js'
@@ -20,9 +20,12 @@ export default function RegisterRoute(): ReactNode {
   const deps = useAccountScreenDeps(container)
   const router = useRouter()
   const t = useMemo(() => createAuthTranslator('zh'), [])
+  /** 状态栏 / 导航条让位：全站唯一入口见 `src/shell/screenInsets.ts`（缺省 0 会让标题压进状态栏） */
+  const insets = useScreenInsets()
   const nav: AuthNavigation = useMemo(
     () => ({
-      onSignedIn: () => router.replace('/profile'),
+      // 与登录页同一落点（见 login.tsx 文件头）：旧版没有独立账号页，成功后回「账户与消费」。
+      onSignedIn: () => router.dismissTo('/settings/account'),
       onToRegister: () => router.push('/register'),
       onToLogin: () => router.replace('/login'),
       onForgotPassword: () => router.push('/forgot-password'),
@@ -37,5 +40,5 @@ export default function RegisterRoute(): ReactNode {
     [router],
   )
   const controller = useRegisterController(deps, nav)
-  return <RegisterScreen view={controller.view} t={t} insets={ZERO_INSETS} {...controller.handlers} />
+  return <RegisterScreen view={controller.view} t={t} insets={insets} {...controller.handlers} />
 }

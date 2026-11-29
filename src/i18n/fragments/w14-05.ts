@@ -25,6 +25,14 @@ export const w14_05_zh = Object.freeze({
   'settings.badge.unsupported': '本版不支持',
   'settings.badge.wiredHint': '该区块已接到真实实现，改动立即生效',
   'settings.badge.unsupportedHint': '该区块本版不提供，原因写在下面',
+  /*
+   * T8（新增 key，必要）：`(main)` 分组的整屏页补了返回入口，返回键需要一个读屏标签。
+   * 旧版这四页（设置 / 钱包 / 模型 / 数据保护）都是可点遮罩关闭的弹层，迁移成整屏路由后
+   * 没有返回入口；主词典里没有「返回上一页 / 返回聊天」这类通用 key，而本次写域只含
+   * `src/i18n/fragments/*`，所以放在这里。前缀沿用本片段约定的 `settings.`（片段用例要求
+   * 键名只用 `settings.` / `protection.` 前缀，见 tests/unit/w14-05-settings-vm.test.mjs）。
+   */
+  'settings.action.backToChat': '返回聊天',
   'settings.action.openProtection': '打开数据保护',
   'settings.action.openStorage': '查看存储与迁移状态',
   'settings.action.resetPreferences': '恢复默认设置（重置本机偏好）',
@@ -173,6 +181,7 @@ export const w14_05_zh = Object.freeze({
   'protection.restore.safetyBackup.skippedEmpty': '本机库是空的，没有数据可备份：直接恢复，不因「先备份」把恢复卡死。',
   'protection.restore.safetyBackup.skippedUnreadable': '本机库打不开（丢失或未初始化），没有数据可备份：直接恢复。',
   'protection.restore.confirm': '开始恢复',
+  'protection.restore.running': '正在恢复…',
   'protection.restore.cancel': '取消',
   'protection.restore.result.success': '恢复成功：{sessions} 个会话 / {files} 个对象已回到所选恢复点。',
   'protection.restore.result.partial': '部分成功：{sessions} 个会话已恢复，{missing} 个对象缺失。',
@@ -208,6 +217,8 @@ export const w14_05_en = Object.freeze({
   'settings.badge.unsupported': 'Not in this build',
   'settings.badge.wiredHint': 'This block is connected to a real implementation; changes apply immediately',
   'settings.badge.unsupportedHint': 'This block is not provided in this build; the reason is shown below',
+  // T8：返回入口的读屏标签（中文见上，两语必须同键集）
+  'settings.action.backToChat': 'Back to chat',
   'settings.action.openProtection': 'Open data protection',
   'settings.action.openStorage': 'View storage & migration status',
   'settings.action.resetPreferences': 'Restore defaults (reset local preferences)',
@@ -361,6 +372,7 @@ export const w14_05_en = Object.freeze({
   'protection.restore.safetyBackup.skippedUnreadable':
     'The local store cannot be opened (lost or uninitialised), so there is nothing to back up: the restore proceeds.',
   'protection.restore.confirm': 'Start restore',
+  'protection.restore.running': 'Restoring…',
   'protection.restore.cancel': 'Cancel',
   'protection.restore.result.success': 'Restore succeeded: {sessions} sessions / {files} objects are back at the chosen point.',
   'protection.restore.result.partial': 'Partly succeeded: {sessions} sessions restored, {missing} objects missing.',

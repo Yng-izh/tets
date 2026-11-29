@@ -1,4 +1,4 @@
-import { applyEvent as applyEventImpl } from '../../../services/chat/reply.js'
+import { applyEvent as applyEventImpl } from '../../../services/chat/pure/reply.js'
 import type { MessageStreamEvent } from '../../../services/contracts/api.js'
 import type { AssistantMessage } from '../../../services/contracts/chat.js'
 import type { MessageClock } from '../ports/clock.js'

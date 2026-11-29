@@ -59,6 +59,13 @@ export const formatYuan = (amountYuan: number): string => {
 /** 带币种符号的金额：`¥1,234.6`（到账提示里用的就是它） */
 export const formatYuanWithSymbol = (amountYuan: number): string => `${CURRENCY_SYMBOL}${formatYuan(amountYuan)}`
 
+/**
+ * 「读不到」的唯一可显示形态：破折号，**不带**货币符号。
+ *
+ * `¥0.0` 的含义是「余额确实是零」，`—` 的含义是「没读到」——混用会让用户以为账户被清零。
+ */
+export const UNKNOWN_AMOUNT_TEXT = '—'
+
 // ───────────────────────────── 卡密 ─────────────────────────────
 
 /**
@@ -109,6 +116,38 @@ export const orderStatusKeyOf = (status: string): OrderStatusKey => {
   }
 }
 
+/**
+ * 状态标签的语气（四档，取值与旧版同一组 token —— 见
+ * `src/components/consume/AccountConsume.module.css`）：
+ *   · `neutral` → `.chip:155`（底 interactive-bg-hover / 字 label-secondary）
+ *   · `ok`      → `.chipUsed:165` / `.feedbackOk:232`（green-100 / green-900）
+ *   · `warn`    → `.feedbackWarn:237`（amber-100 / amber-900）
+ *   · `danger`  → `.feedbackError:242`（interactive-bg-hover-danger / state-error-primary）
+ * 这里只给「哪一档」，颜色仍在渲染层从 tokens 取 —— 数据层不认识颜色。
+ */
+export type OrderStatusTone = 'neutral' | 'ok' | 'warn' | 'danger'
+
+/**
+ * 服务端状态 → 标签语气。**认不出的状态一律 neutral**（不猜成功）：只有 `fulfilled`
+ * 才是「已到账」那一档绿；`expired` 是黄（过期不等于失败，也不等于成功）；`failed` 才是红。
+ */
+export const orderStatusToneOf = (statusKey: OrderStatusKey): OrderStatusTone => {
+  switch (statusKey) {
+    case 'wallet.orderStatusFulfilled':
+      return 'ok'
+    case 'wallet.orderStatusExpired':
+      return 'warn'
+    case 'wallet.orderStatusFailed':
+      return 'danger'
+    case 'wallet.orderStatusPaid':
+    case 'wallet.orderStatusCreated':
+    case 'wallet.orderStatusPaying':
+    case 'wallet.orderStatusUnknown':
+    default:
+      return 'neutral'
+  }
+}
+
 export type OrderRowView = {
   readonly orderId: string
   readonly amountText: string
@@ -117,6 +156,8 @@ export type OrderRowView = {
   /** 已兑现（本地去重集合里有它，或服务端已是 fulfilled）→ 列表上给「已到账」 */
   readonly redeemed: boolean
   readonly badgeKey: 'wallet.orderRedeemed' | null
+  /** 状态标签的语气（渲染层据此选 `.chip` / `.chipUsed` / 黄 / 红四档配色） */
+  readonly tone: OrderStatusTone
 }
 
 export type OrderRowOptions = {
@@ -128,13 +169,15 @@ export type OrderRowOptions = {
 
 export const orderRowOf = (order: WalletOrderLike, options: OrderRowOptions): OrderRowView => {
   const redeemed = order.status === 'fulfilled' || options.alreadyRedeemedOrderIds.includes(order.orderId)
+  const statusKey = orderStatusKeyOf(order.status)
   return {
     orderId: order.orderId,
     amountText: formatYuanWithSymbol(order.amountYuan),
-    statusKey: orderStatusKeyOf(order.status),
+    statusKey,
     timeText: options.formatTimestamp(order.createdAtMs),
     redeemed,
     badgeKey: redeemed ? 'wallet.orderRedeemed' : null,
+    tone: orderStatusToneOf(statusKey),
   }
 }
 
@@ -237,7 +280,11 @@ export const redeemUiOfSettlement = (
 // ───────────────────────────── 状态 / 事件 ─────────────────────────────
 
 export type WalletState = {
-  readonly balanceYuan: number
+  /**
+   * 余额（元）。`null` = **读不到**（服务端与缓存都没给），跟「余额为 0」不是一回事：
+   * 读不到显示 `—`，0 才是 `¥0.0`。
+   */
+  readonly balanceYuan: number | null
   readonly balanceUpdatedAtMs: number | null
   readonly orders: readonly WalletOrderLike[]
   /** 只有遮罩形态（`****3456`）；原文在 `loaded` 事件里当场丢弃 */
@@ -254,7 +301,8 @@ export type WalletEvent =
   /** 打开钱包 / 拉到数据：余额 + 订单 + 卡密（原文进来即遮罩） */
   | {
       readonly type: 'loaded'
-      readonly balanceYuan: number
+      /** `null` = 余额读不到（不是 0） */
+      readonly balanceYuan: number | null
       readonly balanceUpdatedAtMs: number | null
       readonly cardRaw: string | null
       readonly alreadyRedeemedOrderIds: readonly string[]
@@ -270,7 +318,8 @@ export type WalletEvent =
   | { readonly type: 'dismiss-toast' }
 
 export const createWalletState = (overrides: Partial<WalletState> = {}): WalletState => ({
-  balanceYuan: 0,
+  // 初始态什么都没读到 → null（渲染 `—`），绝不用 0 冒充一个「余额为零」的结论
+  balanceYuan: null,
   balanceUpdatedAtMs: null,
   orders: [],
   cardMasked: null,
@@ -338,7 +387,8 @@ export const reduceWallet = (state: WalletState, event: WalletEvent): WalletStat
           redeem: mapped.redeem,
           toast: mapped.toast,
           alreadyRedeemedOrderIds: settlement.alreadyRedeemedOrderIds,
-          balanceYuan: state.balanceYuan + settlement.creditedYuan,
+          // 余额未知时不拿「0 + 到账额」编一个数：仍保持 null，等下一次 `loaded` 读服务端
+          balanceYuan: state.balanceYuan === null ? null : state.balanceYuan + settlement.creditedYuan,
           pendingRedeem: null,
         }
       }
@@ -360,7 +410,7 @@ export const reduceWallet = (state: WalletState, event: WalletEvent): WalletStat
 // ───────────────────────────── 视图 ─────────────────────────────
 
 export type BalanceCardView = {
-  /** `¥1,234.6`（元、一位小数、千分位） */
+  /** `¥1,234.6`（元、一位小数、千分位）；余额读不到时是 `—`（不带货币符号） */
   readonly amountText: string
   readonly unitKey: 'wallet.unitYuan'
   readonly rechargeKey: 'wallet.recharge'
@@ -368,10 +418,64 @@ export type BalanceCardView = {
 }
 
 export const balanceCardOf = (state: WalletState): BalanceCardView => ({
-  amountText: formatYuanWithSymbol(state.balanceYuan),
+  // 读不到 ≠ 0：`null` 渲染破折号，只有真的 0 才显示 `¥0.0`
+  amountText: state.balanceYuan === null ? UNKNOWN_AMOUNT_TEXT : formatYuanWithSymbol(state.balanceYuan),
   unitKey: 'wallet.unitYuan',
   rechargeKey: 'wallet.recharge',
   transactionsKey: 'wallet.transactions',
+})
+
+// ───────────────────────── 套餐 / 邀请（本版无端口 → 只给空态） ─────────────────────────
+
+/**
+ * 套餐卡片（旧版 `.plan:265` 的一格：名称 + 副标题 + 一个购买按钮）。
+ *
+ * **本版没有套餐端口**（`WalletService` 只回余额与订单），所以 `walletPlansOf()` 返回的
+ * `rows` 恒为空数组 —— 界面落 `.empty:925` 空态，**不编价格、不编折扣**。
+ * 类型先立在这里：等端口接上，只要把 `rows` 填满，渲染层一行都不用改。
+ */
+export type WalletPlanRowView = {
+  readonly id: string
+  readonly nameText: string
+  /** 副标题（旧版 `.planMeta:291`：12/18 等宽数字） */
+  readonly priceText: string
+  readonly actionLabel: string
+}
+
+export type WalletPlansView = {
+  /** 空列表 = 没有套餐（不编数字） */
+  readonly rows: readonly WalletPlanRowView[]
+  readonly titleKey: 'oursPayTitle'
+  /** 空态主文案（旧版 `.emptyMain:934`） */
+  readonly emptyKey: 'oursPayEmpty'
+  /** 空态下的说明（旧版 `.hint:298`） */
+  readonly hintKey: 'oursPayHint'
+}
+
+/** 套餐区块：端口未接，恒为空态；文案键全部取自既有 i18n（不新增词条） */
+export const walletPlansOf = (): WalletPlansView => ({
+  rows: [],
+  titleKey: 'oursPayTitle',
+  emptyKey: 'oursPayEmpty',
+  hintKey: 'oursPayHint',
+})
+
+/**
+ * 邀请返利区块。旧版该区块的主体是「我的邀请码 + 已邀请人数 + 填码绑定」，
+ * 这三样都要服务端口（`invite/*`）才有值；本屏没有那个端口，所以只给空态：
+ * 既不给假邀请码，也不给 0/0 这种看起来像真数据的计数。
+ */
+export type WalletInviteView = {
+  readonly titleKey: 'oursInviteTitle'
+  /** 空态文案：旧版就是「先领取凭据，再显示你的邀请码」（`oursInviteNeedsClaim`） */
+  readonly emptyKey: 'oursInviteNeedsClaim'
+  readonly actionKey: 'oursInviteAction'
+}
+
+export const walletInviteOf = (): WalletInviteView => ({
+  titleKey: 'oursInviteTitle',
+  emptyKey: 'oursInviteNeedsClaim',
+  actionKey: 'oursInviteAction',
 })
 
 export type WalletScreenView = {
@@ -382,6 +486,10 @@ export type WalletScreenView = {
   /** 卡密只有这一种形态；null = 本地没有可用卡密 */
   readonly cardText: string | null
   readonly emptyKey: 'wallet.empty' | null
+  /** 套餐网格（本版无端口 → 恒为空态） */
+  readonly plans: WalletPlansView
+  /** 邀请返利（本版无端口 → 恒为空态） */
+  readonly invite: WalletInviteView
 }
 
 export const walletScreenView = (
@@ -399,6 +507,8 @@ export const walletScreenView = (
     orders: state.orders.map((order) => orderRowOf(order, options)),
     cardText: state.cardMasked,
     emptyKey: state.orders.length === 0 ? 'wallet.empty' : null,
+    plans: walletPlansOf(),
+    invite: walletInviteOf(),
   }
 }
 

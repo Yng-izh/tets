@@ -14,9 +14,10 @@
  * 1. **一律不记录敏感值。** 本文件没有 console、没有 `throw new Error(e.message)`：
  *    KV 层报错时抛出去的是**固定文案**，绝不把 token / 请求体拼进错误对象。
  *    外部能拿到的诊断信息只有 `redactSession()` 产出的「有没有 token、什么时候过期」。
- * 2. **两个独立命名空间。** `session:<accountId>` 只放 token 槽 + 身份，`modelkey:<accountId>`
+ * 2. **两个独立命名空间。** `session.<accountId>` 只放 token 槽 + 身份，`modelkey.<accountId>`
  *    只放用户自己的模型 Key。两者互不覆盖（合成一个槽会让「退出登录顺手清掉用户 API Key」或
- *    「切号后仍用上一个人的 Key 发请求」必然发生其一）。
+ *    「切号后仍用上一个人的 Key 发请求」必然发生其一）。分隔符必须是点号：原生 SecureStore
+ *    端口只接受 `/^[A-Za-z0-9._-]+$/`，冒号会直接抛 TypeError。
  * 3. **索引是显式维护的。** `listAccountIds()` 需要一份索引；SecureStore 没有「列 key」的 API。
  *    索引里只放 accountId（不是凭据），并在 `dropSession` 时同步剔除。索引损坏时的行为是
  *    **返回空列表**（失败关闭：宁可让用户重新登录，也不要凭一份损坏的索引去猜哪个账号存在）。
@@ -43,6 +44,13 @@ export const MAX_SECURE_VALUE_BYTES = 2048
 
 /** accountId 会进 key，所以只允许安全字符（不许出现 `:` 以避免伪造另一个命名空间） */
 const ACCOUNT_ID_PATTERN = /^[A-Za-z0-9._@+-]{1,128}$/
+
+/**
+ * key 名里的 accountId 再清一遍字符（`@` / `+` → `_`）。
+ * 原生 SecureStore 端口强制 key 匹配 `/^[A-Za-z0-9._-]+$/`，含冒号或 `@` 会直接抛 TypeError，
+ * 所以分隔符用**点号**，与 `shell/adapters/accounts.ts` 的 `session.` / `modelkey.` 写法一致。
+ */
+const sanitizeKeySegment = (accountId: string): string => accountId.replace(/[^A-Za-z0-9._-]/g, '_')
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -114,8 +122,8 @@ export interface SecureSessionStore extends SessionStorePort {
 export const createSecureSessionStore = (options: SecureSessionStoreOptions): SecureSessionStore => {
   const { kv } = options
   const prefix = options.keyPrefix ?? DEFAULT_SECURE_KEY_PREFIX
-  const sessionKeyOf = (accountId: string): string => `${prefix}session:${accountId}`
-  const modelKeyOf = (accountId: string): string => `${prefix}modelkey:${accountId}`
+  const sessionKeyOf = (accountId: string): string => `${prefix}session.${sanitizeKeySegment(accountId)}`
+  const modelKeyOf = (accountId: string): string => `${prefix}modelkey.${sanitizeKeySegment(accountId)}`
   const indexKey = `${prefix}index`
 
   const readIndex = async (): Promise<readonly string[]> => {

@@ -10,6 +10,7 @@
     "./theme/useTokens": "./src/theme/useTokens.ts",
     "./components": "./src/components/index.ts",
     "./chat": "./src/chat/index.ts",
+    "./icons": "./src/icons/index.ts",
     "./testIDs": "./src/testIDs.ts"
   },
   "matrixNote": "react / react-native 在这里**只声明下限、不钉版本**（W10-08）：真源是 apps/mobile 的 Expo SDK 依赖矩阵（当前 SDK 58 → react 19.3.0 / react-native 0.88.1）。把版本再钉一遍等于制造第二个真源，升级 SDK 时两边必然对不上。 W11-05 补充：react-native / @shopify/flash-list / react-native-reanimated 这三个包已被 src 真的 import，但它们还没写进 peerDependencies —— 加 peer 会触发 pnpm 的 peer 解析（本轮禁止 install），由 Lead 统一决定。",

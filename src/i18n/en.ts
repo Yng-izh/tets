@@ -20,6 +20,7 @@ export const en = {
   sessionSaveFailed:
     'Chats or attachments have not been saved locally. Retry before closing this page.',
   sessionDeleteFailed: 'Unable to delete this chat. Please try again.',
+  chatNoApiKeyHint: 'Sign in under Settings → Account, or set a key on the Models page, then send again.',
   settings: 'Settings',
   appName: '鲸落',
   deleteSessionModalContentTitle: 'Delete chat?',

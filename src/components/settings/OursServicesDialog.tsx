@@ -77,7 +77,7 @@ import styles from './OursServices.module.css'
  *
  * 两套后端（都在 services/ 里，纯逻辑 + 注入传输，单测覆盖）：
  *  - 邀请 / 额度服务 http://140.210.13.146:60013（明文 HTTP）：设备码、Key、邀请码、剩余积分
- *  - 卡密 / 收款服务 https://apia.ecsafe.cn（HTTPS）：联动小铺收款页地址（`/api/pay-link`）、卡密兑换
+ *  - 卡密 / 收款服务 https://api.nekoai.com.cn（HTTPS）：联动小铺收款页地址（`/api/pay-link`）、卡密兑换
  *
  * 额度口径：**只认邀请服务的 remaining_points**，界面上只显示「N 积分」，不做人民币折算（#75）。
  * /api/balance 只用来判断 Key 是否有效，绝不当余额。

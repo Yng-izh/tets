@@ -72,7 +72,28 @@ export const assembleFeatureContainers = (ports: FeaturePorts) => {
     open: (id: Parameters<typeof openSession>[1]) => openSession({ store: ports.sessions.store }, id),
     rename: (id: Parameters<typeof renameSession>[1], title: Parameters<typeof renameSession>[2]) =>
       renameSession({ store: ports.sessions.store }, id, title),
-    remove: (id: Parameters<typeof deleteSession>[1]) => deleteSession({ store: ports.sessions.store }, id),
+    /**
+     * 删除会话：先清该会话记忆（失败则会话不删，见 `deleteSession`），删成功后再回收附件原件
+     * （按 `(sessionId, messageId)` 引用计数，别的会话仍在用的原件不会被删）。
+     * 附件回收失败不回滚已成功的删除（会话已经没有入口可重试）：原件留在盘上，等下一次回收。
+     */
+    remove: async (id: Parameters<typeof deleteSession>[1]) => {
+      const result = await deleteSession(
+        {
+          store: ports.sessions.store,
+          ...(ports.sessions.memory === undefined ? {} : { memory: ports.sessions.memory }),
+        },
+        id,
+      )
+      if (result.ok) {
+        try {
+          await releaseAttachments(ports.attachments, { kind: 'session', sessionId: id })
+        } catch {
+          // 会话已删除：附件原件留待下一次回收，不把成功的删除报成失败
+        }
+      }
+      return result
+    },
     fork: (input: Parameters<typeof forkSession>[1]) =>
       forkSession({ store: ports.sessions.store, clock: ports.sessions.clock, ids: ports.sessions.ids }, input),
     group: (summaries: Parameters<typeof groupSessions>[0]) =>
@@ -159,14 +180,31 @@ export const assembleFeatureContainers = (ports: FeaturePorts) => {
   }
 
   const announcements = {
-    list: (signal?: Parameters<typeof listAnnouncements>[0]['signal']) =>
-      listAnnouncements({
+    list: async (signal?: Parameters<typeof listAnnouncements>[0]['signal']) => {
+      const result = await listAnnouncements({
         port: ports.announcements.port,
         store: ports.announcements.store,
         ...(signal === undefined ? {} : { signal }),
-      }),
+      })
+      // 常驻诊断（logcat 里 grep `[announce]`）：界面把「降级」和「真的没有公告」都画成「暂无公告」，
+      // 区分只能靠这一行。只写原因与条数，不写公告正文。
+      if (!result.ok) {
+        console.warn(
+          `[announce] list degraded reason=${result.degraded?.reason ?? '-'} detail=${(result.degraded?.detail ?? '').slice(0, 120)}`,
+        )
+      } else if (result.items.length === 0) {
+        console.warn('[announce] list ok but empty (server returned no announcements)')
+      }
+      return result
+    },
     markRead: (id: Parameters<typeof markAnnouncementRead>[0], total: Parameters<typeof markAnnouncementRead>[1]['total']) =>
       markAnnouncementRead(id, { store: ports.announcements.store, total }),
+    /** 读门禁账（冷启动时灌进内存账）；没接持久层 = 空账。 */
+    readGateBook: (): Readonly<Record<string, number>> => ports.announcements.gateBook?.read() ?? {},
+    /** 落门禁账（读满 5 秒那一刻调；只增不减，存储层会与已落盘的账合并）。 */
+    saveGateBook: (book: Readonly<Record<string, number>>): void => {
+      ports.announcements.gateBook?.write(book)
+    },
   }
 
   const updates = {

@@ -10,8 +10,8 @@ import type { ReactNode } from 'react'
 import { useCallback, useMemo } from 'react'
 
 import { useShellRuntime } from '../../src/shell/providers.js'
+import { useScreenInsets } from '../../src/shell/screenInsets.js'
 import { TwoFactorScreen } from '../../src/presentation/accounts/TwoFactorScreen.js'
-import { ZERO_INSETS } from '../../src/presentation/accounts/insets.js'
 import { createAuthTranslator } from '../../src/presentation/accounts/authI18n.js'
 import { useTwoFactorController } from '../../src/presentation/accounts/authScreenControllers.js'
 import { useAccountScreenDeps, type AccountsContainerLike } from '../../src/presentation/accounts/accountsRuntime.js'
@@ -26,12 +26,15 @@ export default function TwoFactorRoute(): ReactNode {
   const params = useLocalSearchParams<{ email?: string; challengeToken?: string; challenge_token?: string }>()
   const router = useRouter()
   const t = useMemo(() => createAuthTranslator('zh'), [])
+  /** 状态栏 / 导航条让位：全站唯一入口见 `src/shell/screenInsets.ts`（缺省 0 会让标题压进状态栏） */
+  const insets = useScreenInsets()
   const email = readParam(params.email)
   const challengeToken = readParam(params.challengeToken) || readParam(params.challenge_token)
   const nav = useMemo(
     () => ({
       onBack: () => router.replace('/login'),
-      onSignedIn: () => router.replace('/profile'),
+      // 与登录页同一落点（见 login.tsx 文件头）；两步验证页是登录页压出来的，一并弹掉。
+      onSignedIn: () => router.dismissTo('/settings/account'),
     }),
     [router],
   )
@@ -43,7 +46,7 @@ export default function TwoFactorRoute(): ReactNode {
     <TwoFactorScreen
       view={controller.view}
       t={t}
-      insets={ZERO_INSETS}
+      insets={insets}
       onCodeChanged={controller.handlers.onCodeChanged}
       onCodeBlur={controller.handlers.onCodeBlur}
       onSubmit={controller.handlers.onSubmit}

@@ -18,6 +18,7 @@ export const zh = {
   sessionLoadFailed: '对话加载失败，请重试',
   sessionSaveFailed: '对话或附件尚未保存到本机，关闭页面可能丢失，请重试',
   sessionDeleteFailed: '删除对话失败，请重试',
+  chatNoApiKeyHint: '请先在 设置→账户 登录，或在 模型 页配置 Key 后再发送',
   settings: '设置',
   appName: '鲸落',
   deleteSessionModalContentTitle: '永久删除对话',

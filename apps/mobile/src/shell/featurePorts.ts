@@ -25,7 +25,12 @@ import type { MemoryDeps } from '../../../../src/features/memory/index.js'
 import type { MessageClock, MessageIdPort, SessionExistencePort } from '../../../../src/features/messages/index.js'
 import type { ModelsDeps } from '../../../../src/features/models/index.js'
 import type { PurchasesDeps } from '../../../../src/features/purchases/index.js'
-import type { SessionClock, SessionIdSource, SessionStorePort } from '../../../../src/features/sessions/index.js'
+import type {
+  SessionClock,
+  SessionIdSource,
+  SessionMemoryPort,
+  SessionStorePort,
+} from '../../../../src/features/sessions/index.js'
 import type { SettingsDeps } from '../../../../src/features/settings/index.js'
 import type { checkForUpdate, openUpdate } from '../../../../src/features/updates/index.js'
 import type { WalletDeps } from '../../../../src/features/wallet/index.js'
@@ -60,6 +65,11 @@ export type FeaturePorts = {
   readonly announcements: {
     readonly port: Parameters<typeof listAnnouncements>[0]['port']
     readonly store: Parameters<typeof markAnnouncementRead>[1]['store']
+    /** 门禁账（强制阅读 5 秒的「已读过」账）的持久读写面；缺省 = 不落盘（仅内存账）。 */
+    readonly gateBook?: {
+      read(): Readonly<Record<string, number>>
+      write(book: Readonly<Record<string, number>>): void
+    }
   }
   /** F03 attachments：附件端口组（文件/解析/上传）+ 引用计数 + 内容哈希。 */
   readonly attachments: Parameters<typeof addAttachment>[0]
@@ -106,6 +116,8 @@ export type FeaturePorts = {
     readonly ids: SessionIdSource
     /** 分组标签：只接受字符串键、返回可直接展示的文字（翻译实现属 Presentation）。 */
     readonly translate: (key: string) => string
+    /** 删除会话时清该会话的记忆（`deleteSession` 的 `memory` 端口）；缺省 = 不清（`cleared:false`，如实）。 */
+    readonly memory?: SessionMemoryPort
     /** 「一天的起点」：缺省按各模块内置的本地日界算。 */
     readonly startOfDay?: (atMs: number) => number
   }

@@ -24,7 +24,10 @@
       "react/jsx-dev-runtime": ["../../apps/mobile/node_modules/@types/react/jsx-dev-runtime.d.ts"],
       "react-native": ["../../apps/mobile/node_modules/react-native/types_generated/index.d.ts"],
       "@shopify/flash-list": ["../../apps/mobile/node_modules/@shopify/flash-list/dist/index.d.ts"],
-      "react-native-reanimated": ["../../apps/mobile/node_modules/react-native-reanimated/lib/typescript/index.d.ts"]
+      "react-native-reanimated": ["../../apps/mobile/node_modules/react-native-reanimated/lib/typescript/index.d.ts"],
+      // 图标集（src/icons）用 react-native-svg 画旧版 SVG。它同样只装在 apps/mobile/node_modules
+      // （15.16.0），从 packages/ui-native/src 往上找 node_modules 走不到 → 必须显式映射。
+      "react-native-svg": ["../../apps/mobile/node_modules/react-native-svg/lib/typescript/index.d.ts"]
     },
     // 零 DOM 的**类型层**防线：RN 里没有 DOM，根 tsconfig 带 DOM lib 会让 `document` /
     // `HTMLElement` 类型检查通过，而真机上那是 ReferenceError。去掉 DOM lib 之后这类代码是

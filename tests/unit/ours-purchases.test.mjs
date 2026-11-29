@@ -389,7 +389,7 @@ test('走真实 transport：Key 只在 Authorization 头，URL 里只有 limit/o
     assert.equal(new URL(url).searchParams.get('status'), 'fulfilled')
     assert.equal(new URL(url).searchParams.get('limit'), '10')
     assert.equal(new URL(url).searchParams.get('offset'), '20')
-    assert.equal(new URL(url).origin, 'https://apia.ecsafe.cn')
+    assert.equal(new URL(url).origin, 'https://api.nekoai.com.cn')
   } finally {
     globalThis.fetch = realFetch
   }

@@ -1,4 +1,4 @@
-import { settleReply as settleReplyImpl, getReplyText } from '../../../services/chat/reply.js'
+import { settleReply as settleReplyImpl, getReplyText } from '../../../services/chat/pure/reply.js'
 import type { AssistantMessage } from '../../../services/contracts/chat.js'
 import type { MessageClock } from '../ports/clock.js'
 

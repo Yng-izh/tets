@@ -262,41 +262,41 @@ test('子项 B-2：parseManifest 对缺省或非法 updateTier 保持向后兼�
 test('子项 C-1：endpointKeyFromUrl 在同域名不同路径网关下按 origin + pathname 前缀最长匹配，不塌缩成 chatBaseUrl', () => {
   const saved = globalThis.__ENDPOINTS__
   try {
-    // 场景 1：三个端点同处 https://apia.ecsafe.cn 网关下的不同子路径
+    // 场景 1：三个端点同处 https://api.nekoai.com.cn 网关下的不同子路径
     globalThis.__ENDPOINTS__ = {
-      chatBaseUrl: 'https://apia.ecsafe.cn/v1/chat',
-      inviteBaseUrl: 'https://apia.ecsafe.cn/v1/invite',
-      feedbackUrl: 'https://apia.ecsafe.cn/v1/feedback',
+      chatBaseUrl: 'https://api.nekoai.com.cn/v1/chat',
+      inviteBaseUrl: 'https://api.nekoai.com.cn/v1/invite',
+      feedbackUrl: 'https://api.nekoai.com.cn/v1/feedback',
     }
 
-    assert.equal(endpointKeyFromUrl('https://apia.ecsafe.cn/v1/chat/completions'), 'chatBaseUrl')
-    assert.equal(endpointKeyFromUrl('https://apia.ecsafe.cn/v1/chat'), 'chatBaseUrl')
-    assert.equal(endpointKeyFromUrl('https://apia.ecsafe.cn/v1/invite/redeem?code=1'), 'inviteBaseUrl')
-    assert.equal(endpointKeyFromUrl('https://apia.ecsafe.cn/v1/invite'), 'inviteBaseUrl')
-    assert.equal(endpointKeyFromUrl('https://apia.ecsafe.cn/v1/feedback?from=app'), 'feedbackUrl')
-    assert.equal(endpointKeyFromUrl('https://apia.ecsafe.cn/v1/feedback/upload'), 'feedbackUrl')
+    assert.equal(endpointKeyFromUrl('https://api.nekoai.com.cn/v1/chat/completions'), 'chatBaseUrl')
+    assert.equal(endpointKeyFromUrl('https://api.nekoai.com.cn/v1/chat'), 'chatBaseUrl')
+    assert.equal(endpointKeyFromUrl('https://api.nekoai.com.cn/v1/invite/redeem?code=1'), 'inviteBaseUrl')
+    assert.equal(endpointKeyFromUrl('https://api.nekoai.com.cn/v1/invite'), 'inviteBaseUrl')
+    assert.equal(endpointKeyFromUrl('https://api.nekoai.com.cn/v1/feedback?from=app'), 'feedbackUrl')
+    assert.equal(endpointKeyFromUrl('https://api.nekoai.com.cn/v1/feedback/upload'), 'feedbackUrl')
 
     // 路径段边界保护：/v1/chat-extra 不能误命中 /v1/chat
     // 当同域名下存在根路径端点时回退到根路径端点；无根路径端点时回退到同 origin 兜底
     globalThis.__ENDPOINTS__ = {
-      chatBaseUrl: 'https://apia.ecsafe.cn',
-      inviteBaseUrl: 'https://apia.ecsafe.cn/api/v1/invite',
-      feedbackUrl: 'https://apia.ecsafe.cn/api/v1/feedback',
+      chatBaseUrl: 'https://api.nekoai.com.cn',
+      inviteBaseUrl: 'https://api.nekoai.com.cn/api/v1/invite',
+      feedbackUrl: 'https://api.nekoai.com.cn/api/v1/feedback',
     }
-    assert.equal(endpointKeyFromUrl('https://apia.ecsafe.cn/v1/messages'), 'chatBaseUrl', '根路径 chatBaseUrl 承接同域名的 /v1/messages')
-    assert.equal(endpointKeyFromUrl('https://apia.ecsafe.cn/api/v1/invite/balance'), 'inviteBaseUrl', '更长前缀优先命中 inviteBaseUrl')
-    assert.equal(endpointKeyFromUrl('https://apia.ecsafe.cn/api/v1/feedback'), 'feedbackUrl', '更长前缀优先命中 feedbackUrl')
-    assert.equal(endpointKeyFromUrl('https://apia.ecsafe.cn/api/v1/feedback-other'), 'chatBaseUrl', '不满足路径段边界时不误判为 feedbackUrl')
+    assert.equal(endpointKeyFromUrl('https://api.nekoai.com.cn/v1/messages'), 'chatBaseUrl', '根路径 chatBaseUrl 承接同域名的 /v1/messages')
+    assert.equal(endpointKeyFromUrl('https://api.nekoai.com.cn/api/v1/invite/balance'), 'inviteBaseUrl', '更长前缀优先命中 inviteBaseUrl')
+    assert.equal(endpointKeyFromUrl('https://api.nekoai.com.cn/api/v1/feedback'), 'feedbackUrl', '更长前缀优先命中 feedbackUrl')
+    assert.equal(endpointKeyFromUrl('https://api.nekoai.com.cn/api/v1/feedback-other'), 'chatBaseUrl', '不满足路径段边界时不误判为 feedbackUrl')
 
     // 场景 2：嵌套前缀最长匹配（/v1 vs /v1/invite）
     globalThis.__ENDPOINTS__ = {
-      chatBaseUrl: 'https://apia.ecsafe.cn/v1',
-      inviteBaseUrl: 'https://apia.ecsafe.cn/v1/invite',
-      feedbackUrl: 'https://apia.ecsafe.cn/v1/invite/feedback',
+      chatBaseUrl: 'https://api.nekoai.com.cn/v1',
+      inviteBaseUrl: 'https://api.nekoai.com.cn/v1/invite',
+      feedbackUrl: 'https://api.nekoai.com.cn/v1/invite/feedback',
     }
-    assert.equal(endpointKeyFromUrl('https://apia.ecsafe.cn/v1/chat/completions'), 'chatBaseUrl')
-    assert.equal(endpointKeyFromUrl('https://apia.ecsafe.cn/v1/invite/orders'), 'inviteBaseUrl')
-    assert.equal(endpointKeyFromUrl('https://apia.ecsafe.cn/v1/invite/feedback/submit'), 'feedbackUrl')
+    assert.equal(endpointKeyFromUrl('https://api.nekoai.com.cn/v1/chat/completions'), 'chatBaseUrl')
+    assert.equal(endpointKeyFromUrl('https://api.nekoai.com.cn/v1/invite/orders'), 'inviteBaseUrl')
+    assert.equal(endpointKeyFromUrl('https://api.nekoai.com.cn/v1/invite/feedback/submit'), 'feedbackUrl')
   } finally {
     globalThis.__ENDPOINTS__ = saved
   }

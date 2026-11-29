@@ -1,24 +1,37 @@
 /**
- * ModelsScreen：三行手风琴（内置服务 / 第三方服务 / DeepSeek 官方服务）+ 子页，只做渲染。
+ * ModelsScreen：服务配置（对照旧版 `src/components/settings/ApiConfigFields.tsx`），只做渲染。
+ *
+ * 旧版的形态是「渠道三选一 + 下面直接展开这一渠道的字段」，不是三行手风琴列表：用户先看到
+ * 「内置服务 / DeepSeek 官方服务 / 第三方服务」三张卡，选中的那张下方就是它的表单。
+ * 这里按同一顺序与同一信息层级还原：服务商卡片 → 展开的字段（地址 / 模型 / Key）→ 底部确认。
  *
  * 三条结构上的保证（不是「渲染了但禁用」）：
- *   1. **内置服务子页没有 Key 区**：`subPage.showKeySection === false` 时渲染的是托管 Key 状态块，
- *      而 `CredentialFields`（唯一包含 Key 输入框的组件）**只在 `showKeySection` 为真时才被挂载** ——
- *      内置服务那一支里它根本不在组件树中。领域层 `managedKeyView().showKeyField` 恒 false，
- *      `accordionReducer` 对 builtin 行强制把 apiKey 置空，两处堵死。
- *   2. **协议不让用户二选一**：本文件没有任何「选择协议」的控件，只显示 `protocol.labelKey` 这一句结论。
- *   3. **对齐四态各有可做的事**：对齐中不可操作、已对齐给尾号 + 重新对齐、失败给原因 + 重试、未登录给登录提示。
+ *   1. **内置服务没有 Key 区**：`subPage.showKeySection === false` 时渲染的是托管 Key 状态块，
+ *      而 `CredentialFields`（唯一包含 Key 输入框的组件）只在 `showKeySection` 为真时才被挂载 ——
+ *      内置服务那一支里它根本不在组件树中；
+ *   2. **协议不让用户二选一**：本文件没有任何「选择协议」的控件，只在服务商卡片下面显示
+ *      `protocol.labelKey` 这一句结论（外加一句次要的「协议自动识别」说明）；
+ *   3. **对齐四态各有可做的事**：对齐中不可操作、已对齐给尾号 + 重新对齐、失败给一行次要红字 + 重试、
+ *      未登录给登录提示。
  *
  * 端口未接线（`alignWired` / `probeWired` 为 false）时，按钮 disabled 并如实显示「未接线」——
- * 绝不伪造「已对齐 / 已探测」的成功态（WP 公约第 4 条）。
+ * 绝不伪造「已对齐 / 已探测」的成功态。
  */
 import type { ReactNode } from 'react'
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
+import { Pressable, ScrollView, StyleSheet, TextInput, View } from 'react-native'
 
 import type { SourceRowId } from '../../../../../src/features/models/index.js'
+import { AppText, pickTokens, testId, useTokens } from '@jingluo/ui-native'
+
 import { MODELS_IDS, modelsRowId } from './modelsTestIds.js'
 import { protocolLabelKeyOf } from './modelsViewModel.js'
 import type { ModelsHint, ModelsScreenView } from './modelsViewModel.js'
+
+/** 静态度量（间距 / 圆角与配色无关，两种外观下相同） */
+const metrics = pickTokens('light')
+
+/** 选中卡片的底色：与设置页同一套（token 里没有「选中底色」这一档） */
+const SELECTED_BG = Object.freeze({ light: '#e8edff', dark: '#1d2440' })
 
 export interface ModelsScreenProps {
   readonly view: ModelsScreenView
@@ -33,6 +46,12 @@ export interface ModelsScreenProps {
   readonly alignWired: boolean
   /** 协议探测通道是否接线 */
   readonly probeWired: boolean
+  /** 点「确认」：落库（来源 + Key）；未提供则退化为只收起表单 */
+  readonly onConfirm?: () => void
+  /** 确认的结果提示（已保存 / 未保存的原因）；null = 没有 */
+  readonly confirmNote?: string | null
+  /** 确认进行中（按钮不可重复点） */
+  readonly confirming?: boolean
 }
 
 /** 轻提示 → 一句话（拼装只在这里，界面其余地方不自己造句） */
@@ -57,6 +76,47 @@ const hintTextOf = (hint: ModelsHint, t: (key: string) => string): string => {
   }
 }
 
+/** 表单输入行：标签 + 输入框（输入框样式走 tokens，脚本靠 `fieldXxx` 这组既有 testID 定位） */
+const Field = (props: {
+  readonly label: string
+  readonly value: string
+  readonly placeholder?: string
+  readonly secure?: boolean
+  readonly testID: string
+  readonly onChangeText: (value: string) => void
+}): ReactNode => {
+  const tokens = useTokens()
+  return (
+    <View style={styles.field}>
+      <AppText variant="caption" tone="secondary">
+        {props.label}
+      </AppText>
+      <TextInput
+        testID={props.testID}
+        value={props.value}
+        placeholder={props.placeholder}
+        placeholderTextColor={tokens.color.textMuted}
+        autoCapitalize="none"
+        secureTextEntry={props.secure === true}
+        accessibilityLabel={props.label}
+        onChangeText={props.onChangeText}
+        style={[
+          styles.input,
+          {
+            minHeight: tokens.control.inputMinHeight,
+            borderRadius: metrics.radius.md,
+            borderColor: tokens.color.border,
+            backgroundColor: tokens.color.bgSunken,
+            color: tokens.color.text,
+            fontSize: tokens.type.body.fontSize,
+            lineHeight: tokens.type.body.lineHeight,
+          },
+        ]}
+      />
+    </View>
+  )
+}
+
 /**
  * 用户自己维护的凭证字段（唯一包含 Key 输入框的组件）。
  * **只有 `showKeySection === true` 的行才会挂载它** —— 内置服务行结构上没有 Key 区。
@@ -70,29 +130,25 @@ const CredentialFields = (props: {
   readonly onEditDraft: ModelsScreenProps['onEditDraft']
 }): ReactNode => (
   <View style={styles.fields}>
-    <Text style={styles.label}>{props.t('models.fieldBaseUrl')}</Text>
-    <TextInput
+    <Field
       testID={MODELS_IDS.fieldBaseUrl}
-      style={styles.input}
+      label={props.t('models.fieldBaseUrl')}
+      placeholder={props.t('settingsBaseUrlPlaceholder')}
       value={props.baseUrl}
-      autoCapitalize="none"
       onChangeText={(value) => props.onEditDraft(props.row, { baseUrl: value })}
     />
-    <Text style={styles.label}>{props.t('models.fieldModel')}</Text>
-    <TextInput
+    <Field
       testID={MODELS_IDS.fieldModel}
-      style={styles.input}
+      label={props.t('models.fieldModel')}
+      placeholder={props.t('settingsModelPlaceholder')}
       value={props.model}
-      autoCapitalize="none"
       onChangeText={(value) => props.onEditDraft(props.row, { model: value })}
     />
-    <Text style={styles.label}>{props.t('models.fieldApiKey')}</Text>
-    <TextInput
+    <Field
       testID={MODELS_IDS.fieldApiKey}
-      style={styles.input}
+      label={props.t('models.fieldApiKey')}
       value={props.apiKey}
-      autoCapitalize="none"
-      secureTextEntry
+      secure
       onChangeText={(value) => props.onEditDraft(props.row, { apiKey: value })}
     />
   </View>
@@ -106,96 +162,186 @@ const ManagedKeyBlock = (props: {
   readonly onRetryAlign: () => void
   readonly onRealign: () => void
 }): ReactNode => {
+  const tokens = useTokens()
   const alignment = props.view.alignment
   const aligning = alignment.status === 'aligning'
   const canAct = !aligning && props.alignWired
   return (
-    <View testID={MODELS_IDS.managedKeyBlock} style={styles.block}>
-      <Text style={styles.blockTitle}>{props.t('models.managedKeyIssuedBy')}</Text>
-      <Text testID={MODELS_IDS.managedKeyStatus} style={styles.status}>
-        {props.t(alignment.statusKey)}
-      </Text>
+    <View testID={MODELS_IDS.managedKeyBlock} style={styles.fields}>
+      {/* 「Key 由服务下发，无需填写」：与旧版一样先说明这一支不需要 Key */}
+      <AppText variant="body" tone="secondary">
+        {props.t('models.rowBuiltinDesc')}
+      </AppText>
+      <View style={styles.statusRow}>
+        <AppText variant="body" tone="secondary">
+          {props.t('models.managedKeyIssuedBy')}
+        </AppText>
+        <AppText testID={MODELS_IDS.managedKeyStatus} variant="bodyStrong">
+          {props.t(alignment.statusKey)}
+        </AppText>
+      </View>
       {/* 尾号只在「已对齐」时出现；其它状态没有可信尾号，显示出来就是误导 */}
       {alignment.tailText === null ? null : (
-        <Text testID={MODELS_IDS.managedKeyTail} style={styles.tail}>
+        <AppText testID={MODELS_IDS.managedKeyTail} variant="mono" tone="secondary" selectable>
           {alignment.tailText}
-        </Text>
+        </AppText>
       )}
+      {/* 失败原因只是一行次要红字（旧版也没有大红框） */}
       {alignment.notice === null ? null : (
-        <Text testID={MODELS_IDS.managedKeyNotice} style={styles.warn} accessibilityRole="alert">
+        <AppText testID={MODELS_IDS.managedKeyNotice} variant="caption" tone="danger" selectable>
           {alignment.notice}
-        </Text>
+        </AppText>
       )}
       {aligning ? (
-        <Text style={styles.hint}>{props.t('models.managedKeyAligningHint')}</Text>
+        <AppText variant="caption" tone="muted">
+          {props.t('models.managedKeyAligningHint')}
+        </AppText>
       ) : alignment.canRetry ? (
-        <View>
-          <Text style={styles.hint}>{alignment.reason}</Text>
+        <View style={styles.fields}>
+          <AppText variant="caption" tone="danger" selectable>
+            {alignment.reason}
+          </AppText>
           <Pressable
             testID={MODELS_IDS.managedKeyRetry}
             disabled={!canAct}
+            accessibilityRole="button"
             accessibilityState={{ disabled: !canAct }}
             onPress={props.onRetryAlign}
-            style={[styles.action, !canAct && styles.actionDisabled]}
+            style={[
+              styles.action,
+              {
+                borderRadius: metrics.radius.pill,
+                borderColor: tokens.color.border,
+                backgroundColor: tokens.color.bgElevated,
+                opacity: canAct ? 1 : 0.55,
+              },
+            ]}
           >
-            <Text style={styles.actionText}>{props.t('models.managedKeyRetryAction')}</Text>
+            <AppText variant="bodyStrong">{props.t('models.managedKeyRetryAction')}</AppText>
           </Pressable>
         </View>
       ) : alignment.status === 'signed-out' ? (
-        <Text style={styles.hint}>{props.t('models.managedKeySignedOutHint')}</Text>
+        <AppText variant="caption" tone="muted">
+          {props.t('models.managedKeySignedOutHint')}
+        </AppText>
       ) : (
         <Pressable
           testID={MODELS_IDS.managedKeyRetry}
           disabled={!canAct}
+          accessibilityRole="button"
           accessibilityState={{ disabled: !canAct }}
           onPress={props.onRealign}
-          style={[styles.action, !canAct && styles.actionDisabled]}
+          style={[
+            styles.action,
+            {
+              borderRadius: metrics.radius.pill,
+              borderColor: tokens.color.border,
+              backgroundColor: tokens.color.bgElevated,
+              opacity: canAct ? 1 : 0.55,
+            },
+          ]}
         >
-          <Text style={styles.actionText}>{props.t('models.managedKeyRealignAction')}</Text>
+          <AppText variant="bodyStrong">{props.t('models.managedKeyRealignAction')}</AppText>
         </Pressable>
       )}
-      {props.alignWired ? null : <Text style={styles.hint}>{props.t('models.alignUnwired')}</Text>}
+      {props.alignWired ? null : (
+        <AppText variant="caption" tone="muted">
+          {props.t('models.alignUnwired')}
+        </AppText>
+      )}
     </View>
   )
 }
 
 export const ModelsScreen = (props: ModelsScreenProps): ReactNode => {
   const { view, t } = props
+  const tokens = useTokens()
   const sub = view.subPage
   const hint = view.hint === null ? null : hintTextOf(view.hint, t)
+  const selectedBg = tokens.scheme === 'dark' ? SELECTED_BG.dark : SELECTED_BG.light
 
   return (
-    <ScrollView testID={MODELS_IDS.screen} contentContainerStyle={styles.container}>
-      <Text style={styles.title}>{t('models.title')}</Text>
+    <ScrollView
+      testID={MODELS_IDS.screen}
+      style={{ flex: 1, backgroundColor: tokens.color.bg }}
+      contentContainerStyle={styles.container}
+    >
+      <AppText variant="title" accessibilityRole="header">
+        {t('settings.block.models.label')}
+      </AppText>
       {hint === null ? null : (
-        <Text testID={MODELS_IDS.hint} style={styles.hint} accessibilityRole="alert">
+        <AppText testID={MODELS_IDS.hint} variant="caption" tone="secondary" selectable>
           {hint}
-        </Text>
+        </AppText>
       )}
 
-      {sub.visible ? (
-        <View testID={MODELS_IDS.subPage} style={styles.block}>
-          <Pressable testID={MODELS_IDS.back} onPress={props.onBack} style={styles.action}>
-            <Text style={styles.actionText}>{t('models.back')}</Text>
+      {/* 服务商三选一：顺序由领域 `rowsView()` 决定（内置 → 第三方 → 官方），界面不重排 */}
+      <View testID={MODELS_IDS.rowList} style={styles.cards}>
+        {view.rows.map((row) => (
+          <Pressable
+            key={row.id}
+            testID={modelsRowId(row.id)}
+            accessibilityRole="radio"
+            accessibilityState={{ checked: row.isActive }}
+            onPress={() => props.onOpenRow(row.id)}
+            style={[
+              styles.card,
+              {
+                borderRadius: metrics.radius.lg,
+                backgroundColor: row.isActive ? selectedBg : tokens.color.bg,
+                borderColor: row.isActive ? tokens.color.accent : tokens.color.border,
+              },
+            ]}
+          >
+            <View style={styles.cardText}>
+              <AppText variant={row.isActive ? 'bodyStrong' : 'body'}>{t(row.titleKey)}</AppText>
+              <AppText variant="caption" tone="muted">
+                {t(row.subtitleKey)}
+              </AppText>
+            </View>
+            {row.hasDraft ? (
+              <AppText variant="caption" tone="secondary">
+                {t('models.rowConfigured')}
+              </AppText>
+            ) : null}
           </Pressable>
-          <Text style={styles.subtitle}>{view.subPageTitleKey === null ? '' : t(view.subPageTitleKey)}</Text>
+        ))}
+      </View>
+
+      {/* 展开区：选中的那一支的字段。内置服务这一支里没有 Key 输入框（结构上不存在） */}
+      {sub.visible ? (
+        <View
+          testID={MODELS_IDS.subPage}
+          style={[styles.panel, { borderColor: tokens.color.border, borderRadius: metrics.radius.lg }]}
+        >
+          <View style={styles.panelHead}>
+            <AppText variant="bodyStrong">{view.subPageTitleKey === null ? '' : t(view.subPageTitleKey)}</AppText>
+            <Pressable testID={MODELS_IDS.back} accessibilityRole="button" onPress={props.onBack} style={styles.backHit}>
+              <AppText variant="caption" tone="secondary">
+                {t('models.back')}
+              </AppText>
+            </Pressable>
+          </View>
+
           {sub.row === 'thirdparty' ? (
-            <View>
-              <Text testID={MODELS_IDS.protocolLine} style={styles.status}>
+            <View style={styles.fields}>
+              {/* 协议结论只有一句（没有选择控件）；「自动识别」是次要说明 */}
+              <AppText testID={MODELS_IDS.protocolLine} variant="caption" tone="secondary">
                 {t(view.protocol.labelKey)}
-              </Text>
+              </AppText>
               {view.protocol.probeHintKey === null ? null : (
-                <Text testID={MODELS_IDS.probeHint} style={styles.hint}>
+                <AppText testID={MODELS_IDS.probeHint} variant="caption" tone="muted">
                   {t(view.protocol.probeHintKey)}
-                </Text>
+                </AppText>
               )}
-              {props.probeWired ? null : <Text style={styles.hint}>{t('models.probeUnwired')}</Text>}
+              {props.probeWired ? null : (
+                <AppText variant="caption" tone="muted">
+                  {t('models.probeUnwired')}
+                </AppText>
+              )}
             </View>
           ) : null}
-          {/*
-            结构上的分叉：内置服务行（showKeySection === false）拿到的是托管 Key 状态块；
-            凭证字段（含 Key 输入框）只在 showKeySection 为真时才被挂载 —— 内置服务那一支里它不在树中。
-          */}
+
           {sub.showKeySection ? (
             <CredentialFields
               row={sub.row ?? 'thirdparty'}
@@ -214,49 +360,64 @@ export const ModelsScreen = (props: ModelsScreenProps): ReactNode => {
               onRealign={props.onRealign}
             />
           )}
+
+          {props.confirmNote === undefined || props.confirmNote === null ? null : (
+            <AppText testID={testId('models', 'confirmNote')} variant="caption" tone="secondary" selectable>
+              {props.confirmNote}
+            </AppText>
+          )}
+          {/* 底部确认：把当前行的地址 / 模型 / Key 写进来源配置（`onConfirm`）；聊天按它发送 */}
+          <Pressable
+            testID={testId('models', 'save')}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: props.confirming === true }}
+            disabled={props.confirming === true}
+            onPress={props.onConfirm ?? props.onBack}
+            style={[
+              styles.saveButton,
+              { borderRadius: metrics.radius.pill, backgroundColor: tokens.color.accent, borderColor: tokens.color.accent },
+            ]}
+          >
+            <AppText variant="bodyStrong" tone="onAccent">
+              {t('confirm')}
+            </AppText>
+          </Pressable>
         </View>
-      ) : (
-        <View testID={MODELS_IDS.rowList} style={styles.rows}>
-          {view.rows.map((row) => (
-            <Pressable
-              key={row.id}
-              testID={modelsRowId(row.id)}
-              onPress={() => props.onOpenRow(row.id)}
-              style={[styles.row, row.isActive && styles.rowActive]}
-            >
-              <View style={styles.rowText}>
-                <Text style={styles.rowTitle}>{t(row.titleKey)}</Text>
-                <Text style={styles.hint}>{t(row.subtitleKey)}</Text>
-              </View>
-              {row.hasDraft ? <Text style={styles.badge}>{t('models.rowConfigured')}</Text> : null}
-            </Pressable>
-          ))}
-        </View>
-      )}
+      ) : null}
     </ScrollView>
   )
 }
 
 const styles = StyleSheet.create({
-  container: { padding: 16, gap: 12 },
-  title: { fontSize: 18, fontWeight: '600' },
-  subtitle: { fontSize: 16, fontWeight: '600' },
-  block: { gap: 8, padding: 12, borderWidth: 1, borderColor: '#e5e5e5', borderRadius: 8 },
-  blockTitle: { fontSize: 14, fontWeight: '600' },
-  rows: { gap: 8 },
-  row: { flexDirection: 'row', alignItems: 'center', gap: 8, padding: 12, borderWidth: 1, borderColor: '#e5e5e5', borderRadius: 8 },
-  rowActive: { borderColor: '#1f6feb' },
-  rowText: { flex: 1, gap: 4 },
-  rowTitle: { fontSize: 15, fontWeight: '600' },
-  badge: { fontSize: 12, color: '#1f6feb' },
-  status: { fontSize: 14 },
-  tail: { fontSize: 16, letterSpacing: 2 },
-  label: { fontSize: 13, color: '#666' },
-  input: { borderWidth: 1, borderColor: '#ccc', borderRadius: 6, paddingHorizontal: 10, paddingVertical: 8, fontSize: 14 },
-  fields: { gap: 6 },
-  hint: { fontSize: 12, color: '#666' },
-  warn: { fontSize: 12, color: '#b42318' },
-  action: { paddingVertical: 10, paddingHorizontal: 14, borderRadius: 6, borderWidth: 1, borderColor: '#ccc' },
-  actionDisabled: { opacity: 0.5 },
-  actionText: { fontSize: 14 },
+  container: { padding: metrics.space.lg, gap: metrics.space.md },
+  cards: { gap: metrics.space.sm },
+  card: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: metrics.space.sm,
+    paddingVertical: metrics.space.md,
+    paddingHorizontal: metrics.space.md,
+    borderWidth: 1,
+  },
+  cardText: { flex: 1, gap: metrics.space.xxs },
+  panel: { gap: metrics.space.md, padding: metrics.space.md, borderWidth: 1 },
+  panelHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: metrics.space.sm },
+  backHit: { paddingVertical: metrics.space.xxs, paddingHorizontal: metrics.space.xs },
+  fields: { gap: metrics.space.sm },
+  field: { gap: metrics.space.xxs },
+  statusRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: metrics.space.sm },
+  input: { borderWidth: 1, paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm },
+  action: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 44,
+    paddingHorizontal: metrics.space.lg,
+    borderWidth: 1,
+  },
+  saveButton: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 44,
+    borderWidth: 1,
+  },
 })

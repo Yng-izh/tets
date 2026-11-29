@@ -19,6 +19,7 @@ import { createConsumeAuthGateway, createConsumeTransport } from '../../../../..
 import type { ConsumeAuthGateway } from '../../../../../src/infrastructure/providers/index.js'
 import {
   createAccountCache,
+  createCancelScope,
   type AccountCachePort,
   type AccountIdentity,
   type AccountsDeps,
@@ -113,8 +114,8 @@ export const createMobileAccountSessionStore = (
   secureStore: SecureStorePort,
   prefix: string = ACCOUNT_SECURE_PREFIX,
 ): SessionStorePort => {
-  const sessionKey = (accountId: string): string => `${prefix}session:${accountId}`
-  const modelKey = (accountId: string): string => `${prefix}modelkey:${accountId}`
+  const sessionKey = (accountId: string): string => `${prefix}session.${accountId.replace(/[^A-Za-z0-9._-]/g, '_')}`
+  const modelKey = (accountId: string): string => `${prefix}modelkey.${accountId.replace(/[^A-Za-z0-9._-]/g, '_')}`
   const indexKey = `${prefix}index`
 
   const readIndex = async (): Promise<readonly string[]> => {
@@ -149,9 +150,10 @@ export const createMobileAccountSessionStore = (
         throw new Error('拒绝写入空 accountId 的会话')
       }
       await secureStore.set(sessionKey(accountId), JSON.stringify(session))
+      // 索引按「最近一次写会话」排序：启动恢复取最后一个 = 上次活跃的账号（`listAccountIds` 的约定）。
       const current = await readIndex()
-      if (!current.includes(accountId)) {
-        await writeIndex([...current, accountId])
+      if (current[current.length - 1] !== accountId) {
+        await writeIndex([...current.filter((id) => id !== accountId), accountId])
       }
     },
     dropSession: async (accountId) => {
@@ -209,22 +211,33 @@ export const createMobileAccountsDeps = (
   let latestAccessToken: string | null = null
   let latestAccountId = 'default'
 
+  /** 当前内存里的会话（身份 + token 槽）：刷新要用它的 refresh token，恢复 / 登录 / 写回都经过 wrappedStore 更新它。 */
+  let latestSession: StoredSession | null = null
+  /** 最近一次刷新失败是否「暂时性」（断网 / 服务端抖动）：暂时性失败不判会话失效，否则一次断网就掉登录。 */
+  let lastRefreshTransient = false
+  let gatewayRef: ConsumeAuthGateway | null = null
+
   const wrappedStore: SessionStorePort = {
     readSession: async (accountId) => {
       const session = await store.readSession(accountId)
       if (session !== null) {
         latestAccessToken = session.token.accessToken
         latestAccountId = session.identity.accountId
+        latestSession = session
       }
       return session
     },
     writeSession: async (session) => {
       latestAccessToken = session.token.accessToken
       latestAccountId = session.identity.accountId
+      latestSession = session
       await store.writeSession(session)
     },
     dropSession: async (accountId) => {
       latestAccessToken = null
+      if (latestSession !== null && latestSession.identity.accountId === accountId) {
+        latestSession = null
+      }
       await store.dropSession(accountId)
     },
     readModelKey: (accountId) => store.readModelKey(accountId),
@@ -232,10 +245,55 @@ export const createMobileAccountsDeps = (
     listAccountIds: () => store.listAccountIds(),
   }
 
+  const isTransientRefreshFailure = (kind: string): boolean =>
+    kind === 'network' || kind === 'server' || kind === 'rateLimited' || kind === 'badResponse'
+
   const defaultTokens: MobileTokenSource = {
     readAccessToken: () => latestAccessToken,
-    refreshOnce: async () => null,
+    // 真刷新：POST /api/v1/auth/refresh（网关已有），成功就把新 token 写回会话存储。
+    // 拿不到新 token 返回 null（传输层随后调 onSessionLost）。
+    refreshOnce: async () => {
+      const current = latestSession
+      const gateway = gatewayRef
+      if (current === null || current.token.refreshToken === null || gateway === null) {
+        lastRefreshTransient = false
+        return null
+      }
+      let outcome
+      try {
+        outcome = await gateway.refresh(current.token.refreshToken, createCancelScope())
+      } catch {
+        lastRefreshTransient = true
+        return null
+      }
+      if (outcome.kind === 'cancelled') {
+        lastRefreshTransient = true
+        return null
+      }
+      if (outcome.kind === 'failed') {
+        lastRefreshTransient = isTransientRefreshFailure(outcome.error.kind)
+        return null
+      }
+      // 刷新期间换了人 / 退出了：结果作废，不写回
+      if (latestSession === null || latestSession.identity.accountId !== current.identity.accountId) {
+        lastRefreshTransient = true
+        return null
+      }
+      lastRefreshTransient = false
+      await wrappedStore.writeSession({
+        identity: current.identity,
+        token: {
+          accessToken: outcome.value.accessToken,
+          refreshToken: outcome.value.refreshToken ?? current.token.refreshToken,
+          expiresAtMs: outcome.value.expiresAtMs,
+        },
+      })
+      return { accessToken: outcome.value.accessToken }
+    },
     onSessionLost: () => {
+      if (lastRefreshTransient) {
+        return
+      }
       latestAccessToken = null
       input.onSessionLost?.()
     },
@@ -247,9 +305,11 @@ export const createMobileAccountsDeps = (
     network: input.network,
     baseUrl: input.baseUrl,
     tokens,
+    readIdentity: () => (latestSession === null ? null : latestSession.identity),
     ...(input.nowMs === undefined ? {} : { nowMs: input.nowMs }),
     ...(input.readDeviceId === undefined ? {} : { readDeviceId: input.readDeviceId }),
   })
+  gatewayRef = gateway
 
   return {
     gateway,

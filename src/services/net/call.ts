@@ -217,6 +217,10 @@ export const settleJson = async <T>(guard: CallGuard, raw: RawResponse): Promise
     text += decoder.decode(value, { stream: true })
   }
   text += decoder.decode()
+  // 个别宿主的 TextDecoder 不剥 UTF-8 BOM，带 BOM 的静态文件会让 JSON.parse 直接抛（标准实现会剥，两边都安全）
+  if (text.charCodeAt(0) === 0xfeff) {
+    text = text.slice(1)
+  }
   if (text.trim() === '') {
     return { status, headers, data: null }
   }

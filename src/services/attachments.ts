@@ -10,6 +10,7 @@ import { bytesPerSecond } from './diagnostics/timing.js'
 import { getBaseUrl } from './api/apiConfig.js'
 import { ACCEPT_FILE_EXTS } from './uploadExts.js'
 import { LIMITS } from './limits.js'
+import { formatByteSize } from '../utils/formatBytes.js'
 
 /** 允许上传的扩展名，按扩展名白名单过滤，清单见 uploadExts.ts */
 export const ACCEPTED_EXTS = ACCEPT_FILE_EXTS
@@ -348,16 +349,8 @@ export const getExtension = (name: string) => {
   return dot > 0 ? name.slice(dot + 1).toUpperCase() : ''
 }
 
-export const formatSize = (bytes: number) => {
-  if (bytes < 1024) {
-    return `${bytes} B`
-  }
-  const units = ['KB', 'MB', 'GB']
-  let value = bytes / 1024
-  let unit = 0
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024
-    unit++
-  }
-  return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`
-}
+/**
+ * 附件卡片的体积文案。分档规则收敛到 `utils/formatBytes.ts`（含 GB 档、MB 固定 1 位小数），
+ * 保留 `formatSize` 这个导出名，FileCard 等调用方不用改。
+ */
+export const formatSize = (bytes: number) => formatByteSize(bytes)

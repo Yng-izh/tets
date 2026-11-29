@@ -26,7 +26,7 @@ import {
   type WorkbenchEvent,
   type WorkbenchView,
 } from './chatScreenModel.js'
-import type { ChatError, MessageItemView } from './chatViewModel.js'
+import type { ChatError, MessageFileView, MessageItemView } from './chatViewModel.js'
 import { STREAM_FLUSH_MIN_MS, selectMessageItems, type ChatEvent } from './chatViewModel.js'
 import { IDLE_IME, stepIme, type ImeState } from './imeGuard.js'
 
@@ -70,6 +70,12 @@ export type ChatScreenUseCases = {
   readonly regenerate: (messageId: string) => Promise<RoundResultView>
   readonly switchVersion: (messageId: string) => Promise<VersionSwitchResultView>
   readonly load: () => Promise<SessionLoadResultView>
+  /**
+   * L4：修改一条提问（新增同父版本，不覆盖原消息 —— 用例层面见 `src/features/messages` 的
+   * `editMessage`，旧版是 store 的 `editMessage`）。
+   * **可选**：装配层不提供时，`commitEdit` 只改内存视图并明确提示未落盘。
+   */
+  readonly edit?: (input: { readonly messageId: string; readonly content: string }) => Promise<EditResultView>
 }
 
 export type ChatScreenPorts = {
@@ -85,6 +91,19 @@ export type ChatScreenPorts = {
   readonly schedule?: (intervalMs: number, tick: () => void) => () => void
   /** 安全区（由壳注入；壳没给就用 0，不用假的常量冒充真实 inset） */
   readonly insets?: { readonly top: number; readonly bottom: number }
+  /**
+   * 路由指向的会话盘上已经没有了（被删 / 路由残留）时的降级出口：
+   * 提供它 = 界面降级为空白新对话（不进入「会话还没读出来」的死状态），并把缺的 id 交给壳去换路由；
+   * 不提供 = 保持失败关闭（显示错误、关闭输入），不把读不到当成空会话。
+   */
+  readonly onSessionMissing?: (missingSessionId: string) => void
+  /** 诊断日志出口（错误只进日志，不再占满界面）；缺省静默 */
+  readonly log?: (event: string, detail: Readonly<Record<string, unknown>>) => void
+  /**
+   * 此刻待发的附件（草稿托盘里的那几份）。提交那一刻读一次，让「刚发出去」的提问气泡立刻带上文件卡片
+   * （旧版 `UserMessage` 渲染 `message.files`）；落盘后的气泡由会话里的 `files` 接手。缺省 = 无附件。
+   */
+  readonly pendingFiles?: () => readonly MessageFileView[]
 }
 
 export type ChatScreenActions = {
@@ -98,7 +117,30 @@ export type ChatScreenActions = {
   scroll(offsets: { offsetY: number; contentHeight: number; viewportHeight: number }): void
   jumpToBottom(): void
   dismissError(): void
+  /**
+   * L4：进入就地编辑（旧版「编辑」按钮 `UserMessage.tsx:250-258`）。
+   * 只接受**提问**且当前没有在飞的一轮（旧版那颗按钮 `disabled={busy}`）；
+   * 草稿初值取这条提问此刻的正文，与旧版 `setDraft(message.content)`（`:78`）同一口径。
+   */
+  beginEdit(messageId: string): void
+  /** L4：编辑框正文变化（旧版 `onChange={(event) => setDraft(event.target.value)}`，`:233`） */
+  changeEditDraft(text: string): void
+  /** L4：取消（旧版 `.editorActions` 里的 `t('cancel')`，`:242`）：不写盘、直接退出编辑态 */
+  cancelEdit(): void
+  /**
+   * L4：提交（旧版 `sendEdit`，`UserMessage.tsx:131-145`）：走「修改提问」用例落盘，
+   * 成功后整会话重灌；用例缺失时只更新内存视图并明确提示**没有落盘**（不假装保存成功）。
+   */
+  commitEdit(messageId: string, text: string): void
 }
+
+/**
+ * 「修改一条提问」的结果（L4）。与 `switchVersion` 同一形状：
+ * 成功要带上**盘上**那条会话，界面据此整段重灌（编辑出的新版本才会出现在可见路径上）。
+ */
+export type EditResultView =
+  | { readonly ok: true; readonly session: ChatSession }
+  | { readonly ok: false; readonly code: string; readonly message: string }
 
 export type ChatScreenCore = {
   readonly getSnapshot: () => WorkbenchView
@@ -187,8 +229,9 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
         }
       })
       if (ports.schedule !== undefined) {
+        const activeClock = ports.clock
         cancelTick = ports.schedule(STREAM_FLUSH_MIN_MS, () => {
-          chat({ type: 'tick', nowMs: ports!.clock.now() })
+          chat({ type: 'tick', nowMs: activeClock.now() })
         })
       }
     }
@@ -292,7 +335,16 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
       const userMessageId = ports.ids.next()
       const assistantMessageId = ports.ids.next()
       const before = state.chat.messages.length
-      chat({ type: 'submit', nowMs: ports.clock.now(), requestId, userMessageId, assistantMessageId, text })
+      const files = ports.pendingFiles?.() ?? []
+      chat({
+        type: 'submit',
+        nowMs: ports.clock.now(),
+        requestId,
+        userMessageId,
+        assistantMessageId,
+        text,
+        ...(files.length === 0 ? {} : { files }),
+      })
       if (state.chat.messages.length === before) {
         // 被 ViewModel 挡下（空内容 / 正在生成），不调用例、不留半条消息
         return
@@ -395,6 +447,79 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
       dispatch({ type: 'noticeDismissed' })
       chat({ type: 'dismissError' })
     },
+
+    beginEdit(messageId: string): void {
+      // 只有当前可见路径上的**提问**能进编辑态：旧版的编辑按钮只长在 UserMessage 上
+      const target = state.chat.messages.find((message) => message.id === messageId)
+      if (target === undefined || target.role !== 'user') {
+        return
+      }
+      // 有在飞的一轮时旧版那颗按钮是 disabled（`UserMessage.tsx:255`），这里同样不受理
+      if (state.chat.activeRequestId !== null) {
+        return
+      }
+      dispatch({ type: 'editBegin', messageId, draft: target.text })
+    },
+
+    changeEditDraft(text: string): void {
+      if (state.editing.messageId === null) {
+        return
+      }
+      dispatch({ type: 'editDraftChange', text })
+    },
+
+    cancelEdit(): void {
+      dispatch({ type: 'editEnd' })
+    },
+
+    commitEdit(messageId: string, text: string): void {
+      // 不在编辑这条消息 → 串台事件，丢掉（不许拿别的消息的草稿去改它）
+      if (state.editing.messageId !== messageId) {
+        return
+      }
+      const content = text.trim()
+      if (content === '') {
+        // 旧版 `canSend` 要求正文非空（`UserMessage.tsx:117`）：空内容不提交，也不关编辑框
+        return
+      }
+      if (ports === null) {
+        return
+      }
+      const useCase = ports.useCases.edit
+      if (useCase === undefined) {
+        /*
+         * 没有落库通道：只把内存里这条提问的正文换掉，并**明说**没有保存。
+         * 不许静默成功 —— 那会让用户以为改完的提问已经写进会话，下次打开却还是旧的。
+         */
+        chat({ type: 'editText', messageId, text: content })
+        dispatch({ type: 'editEnd' })
+        dispatch({
+          type: 'notice',
+          error: {
+            code: 'chat-edit-not-persisted',
+            retryable: false,
+            message: '改动只落在当前界面：本机装配层没有提供「修改提问」的用例，重启后会回到原文',
+          },
+        })
+        return
+      }
+      void useCase({ messageId, content })
+        .then((result) => {
+          if (!result.ok) {
+            // 用例拒绝：编辑态保持（用户改的字还在），把原因显示出来
+            dispatch({
+              type: 'notice',
+              error: { code: result.code, retryable: false, message: result.message },
+            })
+            return
+          }
+          // 成功：整会话重灌（新版本才会出现在可见路径上），编辑态由 snapshotLoaded 一并清掉
+          dispatch({ type: 'snapshotLoaded', session: result.session })
+        })
+        .catch((error: unknown) => {
+          dispatch({ type: 'notice', error: toChatError(error, 'chat-edit-failed') })
+        })
+    },
   }
 
   const boot = async (): Promise<void> => {
@@ -407,6 +532,11 @@ export const createChatScreenCore = (ports: ChatScreenPorts | null): ChatScreenC
       const loaded = await ports.useCases.load()
       if (loaded.ok) {
         dispatch({ type: 'snapshotLoaded', session: loaded.session })
+      } else if (loaded.code === 'session-not-found' && ports.onSessionMissing !== undefined) {
+        // 降级：这条会话盘上没有了，就当一个全新对话（错误只留日志），并让壳把路由换成新对话
+        ports.log?.('chat.session-missing', { sessionId: ports.sessionId, message: loaded.message })
+        dispatch({ type: 'snapshotLoaded', session: null })
+        ports.onSessionMissing(ports.sessionId)
       } else {
         dispatch({
           type: 'sessionFailed',

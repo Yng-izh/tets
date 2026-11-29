@@ -104,7 +104,7 @@ const FIXTURE_API_KEY = 'sk-shot-mobile-fixture-0000'
  * 邀请服地址来自 config/endpoints.json（#274），这里不再写字面量。
  */
 const SHOT_INVITE_API = inviteBaseUrl
-const SHOT_CARD_API = 'https://apia.ecsafe.cn'
+const SHOT_CARD_API = 'https://api.nekoai.com.cn'
 
 // ---------------------------------------------------------------- 参数与命名（纯函数，单测直接 import）
 

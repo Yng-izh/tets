@@ -23,6 +23,11 @@
  * D01 要求跨模块只走公开 API，推导出来的就是公开 API 的类型本身。
  */
 import type { RootContainer } from '../../shell/composeRoot.js'
+import { chatStreamBus } from '../../shell/adapters/chatStreamBus.js'
+import {
+  DEFAULT_ATTACHMENT_TOKEN_BUDGET,
+  persistAttachmentTexts,
+} from '../../shell/adapters/chatAttachmentContext.js'
 import {
   buildContextPlan,
   gateAttachmentSend,
@@ -34,17 +39,20 @@ import {
   type DraftAttachment,
   type GateResult,
 } from '../../../../../src/features/attachments/index.js'
-import { getReplyText } from '../../../../../src/services/chat/pure/reply.js'
+import { getReplyText, settleReply } from '../../../../../src/services/chat/pure/reply.js'
 import { guessExtensionByLanguage } from '../../../../../src/services/markdown/codeLines.js'
 import type { BranchCreationResult } from './BranchFromHereDialog.js'
 import type { RichCopyPayload } from './RichMessageBody.js'
 import { normalizeProviderKind } from './chatRichViewModel.js'
 import type {
   ChatScreenPorts,
+  EditResultView,
   RoundResultView,
   SessionLoadResultView,
   VersionSwitchResultView,
 } from './chatScreenCore.js'
+import type { CheckpointRecoveryPort, InterruptedCheckpointView } from './checkpointRecovery.js'
+import { toMessageFiles } from './chatScreenModel.js'
 
 /** 会话类型：直接取「打开会话」成功时的值类型（= 公开契约里的 Session） */
 type OpenOutcome = Awaited<ReturnType<RootContainer['features']['sessions']['open']>>
@@ -67,7 +75,7 @@ const NON_RETRYABLE: readonly string[] = [
 ]
 
 /** 默认附件 token 预算（未显式传入时使用，足够容纳常规单篇文档，同时受限于上下文上限）。 */
-export const DEFAULT_ATTACHMENT_TOKEN_BUDGET = 4096
+export { DEFAULT_ATTACHMENT_TOKEN_BUDGET }
 
 /** 默认下载逻辑目录（符合 `FilePort` 相对逻辑路径规范：无前导 `/`、无 `..`）。 */
 export const DEFAULT_DOWNLOAD_DIR = 'downloads'
@@ -123,9 +131,28 @@ export const buildAttachmentContext = (input: BuildAttachmentContextInput): Buil
   return { composedText, contextText, plan }
 }
 
+const hasControlOrPathSeparator = (ch: string): boolean => {
+  const code = ch.charCodeAt(0)
+  return ch === '\\' || ch === '/' || ch === ':' || code <= 0x1f || code === 0x7f
+}
+
 /** 清理文件名里的非法路径字符，保证落入 `FilePort` 时是合法的单段文件名。 */
 const sanitizeFileSegment = (name: string): string => {
-  const cleaned = name.replace(/[\\/:\x00-\x1f\x7f]+/g, '_').trim()
+  let out = ''
+  let lastUnderscore = false
+  for (let i = 0; i < name.length; i += 1) {
+    const ch = name[i] ?? ''
+    if (hasControlOrPathSeparator(ch)) {
+      if (!lastUnderscore) {
+        out += '_'
+        lastUnderscore = true
+      }
+    } else {
+      out += ch
+      lastUnderscore = false
+    }
+  }
+  const cleaned = out.trim()
   return cleaned === '' || cleaned === '.' || cleaned === '..' ? 'code-snippet' : cleaned
 }
 
@@ -435,9 +462,39 @@ export const createRichChatHandlers = (
 
       const targetSession = input.session !== undefined ? input.session : (sessionAccess?.getCurrent() ?? null)
       try {
+        // 提问落盘只存用户文字，附件正文存进附件库、发请求时按 files[].id 取回再注入
+        //（`chatDeps` 的请求组装）。正文存不下就不发：发出去模型也看不到文件，用户却以为发了。
+        try {
+          const persistable = activeAttachments.flatMap((item) =>
+            item.file === undefined || item.text === undefined || (item.kind ?? 'document') !== 'document'
+              ? []
+              : [
+                  {
+                    id: item.file.id,
+                    name: item.file.name,
+                    mimeType: item.file.mimeType,
+                    size: item.file.size,
+                    sha256: item.sha256 ?? '',
+                    text: item.text,
+                  },
+                ]
+          )
+          if (persistable.length > 0) {
+            await persistAttachmentTexts(container.ports.features.attachments.port, persistable)
+          }
+        } catch (error) {
+          return {
+            ...failure(
+              'attachment-text-store-failed',
+              `附件正文保存失败：${error instanceof Error ? error.message : String(error)}`
+            ),
+            plan: built.plan,
+            gate,
+          }
+        }
         const result = await container.features.chat.send({
           session: targetSession,
-          text: built.composedText,
+          text: input.text,
           files,
         })
         if (!result.ok) {
@@ -478,16 +535,126 @@ export const createRichChatHandlers = (
   }
 }
 
+// ── W11-06 / WP-C：中断检查点的移动端恢复实现 ────────────────────────────────────────
+//
+// Web 端那条路（`src/services/chat/store.ts` 的 `recoverInterruptedCheckpoints`）读的是
+// IndexedDB 里的 outbox 检查点，移动端**没有** outbox 通道（也不许 import idb），所以这里
+// 换一条同口径、但不冒充的路：**扫盘上仍是 pending / streaming 的助手消息**，把它们收尾成
+// `stopped`（= 中断态）并整会话落盘，字数只数落盘那条正文的文本块。
+//
+// 三条不许打折的口径（与 `checkpointRecovery.ts` 的注释一致）：
+//   1. 只写 `stopped`，绝不写 `done` —— 恢复出来的正文没有终态（A19 的违约形态就是写成 done）；
+//   2. `savedChars` 不估：直接数 `getReplyText(...)` 的字符数，不按块数 / 字节 / 时长折算；
+//   3. 收尾语义复用 `services/chat/pure/reply` 的 `settleReply`（拒绝回答丢正文、封口未结束的思考块
+//      都在里面），不在这里另写一份 —— 两份实现迟早分叉；
+//   4. 一条中断消息都没有时返回空数组（界面横幅据此消失），不编一条「已恢复」。
+
+/** 本层对会话仓储的全部要求：能枚举会话、能整体读出、能整体写回（= F01 的 `SessionStorePort`）。 */
+type SessionStoreForRecovery = RootContainer['ports']['features']['sessions']['store']
+
+/** 恢复出来的一条。字段是 `startupRecovery.RecoveredCheckpoint` 的结构子集 + 移动端补的发现序号。 */
+export type RecoveredReplyRow = {
+  readonly messageId: string
+  readonly sessionId: string
+  /** 恒为 `stopped`：恢复出来的回复没有终态。 */
+  readonly replyStatus: 'stopped'
+  /** 盘上那条正文的字符数（`getReplyText` 数出来的，不补估）。 */
+  readonly savedChars: number
+  /** 移动端没有 outbox journal 序号，这里给「本次发现顺序（1 起）」；启动恢复只用前三个字段。 */
+  readonly savedSeq: number
+  readonly savedAt: number
+}
+
+export type RecoverInterruptedRepliesDeps = {
+  readonly store: SessionStoreForRecovery
+  /** 恢复时刻（毫秒）。必须注入 —— 本文件不直接读 `Date.now`。 */
+  readonly now: () => number
+}
+
+/**
+ * 扫一遍所有会话，把仍处于 `pending` / `streaming` 的助手消息收尾成 `stopped` 并落盘。
+ *
+ * 失败**不吞**：`loadSessionSummaries` / `loadSession` / `saveSession` 抛错原样往上传，
+ * 由调用方决定怎么说（启动恢复会报 `failed`，绝不当成「没有未保存内容」）。
+ */
+export const recoverInterruptedReplies = async (
+  deps: RecoverInterruptedRepliesDeps
+): Promise<readonly RecoveredReplyRow[]> => {
+  const summaries = await deps.store.loadSessionSummaries()
+  const recovered: RecoveredReplyRow[] = []
+  for (const summary of summaries) {
+    const session = await deps.store.loadSession(summary.id)
+    if (session === undefined) {
+      // 摘要里有、读不到：不猜它没中断，跳过（上层只看到「没恢复这条」，不会看到「已保存」）
+      continue
+    }
+    const settledAt = deps.now()
+    let changed = false
+    const messages = session.messages.map((message) => {
+      if (message.role !== 'assistant') {
+        return message
+      }
+      if (message.status !== 'streaming' && message.status !== 'pending') {
+        return message
+      }
+      const settled = settleReply(message, 'stopped', settledAt)
+      changed = true
+      recovered.push({
+        messageId: settled.id,
+        sessionId: session.id,
+        replyStatus: 'stopped',
+        savedChars: getReplyText(settled).length,
+        savedSeq: recovered.length + 1,
+        savedAt: settledAt,
+      })
+      return settled
+    })
+    if (changed) {
+      // 整会话覆盖写（SQLite 仓储是 INSERT OR REPLACE + 外键级联），写不进去就让调用方看见
+      await deps.store.saveSession({ ...session, messages })
+    }
+  }
+  return recovered
+}
+
+/**
+ * 把上面的实现包成界面要的 `CheckpointRecoveryPort`（`chatScreenCore` 的可选端口）。
+ * 缺了这个端口，聊天页就会常驻「本机装配未完成」—— 所以这里是真的接上，而不是占位。
+ */
+export const createCheckpointRecoveryPort = (deps: RecoverInterruptedRepliesDeps): CheckpointRecoveryPort => ({
+  async recoverInterruptedCheckpoints(): Promise<readonly InterruptedCheckpointView[]> {
+    const rows = await recoverInterruptedReplies(deps)
+    return rows.map((row) => ({
+      messageId: row.messageId,
+      sessionId: row.sessionId,
+      replyStatus: row.replyStatus,
+      savedChars: row.savedChars,
+      savedAt: row.savedAt,
+    }))
+  },
+})
+
 /**
  * 由容器造一份端口。**每屏实例化一次**，返回值放进 `ChatScreenPortsProvider`
  * （端口对象身份必须稳定：`useChatScreen` 用它决定要不要重建 core）。
  */
+/** `createChatScreenPorts` 在 `ChatScreenPorts` 之外多给的几样（界面用结构取，类型里单独列出）。 */
+export type ChatScreenPortsExtras = {
+  readonly rich: RichChatHandlers
+  /** 本轮之后装配层已知的会话 id（新对话发出第一条之后才有）；还没有 = null */
+  readonly currentSessionId: () => string | null
+  /** 清空装配层持有的当前会话与待发附件（配合「开启新对话」） */
+  readonly resetSession: () => void
+}
+
 export const createChatScreenPorts = (
   container: RootContainer,
   options: ChatScreenWiringOptions
-): ChatScreenPorts & { readonly rich: RichChatHandlers } => {
+): ChatScreenPorts & ChatScreenPortsExtras => {
   /** 当前会话（装配层持有；界面不缓存领域对象）。null = 还没聊过 */
   let current: Session | null = null
+  /** 已脱离路由里的会话（开新对话 / 删掉了它）：此后这个端口只代表「全新对话」 */
+  let detached = false
 
   const rich = createRichChatHandlers(container, options, {
     getCurrent: () => current,
@@ -521,9 +688,34 @@ export const createChatScreenPorts = (
     clock: container.ports.clock,
     ids: container.ports.ids,
     rich,
+    // 待发附件 → 提问气泡上的文件卡片（与落盘后会话里的 `files` 同一个 mapper，两处不会长得不一样）
+    pendingFiles: () =>
+      toMessageFiles(
+        rich.getAttachments().flatMap((item) => (item.file === undefined ? [] : [item.file]))
+      ),
+    currentSessionId: (): string | null => current?.id ?? (detached ? null : (options.sessionId ?? null)),
+    resetSession: (): void => {
+      // 「开启新对话」发生在「当前已经是新会话」时，路由参数没变、端口不会重建：
+      // 这里把装配层持有的会话与待发附件清空，界面再换一个端口身份就是一屏全新对话。
+      // 「脱离」标记同样管删除：删掉的正是路由里那条会话时，这个端口此后既不报它的 id、
+      // 也不会再去盘上读它（否则任何一次重建 core 都会拿着已删 id 读出 session-not-found）。
+      current = null
+      detached = true
+      rich.setAttachments([])
+    },
+    // 流式增量：传输层每收到一段正文就广播一次，核心把它合并进「在飞的那条回复」。
+    // 取消订阅后不再回调（总线 `subscribe` 的返回值）。
+    stream: {
+      subscribe: (listener) => chatStreamBus.subscribe((text) => listener({ kind: 'delta', text })),
+    },
+    // W11-06 / WP-C：中断检查点端口。此前这里漏传，聊天页因此常驻「本机装配未完成」。
+    checkpoints: createCheckpointRecoveryPort({
+      store: container.ports.features.sessions.store,
+      now: () => container.ports.clock.now(),
+    }),
     useCases: {
       async load(): Promise<SessionLoadResultView> {
-        if (options.sessionId === null) {
+        if (options.sessionId === null || detached) {
           // 全新对话：不编一个空会话（那会让界面以为盘上已经有了），如实返回 null
           return { ok: true, session: null }
         }
@@ -557,6 +749,14 @@ export const createChatScreenPorts = (
 
       async stop(): Promise<{ ok: boolean; message: string | null }> {
         if (current === null) {
+          // 新会话的第一轮：界面还不知道会话 id（id 在 `planSend` 里才生成），`current` 要等这一轮返回才有。
+          // 停止键不能因此无效：直接让注册表中止「当前在飞的轮」（工作台同一时刻只有一轮）。
+          const registry = container.ports.features.chat.registry as {
+            abortAll?: () => number
+          }
+          if (typeof registry.abortAll === 'function' && registry.abortAll() > 0) {
+            return { ok: true, message: null }
+          }
           return { ok: false, message: '当前没有会话可停止' }
         }
         try {
@@ -601,6 +801,45 @@ export const createChatScreenPorts = (
         }
         current = selected.value
         return { ok: true, session: selected.value }
+      },
+
+      /**
+       * L4 就地编辑的落库路径（旧版 `editMessage(sessionId, message.id, draft.trim())`，
+       * `UserMessage.tsx:139` → store 的 `editMessage`）。
+       *
+       * 两件事，缺一不可：
+       *   1. `messages.edit` 纯用例把「同父新增一个版本」的消息树算出来（不覆盖原消息 ——
+       *      旧版语义就是新增版本，用户还能切回原提问）；
+       *   2. `store.saveSession` 落盘。**只有落盘成功才算改完**：失败就报错、不改内存里的
+       *      `current`（与上面 `switchVersion` 同一纪律）。
+       */
+      async edit(input: {
+        readonly messageId: string
+        readonly content: string
+      }): Promise<EditResultView> {
+        if (current === null) {
+          return { ok: false, code: 'session-missing', message: '还没有会话可编辑' }
+        }
+        const edited = container.features.messages.edit({
+          session: current,
+          messageId: input.messageId,
+          content: input.content,
+        })
+        if (!edited.ok) {
+          return { ok: false, code: edited.error.code, message: edited.error.message }
+        }
+        try {
+          // 落盘失败 = 这次编辑不算数（内存里的 current 不动），界面会收到错误而不是「改好了」
+          await container.ports.features.sessions.store.saveSession(edited.value.session)
+        } catch (error) {
+          return {
+            ok: false,
+            code: 'session-store-failed',
+            message: error instanceof Error ? error.message : String(error),
+          }
+        }
+        current = edited.value.session
+        return { ok: true, session: edited.value.session }
       },
     },
   }

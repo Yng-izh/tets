@@ -9,7 +9,7 @@
 //   [3] 四个错误码（400 invalid_device / 400 invalid_api_key / 409 key_already_bound /
 //       409 device_already_bound）各有中文文案，且与 issue 表格原文逐字一致
 //   [4] adopted_points 是服务端内部折算值：不出现在返回值、不出现在任何用户可见文案
-//   [5] 主链路 NETWORK / TIMEOUT / ROUTE_MISSING → 兜底 https://apia.ecsafe.cn/invite/bind；
+//   [5] 主链路 NETWORK / TIMEOUT / ROUTE_MISSING → 兜底 https://api.nekoai.com.cn/invite/bind；
 //       业务错误（400/409）一律不兜底（请求已到服务端并被处理）
 //   [6] device_id 用本地已持久化的那个；缺失 / 非法 → 按 #72 规则生成并落盘
 //   [7] 隐私：整条链路一条 console 都没有，Key / 设备码不进日志
@@ -183,7 +183,7 @@ test('[5] 主链路 NETWORK / TIMEOUT / ROUTE_MISSING → 兜底备用域名，�
     assert.equal(result.kind, 'ok', `${label} 兜底后成功`)
     assert.equal(calls.length, 2, `${label} 兜底恰好打两次`)
     assert.equal(calls[0].url, inviteBaseUrl + '/bind', `${label} 先打主链路`)
-    assert.equal(calls[1].url, 'https://apia.ecsafe.cn/invite/bind', `${label} 再打备用域名`)
+    assert.equal(calls[1].url, 'https://api.nekoai.com.cn/invite/bind', `${label} 再打备用域名`)
     assert.deepEqual(JSON.parse(calls[1].body), { device_id: DEVICE_ID, api_key: API_KEY }, `${label} 兜底报文一致`)
     assert.equal(result.via, 'fallback')
     assert.equal(result.apiKey, API_KEY)

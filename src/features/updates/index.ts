@@ -33,6 +33,8 @@ export * from './types.js'
 // 启动检查 + 更新闸门（上游 updateGate 的判定顺序）与强制更新的只读模式。
 export * from './startupGate.js'
 export * from './readOnlyMode.js'
+// 强制更新版本门槛的纯比较（requiredVersionCode 与本机 versionCode）。
+export * from './requiredVersion.js'
 
 export type CheckDeps = {
   port: UpdateManifestPort

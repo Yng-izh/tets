@@ -39,7 +39,7 @@ import { loadOrCreateDeviceId, type DeviceIdState, type DeviceIdStorage, type Ra
 export const BIND_URL = `${INVITE_API_BASE}/bind`
 
 /** 备用域名：主链路整条不通（DNS / 反代没配 / 超时）时用，HTTPS */
-export const BIND_FALLBACK_URL = 'https://apia.ecsafe.cn/invite/bind'
+export const BIND_FALLBACK_URL = 'https://api.nekoai.com.cn/invite/bind'
 
 export const BIND_TIMEOUTS = {
   bind: 15000,

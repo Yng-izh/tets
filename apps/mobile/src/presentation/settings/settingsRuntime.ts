@@ -191,7 +191,8 @@ export const isDangerousActionWired = (
  * 执行危险操作（三道门闭环）：
  *   G1 先发起（`gate.armed === id`）
  *   G2 勾选「我已了解此操作不可撤销」（`gate.acknowledged === true`）
- *   G3 能力已接通（静态 `confirmDangerousAction` 通过，或运行时 `ports` + `handlers` 已接通）
+ *   G3 能力已接通（**运行时**判据 `isDangerousActionWired`：容器注入了对应端口 + 屏幕给了真实现回调；
+ *      静态表里写死 `unsupported` 的三项不再一票否决）
  *
  * 任一道门不过，`handlers` 里的回调保证**零调用**。
  */
@@ -203,24 +204,27 @@ export const executeDangerousAction = async (input: {
 }): Promise<ExecuteDangerousActionResult> => {
   const { gate, id, ports = {}, handlers } = input
 
-  // 先走原生的 confirmDangerousAction 检查 G1 与 G2
+  // G1 / G2 仍然由 `confirmDangerousAction` 判定（未发起 / 未勾选「不可撤销」）：
+  // 这两道门是安全底线，**任何情况下都不放松**，拒绝文案也仍由它给。
   const staticDecision: DangerDecision = confirmDangerousAction(gate, id)
-  if (!staticDecision.ok) {
-    if (staticDecision.code === 'not-armed' || staticDecision.code === 'ack-required') {
-      return {
-        ok: false,
-        code: staticDecision.code,
-        detailKey: staticDecision.detailKey,
-      }
+  if (!staticDecision.ok && (staticDecision.code === 'not-armed' || staticDecision.code === 'ack-required')) {
+    return {
+      ok: false,
+      code: staticDecision.code,
+      detailKey: staticDecision.detailKey,
     }
-    // staticDecision.code === 'unsupported'：检查运行时是否已通过容器 + handler 动态接通
-    if (!isDangerousActionWired(id, ports, handlers)) {
-      const spec = dangerousActionSpec(id)
-      return {
-        ok: false,
-        code: 'unsupported',
-        detailKey: spec.unavailableReasonKey ?? staticDecision.detailKey,
-      }
+  }
+
+  // G3 改成**运行时判据优先**：静态表的 `availability: 'unsupported'` 只是「默认没接」的记录，
+  // 不是「这台设备上不能用」。真正的判据是容器是否注入了该动作需要的能力端口
+  // （`historyStore` / `sessionsStore` / `models`）并且屏幕给了真实现回调 ——
+  // 否则会出现「区块徽章说已接、按钮说本版不提供」那种自相矛盾。
+  if (!isDangerousActionWired(id, ports, handlers)) {
+    const spec = dangerousActionSpec(id)
+    return {
+      ok: false,
+      code: 'unsupported',
+      detailKey: spec.unavailableReasonKey ?? (staticDecision.ok ? 'settings.danger.unavailableHint' : staticDecision.detailKey),
     }
   }
 

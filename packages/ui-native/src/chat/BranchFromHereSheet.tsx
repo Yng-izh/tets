@@ -15,10 +15,9 @@
  * 不会出现「返回键没反应」的死键）；这里 `dismissible` 保持默认开：分支不危险，取消无害。
  */
 import type { ReactNode } from 'react'
-import { StyleSheet, View } from 'react-native'
+import { StyleSheet, Text, View } from 'react-native'
 
 import { Modal } from '../components/Modal.js'
-import { AppText } from '../components/Text.js'
 import { useTokens } from '../theme/useTokens.js'
 import { CHAT_TOOL_IDS } from './chatToolIds.js'
 
@@ -54,19 +53,32 @@ export function BranchFromHereSheet(props: BranchFromHereSheetProps): ReactNode 
       onRequestClose={props.onCancel}
       busy={props.busy}
     >
-      <View style={{ gap: tokens.space.sm }}>
-        <AppText variant="body" tone="secondary">
+      {/*
+        旧版弹层正文容器是 `.dialogBody`（`SessionBranch.module.css:91-93`，只有 `box-sizing: border-box`，
+        内边距由 `Modal` 自己给 `22px 24px`，见 `Modal.module.css:48`），RN 里 `box-sizing` 恒为 border-box，
+        所以这层不需要任何样式，只负责纵向排列。
+      */}
+      <View style={styles.body}>
+        {/*
+          对应 `.confirm`（`SessionBranch.module.css:95-100`）：
+          `margin: 0 0 12px; color: var(--dsw-alias-label-primary); font-size: 14px; line-height: 22px`。
+          字号行高走 `tokens.type.ui`（14/22/400，`theme.css:15` + `:270` 同一档），
+          颜色走 `tokens.color.text`（= `--dsw-alias-label-primary`），下边距 12 = `tokens.space.md`。
+        */}
+        <Text style={[tokens.type.ui, { color: tokens.color.text, marginBottom: tokens.space.md }]}>
           {props.message}
-        </AppText>
+        </Text>
         {props.confirmable ? (
-          <View style={[styles.numbers, { gap: tokens.space.xs }]}>
-            <AppText variant="caption" tone="ok">
-              {props.keptMessage}
-            </AppText>
-            {/* 不带入的条数用 warning 色：它是这个弹层唯一需要用户真正看一眼的信息 */}
-            <AppText variant="caption" tone="warning">
-              {props.droppedMessage}
-            </AppText>
+          /*
+            两句数字对应旧版正文下面那条 `.note`（`SessionBranch.module.css:102-107`：
+            `margin: 0 0 12px; font-size: 12px; line-height: 18px`，颜色 `--dsw-alias-label-secondary`）。
+            旧版是一条 12/18 的段落；这里按语义拆成「带入 N 条 / 之后的 M 条不会带入」两行，
+            字号行高与 `.note` 一致（`tokens.type.caption` = 12/18/400），行距取 `tokens.space.xxs`，
+            颜色改成语义色（ok / warning）—— 这是本项目「不带入」必须被看见的既有口径，不是估色。
+          */
+          <View style={[styles.numbers, { marginBottom: tokens.space.md }]}>
+            <Text style={[tokens.type.caption, { color: tokens.color.ok }]}>{props.keptMessage}</Text>
+            <Text style={[tokens.type.caption, { color: tokens.color.warning }]}>{props.droppedMessage}</Text>
           </View>
         ) : null}
       </View>
@@ -75,5 +87,8 @@ export function BranchFromHereSheet(props: BranchFromHereSheetProps): ReactNode 
 }
 
 const styles = StyleSheet.create({
-  numbers: { flexDirection: 'column' },
+  /** 对应 `.dialogBody`（`SessionBranch.module.css:91-93`）：只有 `box-sizing: border-box`，RN 恒等，故只留纵向排列。 */
+  body: { flexDirection: 'column' },
+  /** 两句数字纵向排列（旧版 `.note` 是一段，这里是两行）：行距 2 = `tokens.space.xxs`（渲染处给）。 */
+  numbers: { flexDirection: 'column', gap: 2 },
 })

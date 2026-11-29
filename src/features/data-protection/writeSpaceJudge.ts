@@ -31,6 +31,8 @@
  *   可能中途失败」讲清楚。
  */
 
+import { formatByteSize } from '../../utils/formatBytes.js'
+
 /** 未知空间下仍敢放行的负载上限：8 MiB（依据见文件头）。 */
 export const UNKNOWN_SPACE_SMALL_PAYLOAD_MAX_BYTES = 8 * 1024 * 1024
 /** 已知空间时要求的余量比例：15%（依据见文件头）。 */
@@ -38,15 +40,16 @@ export const DEFAULT_HEADROOM_RATIO = 0.15
 
 const BYTES_PER_MIB = 1024 * 1024
 
-/** 字节数 → 给人看的短串（1 位小数；不足 1 MiB 用 KiB）。 */
+/**
+ * 字节数 → 给人看的短串。分档规则在 `utils/formatBytes.ts`（含 GB 档，否则 5 GB 会显示成「5120.0 MB」）；
+ * 这里保留两处本模块自己的口径：KB 档写 `KiB`（单测钉着 `1.5 KiB`），
+ * 以及脏值（NaN / 负数）要说「字节」而不是编一个单位。
+ */
 export const formatBytes = (bytes: number): string => {
   if (!Number.isFinite(bytes) || bytes < 0) {
     return `${String(bytes)} 字节`
   }
-  if (bytes < BYTES_PER_MIB) {
-    return `${(bytes / 1024).toFixed(1)} KiB`
-  }
-  return `${(bytes / BYTES_PER_MIB).toFixed(1)} MB`
+  return formatByteSize(bytes, { kiloLabel: 'KiB' })
 }
 
 export type WriteSpaceKind = 'allow' | 'allow-with-warning' | 'block-insufficient' | 'block-unknown-large'

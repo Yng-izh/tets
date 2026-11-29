@@ -61,7 +61,7 @@ const run = async (width, height, tag) => {
     if (url.includes('/redeem-card')) return route.fulfill(json(202, { code: 'CREDIT_PENDING' }))
     return route.fulfill(json(404, { error: { code: 'not_found', message: 'no route' } }))
   })
-  await context.route('https://apia.ecsafe.cn/**', async (route) => {
+  await context.route('https://api.nekoai.com.cn/**', async (route) => {
     const url = route.request().url()
     if (url.includes('/api/plans')) return route.fulfill(json(200, PLANS))
     return route.fulfill(json(404, { code: 'NOT_FOUND', message: 'no route' }))

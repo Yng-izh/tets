@@ -28,7 +28,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '../..')
 const DIST = process.env.DIST_DIR_STANDARD || path.join(ROOT, 'dist-standard')
 const INVITE_API = inviteBaseUrl
-const CARD_API = 'https://apia.ecsafe.cn'
+const CARD_API = 'https://api.nekoai.com.cn'
 const SHOT_DIR = path.join(ROOT, 'docs', 'ui', '234-invite-copy')
 const KEY = 'sk-live-e2e-issue234-0011aabbccddeeff'
 

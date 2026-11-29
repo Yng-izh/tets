@@ -69,7 +69,7 @@ const TOKEN_2 = 'Qq7w1ZtNeWmRkPvCyGuHjXbA4dEsF3Ln'
 const cashierUrl = (outTradeNo, orderToken) =>
   'https://pay.xiaodouap.cn/submit.php?pid=1001' +
   `&out_trade_no=${outTradeNo}&money=0.10` +
-  `&return_url=${encodeURIComponent(`https://apia.ecsafe.cn/return?no=${outTradeNo}&order_token=${orderToken}`)}`
+  `&return_url=${encodeURIComponent(`https://api.nekoai.com.cn/return?no=${outTradeNo}&order_token=${orderToken}`)}`
 
 const fakeStorage = () => {
   const map = new Map()
@@ -188,7 +188,7 @@ if (records === null) {
   ])
   const fetched = await records.fetchPaymentRecords('sk-live-test', okTransport.transport, storage)
   eq(fetched.kind, 'ok', '4.1 拉取成功')
-  eq(okTransport.calls[0]?.url, 'https://apia.ecsafe.cn/api/orders', '4.2 打的是 /api/orders')
+  eq(okTransport.calls[0]?.url, 'https://api.nekoai.com.cn/api/orders', '4.2 打的是 /api/orders')
   eq(okTransport.calls[0]?.headers?.Authorization, 'Bearer sk-live-test', '4.3 带 Bearer Key')
   if (fetched.kind === 'ok') {
     eq(fetched.data.customerId, 10, '4.4 顺带拿到 customer_id')

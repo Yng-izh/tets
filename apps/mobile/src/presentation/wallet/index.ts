@@ -25,6 +25,7 @@ export {
 } from './walletRuntime.js'
 export {
   CURRENCY_SYMBOL,
+  UNKNOWN_AMOUNT_TEXT,
   balanceCardOf,
   cardDisplayOf,
   createWalletState,

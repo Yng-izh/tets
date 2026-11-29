@@ -32,7 +32,8 @@ const vm = await loadTsModule('apps/mobile/src/presentation/chat/chatRichViewMod
 const coreModule = await loadTsModule('apps/mobile/src/presentation/chat/chatScreenCore.ts')
 const { toMdAst } = await loadTsModule('src/services/markdown/parse.ts')
 const { guessExtensionByLanguage } = await loadTsModule('src/services/markdown/codeLines.ts')
-const { TRUNCATION_MARKER } = await loadTsModule('src/features/attachments/index.ts')
+const { TRUNCATION_MARKER, renderContextText } = await loadTsModule('src/features/attachments/index.ts')
+const { composeUserTextWithAttachments } = await loadTsModule('apps/mobile/src/shell/adapters/chatAttachmentContext.ts')
 const { forkSession, openSession } = await loadTsModule('src/features/sessions/index.ts')
 
 const parseMd = (markdown) => toMdAst(markdown, { sources: undefined, disableLink: false })
@@ -103,6 +104,8 @@ const createTestContainer = (options = {}) => {
   const sendCalls = []
   const forkCalls = []
   const sessionsMap = new Map()
+  const attachmentMetas = new Map()
+  const attachmentTexts = new Map()
 
   const initialSession = options.initialSession ?? makeLinearSession('session-source', 4)
   if (initialSession !== null) {
@@ -176,6 +179,15 @@ const createTestContainer = (options = {}) => {
         sessions: {
           store: sessionStore,
         },
+        // 提问只存用户文字，附件正文存进附件库（请求组装时按 files[].id 取回）
+        attachments: {
+          port: {
+            readMeta: async (id) => attachmentMetas.get(id),
+            writeMeta: async (meta) => void attachmentMetas.set(meta.id, meta),
+            saveParseProgress: async (value) => void attachmentTexts.set(value.attachmentId, value),
+            readParseProgress: async (id) => attachmentTexts.get(id),
+          },
+        },
       },
     },
     features: {
@@ -243,6 +255,7 @@ const createTestContainer = (options = {}) => {
     sendCalls,
     forkCalls,
     sessionsMap,
+    attachmentTexts,
   }
 }
 
@@ -430,8 +443,8 @@ test('W15-04-B2 | 分支负例：锚点不在可见路径上时 fork 返回失�
  * 4. 带已解析文档附件发送 + 超预算截断可见 + 官方渠道拦截与「移除并发送」
  * ══════════════════════════════════════════════════════════════════════════ */
 
-test('W15-04-C1 | 带已解析文档附件发送 → 正文按 buildAttachmentContext 注入（超预算截断可见）', async () => {
-  const { container, sendCalls } = createTestContainer()
+test('W15-04-C1 | 带已解析文档附件发送 → 提问只存用户文字，正文进附件库；请求组装时按预算注入（超预算截断可见）', async () => {
+  const { container, sendCalls, attachmentTexts } = createTestContainer()
   const ports = wiring.createChatScreenPorts(container, {
     sessionId: 'session-source',
     providerKind: 'third-party',
@@ -439,8 +452,11 @@ test('W15-04-C1 | 带已解析文档附件发送 → 正文按 buildAttachmentCo
   })
   await ports.useCases.load()
 
-  // 准备两份已解析文档：第一份短（4 字符 ≈ 1 token），第二份长（400 字符 ≈ 100 token，在 15 token 预算下必然被截断）
+  // 两份已解析文档：第一份短（4 字符 ≈ 1 token），第二份长（400 字符 ≈ 100 token，在 15 token 预算下必然被截断）
   const longText = 'B'.repeat(400)
+  const fileOf = (id, name, size) => ({ id, serverId: '', name, size, isImage: false, mimeType: 'text/plain' })
+  const shaA = 'a'.repeat(64)
+  const shaB = 'b'.repeat(64)
   ports.rich.setAttachments([
     {
       attachmentId: 'att-short',
@@ -448,6 +464,8 @@ test('W15-04-C1 | 带已解析文档附件发送 → 正文按 buildAttachmentCo
       kind: 'document',
       status: 'parsed',
       text: 'ABCD',
+      sha256: shaA,
+      file: fileOf('att:' + shaA, '摘要.txt', 4),
     },
     {
       attachmentId: 'att-long',
@@ -455,21 +473,37 @@ test('W15-04-C1 | 带已解析文档附件发送 → 正文按 buildAttachmentCo
       kind: 'document',
       status: 'parsed',
       text: longText,
+      sha256: shaB,
+      file: fileOf('att:' + shaB, '长篇报告.docx', 400),
     },
   ])
 
-  const outcome = await ports.useCases.send('请总结这两份材料的要点')
+  const outcome = await ports.rich.sendWithAttachments({ text: '请总结这两份材料的要点' })
   assert.equal(outcome.ok, true)
   assert.equal(sendCalls.length, 1)
 
+  // 落盘的提问只有用户文字；附件靠 files 带，正文在附件库里
   const sentPayload = sendCalls[0]
-  assert.ok(sentPayload.text.includes('【附件：摘要.txt】\nABCD'), '第一份完整附件必须注入发送正文')
-  assert.ok(
-    sentPayload.text.includes('【附件：长篇报告.docx，已截断 '),
-    `超预算附件标题必须标明已截断字符数，实际：${sentPayload.text}`
-  )
-  assert.ok(sentPayload.text.includes(TRUNCATION_MARKER), '超预算附件正文末尾必须带可见省略标记')
-  assert.ok(sentPayload.text.endsWith('请总结这两份材料的要点'), '用户原始提问必须拼接在附件上下文之后')
+  assert.equal(sentPayload.text, '请总结这两份材料的要点', '提问 content 不得带附件正文')
+  assert.equal(sentPayload.files.length, 2)
+  assert.equal(attachmentTexts.get('att:' + shaB).text, longText, '正文以完整原文存进附件库')
+
+  // 发送时的预算计划仍然可见（超预算截断标明字符数）
+  const rendered = renderContextText(outcome.plan)
+  assert.ok(rendered.includes('【附件：摘要.txt】\nABCD'), '第一份完整附件必须在计划里')
+  assert.ok(rendered.includes('【附件：长篇报告.docx，已截断 '), `超预算附件标题必须标明已截断字符数，实际：${rendered}`)
+  assert.ok(rendered.includes(TRUNCATION_MARKER), '超预算附件正文末尾必须带可见省略标记')
+
+  // 请求组装层按 files[].id 取回正文，格式不变，用户文字在最后
+  const composed = await composeUserTextWithAttachments({
+    content: sentPayload.text,
+    files: sentPayload.files,
+    reader: container.ports.features.attachments.port,
+    budget: { availableTokens: 15 },
+  })
+  assert.ok(composed.includes('【附件：摘要.txt】\nABCD'))
+  assert.ok(composed.includes('【附件：长篇报告.docx，已截断 '))
+  assert.ok(composed.endsWith('请总结这两份材料的要点'), '用户原始提问必须拼接在附件上下文之后')
 
   // 发送成功后草稿附件应已清空
   assert.equal(ports.rich.getAttachments().length, 0)
@@ -526,8 +560,8 @@ test('W15-04-C2 | 切到官方渠道（deepseek-official）带文档附件发送
   assert.equal(sendCalls[0].text, '移除文档后只发这段正文', '发出的正文不含被移除的文档内容')
 })
 
-test('W15-04-C3 | 通过 ChatScreenCore 全链路驱动：挂附件后 core.actions.submit() 走完状态机与上下文注入', async () => {
-  const { container, sendCalls } = createTestContainer()
+test('W15-04-C3 | 通过 ChatScreenCore 全链路驱动：挂附件后 core.actions.submit() 走完状态机，提问只存文字、正文进附件库', async () => {
+  const { container, sendCalls, attachmentTexts } = createTestContainer()
   const ports = wiring.createChatScreenPorts(container, {
     sessionId: 'session-source',
     providerKind: 'third-party',
@@ -542,6 +576,8 @@ test('W15-04-C3 | 通过 ChatScreenCore 全链路驱动：挂附件后 core.acti
       kind: 'document',
       status: 'parsed',
       text: 'ERROR 42: connection reset',
+      sha256: 'c'.repeat(64),
+      file: { id: 'att:' + 'c'.repeat(64), serverId: '', name: '日志.txt', size: 26, isImage: false, mimeType: 'text/plain' },
     },
   ])
 
@@ -550,8 +586,9 @@ test('W15-04-C3 | 通过 ChatScreenCore 全链路驱动：挂附件后 core.acti
   await new Promise((resolve) => setImmediate(resolve))
 
   assert.equal(sendCalls.length, 1)
-  assert.ok(sendCalls[0].text.includes('【附件：日志.txt】\nERROR 42: connection reset'))
-  assert.ok(sendCalls[0].text.includes('帮我看看这行报错'))
+  assert.equal(sendCalls[0].text, '帮我看看这行报错', '提问内容只存用户文字')
+  assert.equal(sendCalls[0].files[0].name, '日志.txt')
+  assert.equal(attachmentTexts.get('att:' + 'c'.repeat(64)).text, 'ERROR 42: connection reset')
   core.dispose()
 })
 
@@ -567,7 +604,12 @@ test('W15-04-D1 | ChatWorkbench.tsx 与 ChatComposer.tsx 已挂载 RichMessageBo
   assert.match(workbenchSrc, /<RichMessageBody\b/, 'ChatWorkbench 必须挂载 RichMessageBody')
   assert.match(workbenchSrc, /<BranchFromHereEntry\b/, 'ChatWorkbench 必须在消息下方挂载 BranchFromHereEntry')
   assert.match(workbenchSrc, /<BranchFromHereDialog\b/, 'ChatWorkbench 必须挂载 BranchFromHereDialog')
-  assert.match(workbenchSrc, /<MessageBubble\b/, 'ChatWorkbench 必须保留 MessageBubble 既有契约')
+  // 契约更新（旧 APK 复刻）：工作台的消息行不再直接挂 chat/MessageBubble（那是「流式增量提交」性能契约组件，
+  // 无附件卡 / 就地编辑器 / 首条呼吸区），而是挂 components/ChatBubble（旧版 UserMessage/AssistantMessage 视觉复刻，
+  // 同样 React.memo 浅比较、同样暴露 renderText 注入面）。保护意图不变：必须由「气泡组件 + renderText 注入」承载正文，
+  // 且 renderText 必须传入 RichMessageBody（上面已断言）。
+  assert.match(workbenchSrc, /<ChatBubble\b/, 'ChatWorkbench 必须挂载 ChatBubble（带 renderText 注入面的消息气泡契约）')
+  assert.match(workbenchSrc, /renderText=\{/, 'ChatBubble 必须通过 renderText 注入 RichMessageBody')
   assert.ok(!/useState\s*\(/.test(workbenchSrc), 'ChatWorkbench 不得引入独立 useState')
 
   // ChatComposer 挂载了 AttachmentTray 且保留全部既有 testID

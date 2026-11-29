@@ -60,6 +60,7 @@ export const w14_04Zh = {
   'chat.attachment.blocked.unknown': '无法确认当前渠道是否支持文档附件，按保守口径拦下',
   /** 有历史附件残留时的唯一出路 */
   'chat.attachment.removeAndSend': '移除并发送',
+  'chat.attachment.remove': '移除',
   /** 历史附件读不出来时的降级文案后缀 */
   'chat.attachment.unavailable': '附件不可用',
   'chat.attachment.degradedNotice': '有 {count} 个附件不可用，正文照常显示',
@@ -111,6 +112,7 @@ export const w14_04En: Readonly<Record<W14_04Key, string>> = Object.freeze({
   'chat.attachment.blocked.official': 'The official channel does not support document attachments',
   'chat.attachment.blocked.unknown': 'This channel’s document support is unknown, so it is blocked conservatively',
   'chat.attachment.removeAndSend': 'Remove and send',
+  'chat.attachment.remove': 'Remove',
   'chat.attachment.unavailable': 'attachment unavailable',
   'chat.attachment.degradedNotice': '{count} attachment(s) unavailable; the message text is still shown',
 

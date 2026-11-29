@@ -10,6 +10,7 @@
  * 改默认值属于行为变更，要有人明确拍板，不许在测试或调试里顺手改。
  * 测试/诊断要小上限，请通过调用方的 `maxBytes` 传入，不要动这个常量。
  */
+import { formatByteSize } from '../../../utils/formatBytes.js'
 import { DEFAULT_MAX_IMPORT_BYTES } from '../../limits.js'
 
 // 原导出路径保持不变；数值的单一来源已上移到 services/limits.ts（P2-2 解环）。
@@ -24,15 +25,8 @@ export const resolveMaxImportBytes = (value?: number): number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : DEFAULT_MAX_IMPORT_BYTES
 
 /**
- * 字节 → 人话（与界面 formatBytes 同档：KB 之前不换算成小数）。
+ * 字节 → 人话。分档规则收敛到 `utils/formatBytes.ts`（全仓唯一一份），这里只保留导出名与历史写法：
+ * 数字和单位之间不带空格（`205.0MB`），已有单测与超限文案都按这个写法断言。
  * 超限提示要把「实测体积」说出来（#195），本地文件与直链两条链路必须用同一把尺子。
  */
-export const formatImportBytes = (bytes: number): string => {
-  if (bytes < 1024) {
-    return `${bytes}B`
-  }
-  if (bytes < 1024 * 1024) {
-    return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)}KB`
-  }
-  return `${(bytes / 1024 / 1024).toFixed(1)}MB`
-}
+export const formatImportBytes = (bytes: number): string => formatByteSize(bytes, { separator: '' })

@@ -20,7 +20,7 @@
  */
 import type { ReactElement } from 'react'
 import { FlashList } from '@shopify/flash-list'
-import { StyleSheet, View } from 'react-native'
+import { StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native'
 
 import { useTokens } from '../theme/useTokens.js'
 
@@ -42,6 +42,12 @@ export interface ListProps<ItemT> {
   readonly pinNewContent: boolean
   readonly onScrollOffsets?: (offsets: ScrollOffsets) => void
   readonly onEndReached?: () => void
+  /**
+   * 列容器版式（旧版 `MessageList.module.css:83-88` `.column`：宽度 / `margin: 0 auto` /
+   * `padding-bottom`）。列宽由调用方按屏宽算好传进来 —— 本文件虽是「全库唯一认识列表实现的地方」，
+   * 但不该知道「消息列多宽」（那是 `tokens.layout` 的口径，属调用方的事）。
+   */
+  readonly contentStyle?: StyleProp<ViewStyle>
   readonly testID: string
 }
 
@@ -57,7 +63,6 @@ export const LIST_WINDOW = Object.freeze({
 })
 
 export function List<ItemT>(props: ListProps<ItemT>) {
-  const tokens = useTokens()
   return (
     <FlashList
       testID={props.testID}
@@ -83,7 +88,7 @@ export function List<ItemT>(props: ListProps<ItemT>) {
       ListHeaderComponent={props.header ?? undefined}
       ListFooterComponent={props.footer ?? undefined}
       ListEmptyComponent={props.empty}
-      contentContainerStyle={[styles.content, { paddingVertical: tokens.space.sm }]}
+      contentContainerStyle={[styles.content, props.contentStyle]}
       onScroll={(event) => {
         props.onScrollOffsets?.({
           offsetY: event.nativeEvent.contentOffset.y,
@@ -96,6 +101,13 @@ export function List<ItemT>(props: ListProps<ItemT>) {
 }
 
 const styles = StyleSheet.create({
+  /**
+   * 对应旧版 `MessageList.module.css:83-88` `.column` 里**只有**这一条与内容盒有关的声明：
+   * 空列表时列容器要撑满可视高（`.container { flex: 1; min-height: 0 }`，
+   * `MessageList.module.css:1-5`），否则空态会贴在顶部而不是居中。
+   * 旧版 `.column` 本身**没有**上下 padding（上留白来自首条消息的 `padding-top: 34px`、
+   * 下留白只有那 24px），所以这里不再自带 `paddingVertical` —— 之前那 8 是凭空来的。
+   */
   content: {
     flexGrow: 1,
   },

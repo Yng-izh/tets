@@ -140,7 +140,7 @@ test('C9/5 F7-13 没有 Key 时走设备码通道 /me 取 cid：只有 2xx + 合
   for (const item of CASES) {
     const recorder = createRecorder([item.reply])
     const cid = await fetchCustomerIdFromProfile({
-      base: 'https://apia.ecsafe.cn',
+      base: 'https://api.nekoai.com.cn',
       deviceId: DEVICE,
       transport: recorder.transport,
     })
@@ -153,7 +153,7 @@ test('C9/5 F7-13 没有 Key 时走设备码通道 /me 取 cid：只有 2xx + 合
   const empty = createRecorder([json(200, { customer_id: 10 })])
   assert.equal(
     await fetchCustomerIdFromProfile({
-      base: 'https://apia.ecsafe.cn',
+      base: 'https://api.nekoai.com.cn',
       deviceId: '  ',
       transport: empty.transport,
     }),

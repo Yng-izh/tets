@@ -1,5 +1,5 @@
 // [layer: unit | 依赖: 无（纯 Node，零浏览器） | 耗时: <1s] 说明见 tests/README.md
-// 「我们的渠道」卡密 / 支付服务（https://apia.ecsafe.cn）契约层单测（Issue #21）。
+// 「我们的渠道」卡密 / 支付服务（https://api.nekoai.com.cn）契约层单测（Issue #21）。
 // 只 import src/services/ours/api.ts，用假 transport 断言「发了什么请求、怎么解释响应」，
 // 完全不碰 DOM / Capacitor / 网络。
 //
@@ -55,7 +55,7 @@ const CARD_TAIL = CARD.slice(-4)
 const OUT_TRADE_NO = 'CP2026111816102637F0F8AA'
 const ORDER_TOKEN = 'Lsx2M8cBadOaJrXElnZBLISmtImUtfp9'
 /** 实测的 /buy 302 Location（2026-11-18，真实收银台地址结构） */
-const REAL_LOCATION = `https://pay.xiaodouap.cn/submit.php?pid=10268375&type=alipay&out_trade_no=${OUT_TRADE_NO}&notify_url=https%3A%2F%2Fapia.ecsafe.cn%2Fnotify&return_url=https%3A%2F%2Fapia.ecsafe.cn%2Freturn%3Fno%3D${OUT_TRADE_NO}%26order_token%3D${ORDER_TOKEN}&name=%E5%85%A5%E9%97%A8%E5%8C%85&money=3.00&sitename=muse2api&sign=da74773b105616c2eeed1821d788ab5b&sign_type=MD5`
+const REAL_LOCATION = `https://pay.xiaodouap.cn/submit.php?pid=10268375&type=alipay&out_trade_no=${OUT_TRADE_NO}&notify_url=https%3A%2F%2Fapi.nekoai.com.cn%2Fnotify&return_url=https%3A%2F%2Fapi.nekoai.com.cn%2Freturn%3Fno%3D${OUT_TRADE_NO}%26order_token%3D${ORDER_TOKEN}&name=%E5%85%A5%E9%97%A8%E5%8C%85&money=3.00&sitename=muse2api&sign=da74773b105616c2eeed1821d788ab5b&sign_type=MD5`
 
 const { failures, checks, ok, bad, eq, truthy } = createSelfCheck()
 
@@ -74,7 +74,7 @@ console.log('\n[1] 套餐：价格与积分取服务端，渲染模板可拼')
   eq(calls.length, 1, '只请求一次')
   eq(calls[0].method, 'GET', 'method')
   eq(calls[0].url, `${OURS_API_BASE}/api/plans`, '套餐 URL')
-  eq(OURS_API_BASE, 'https://apia.ecsafe.cn', '卡密服务走 HTTPS')
+  eq(OURS_API_BASE, 'https://api.nekoai.com.cn', '卡密服务走 HTTPS')
   eq(state.status, 'success', '状态')
   eq(state.plans.length, 2, 'enabled=false 的套餐被过滤')
   eq(state.plans[0].price, 3, '价格来自服务端（p1 = 3）')

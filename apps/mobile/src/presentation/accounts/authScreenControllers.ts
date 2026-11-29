@@ -13,7 +13,7 @@
  * 接不上时**不许假装成功**：控制器把 `{kind:'badResponse', message:'unsupported'}` 交给 ViewModel，
  * 由 `authErrors.ts` 归到 `unsupported`，界面显示「当前版本暂不支持」。这是失败关闭，不是没做完。
  */
-import { useCallback, useEffect, useMemo, useReducer, useState } from 'react'
+import { useCallback, useEffect, useReducer } from 'react'
 import type { AccountErrorBody } from '../../../../../src/features/accounts/index.js'
 
 import { ACCOUNT_TEST_IDS } from './accountTestIds.js'
@@ -40,8 +40,6 @@ import {
   resetRequestSubmission,
   type PasswordResetViewState,
 } from './passwordResetViewModel.js'
-import { selectAccountStatusView, selectProfileView, type AccountProfileSource } from './accountStatusViewModel.js'
-import type { QuotaNotice } from './legacyQuotaClaimNotice.js'
 
 const UNSUPPORTED: AccountErrorBody = { kind: 'badResponse', message: 'unsupported' }
 
@@ -368,143 +366,6 @@ export const usePasswordResetController = (
       onBackToRequest: () => dispatch({ type: 'backToRequest' }),
     },
   }
-}
-
-export interface ProfileController {
-  readonly loggingOut: boolean
-  readonly quotaNotice: QuotaNotice
-  readonly logoutAllErrorKey: string | null
-  readonly handlers: {
-    readonly onDismissQuotaNotice: () => void
-    readonly onLogout: () => void
-    readonly onLogoutAll: () => void
-  }
-}
-
-export const useProfileController = (
-  deps: AccountScreenDeps | null,
-  nav: { readonly onSignedOut: () => void },
-): ProfileController => {
-  const [loggingOut, setLoggingOut] = useState(false)
-  const [quotaNotice, setQuotaNotice] = useState<QuotaNotice>(() =>
-    deps === null
-      ? {
-          visible: false,
-          amountYuan: null,
-          messageKey: '',
-          params: {},
-          dismissKey: 'auth.quota.dismiss',
-        }
-      : deps.session.getQuotaNotice(),
-  )
-  const [logoutAllErrorKey, setLogoutAllErrorKey] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (deps !== null) {
-      setQuotaNotice(deps.session.getQuotaNotice())
-    }
-  }, [deps])
-
-  const onLogout = useCallback(() => {
-    if (deps === null) {
-      return
-    }
-    setLoggingOut(true)
-    void deps.session
-      .signOut()
-      .catch(() => undefined)
-      .finally(() => {
-        setLoggingOut(false)
-        nav.onSignedOut()
-      })
-  }, [deps, nav])
-
-  const onLogoutAll = useCallback(() => {
-    if (deps === null) {
-      return
-    }
-    setLoggingOut(true)
-    void deps.session
-      .signOutAllDevices()
-      .then((outcome) => {
-        setLogoutAllErrorKey(outcome.remoteRevoked ? null : 'auth.profile.logoutAllFailed')
-      })
-      .catch(() => {
-        setLogoutAllErrorKey('auth.profile.logoutAllFailed')
-      })
-      .finally(() => {
-        setLoggingOut(false)
-        nav.onSignedOut()
-      })
-  }, [deps, nav])
-
-  return {
-    loggingOut,
-    quotaNotice,
-    logoutAllErrorKey,
-    handlers: {
-      onDismissQuotaNotice: () => {
-        deps?.session.dismissQuotaNotice()
-        setQuotaNotice({ visible: false, amountYuan: null, messageKey: '', params: {}, dismissKey: 'auth.quota.dismiss' })
-      },
-      onLogout,
-      onLogoutAll,
-    },
-  }
-}
-
-/** 资料页的视图选择器（把快照 + 资料 + 时刻拼成两个纯视图；若传入的 profile 为 null 且网关提供了 fetchProfile，则自动拉取） */
-export const useProfileView = (
-  deps: AccountScreenDeps | null,
-  profile: AccountProfileSource | null,
-  nowMs: number,
-): { readonly status: ReturnType<typeof selectAccountStatusView>; readonly profile: ReturnType<typeof selectProfileView> } => {
-  const [remoteProfile, setRemoteProfile] = useState<AccountProfileSource | null>(null)
-
-  useEffect(() => {
-    if (profile !== null || deps === null) {
-      return
-    }
-    let cancelled = false
-    const loadProfile =
-      deps.fetchProfile !== undefined && deps.fetchProfile !== null
-        ? deps.fetchProfile()
-        : deps.extras !== null
-          ? deps.extras.fetchProfile().then((res) => (res.ok ? res.profile : null))
-          : null
-    if (loadProfile === null) {
-      return
-    }
-    void loadProfile
-      .then((loaded) => {
-        if (!cancelled && loaded !== null) {
-          setRemoteProfile(loaded)
-        }
-      })
-      .catch(() => undefined)
-    return () => {
-      cancelled = true
-    }
-  }, [deps, profile])
-
-  const effectiveProfile = profile ?? remoteProfile
-
-  return useMemo(() => {
-    const snapshot = deps === null ? null : deps.session.getSnapshot()
-    const fallback = {
-      epoch: 0,
-      phase: 'signedOut' as const,
-      identity: null,
-      token: null,
-      modelKey: { ownerAccountId: null, key: null },
-      lastError: null,
-    }
-    const safeSnapshot = snapshot ?? fallback
-    return {
-      status: selectAccountStatusView(safeSnapshot, nowMs),
-      profile: selectProfileView(safeSnapshot, effectiveProfile, nowMs),
-    }
-  }, [deps, effectiveProfile, nowMs])
 }
 
 export const AUTH_SCREEN_TEST_IDS = ACCOUNT_TEST_IDS

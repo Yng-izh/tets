@@ -4,9 +4,9 @@
 >
 > **快照基准：`acf6826`**（`origin/main` tip，2026-11-19 12:28:21 +0800）· 采集时间：2026-11-19 18:55 (+0800)
 >
-> **扫描范围**：`src/**` 的 **532** 个源文件。
+> **扫描范围**：`src/**` 的 **534** 个源文件。
 >
-> 拆分：`.ts` **473** / `.tsx` **58** / `.html` **1** = **532**（按实时复算：`src/**` 去 vendored 后的 `.ts / .tsx / .html` 全量）。上一版写 282，差额 5 个源文件是 W6-A/B/C 合入后新增的（`services/net/probe.ts`、`services/chat/pure/autoTitleQueue.ts`、`components/settings/restoreEntry.ts`、`components/settings/RestoreSnapshots.tsx`、`components/settings/ArchivePassphraseField.tsx`）。
+> 拆分：`.ts` **475** / `.tsx` **58** / `.html` **1** = **534**（按实时复算：`src/**` 去 vendored 后的 `.ts / .tsx / .html` 全量）。上一版写 282，差额 5 个源文件是 W6-A/B/C 合入后新增的（`services/net/probe.ts`、`services/chat/pure/autoTitleQueue.ts`、`components/settings/restoreEntry.ts`、`components/settings/RestoreSnapshots.tsx`、`components/settings/ArchivePassphraseField.tsx`）。
 >
 > **本盘点只审计、只出单、只做工具，不修任何代码。** 每条真实漏洞都另开独立 Issue（见「真实漏洞与拆单」），修复在各自单里做，不在 #209 的 PR 里改产品代码。
 >
@@ -87,7 +87,7 @@
 | `src/services/api/sse.ts:218` | ReadableStream.getReader 引入于 Chrome 43，83 必有；真正要防的是 body 为 null | 3 | 低 | 已有兜底 |
 | `src/services/appUpdate.ts:79` | registerPlugin 一定返回代理对象，但原生侧没注册时调用只会 reject；插件在不在要探测 | 3 | 中 | 需动态验证 |
 | `src/services/appUpdate.ts:80` | @capacitor/core 随包发布，函数一定在；native-bridge 没注入时会退化成 "web" | 3 | 低 | 已有兜底 |
-| `src/services/attachments.ts:235` | AbortController 引入于 Chrome 66，83 必有（启动守卫也把它列进 REQUIRED）（启动守卫也把它列进 REQUIRED） | 3 | 低 | 已有兜底 |
+| `src/services/attachments.ts:236` | AbortController 引入于 Chrome 66，83 必有（启动守卫也把它列进 REQUIRED）（启动守卫也把它列进 REQUIRED） | 3 | 低 | 已有兜底 |
 | `src/services/chat/appAssets.ts:14` | createImageBitmap 引入于 Chrome 50，83 必有 | 3 | 低 | 已有兜底 |
 | `src/services/chat/appAssets.ts:16` | createImageBitmap 引入于 Chrome 50，83 必有 | 3 | 低 | 已有兜底 |
 | `src/services/chat/appAssets.ts:22` | URL.createObjectURL 引入于 Chrome 8，83 必有 | 3 | 低 | 已有兜底 |

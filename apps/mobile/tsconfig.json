@@ -30,12 +30,26 @@
       "react/jsx-dev-runtime": ["./node_modules/@types/react/jsx-dev-runtime.d.ts"],
       "react-native": ["./node_modules/react-native/types_generated/index.d.ts"],
       "react-native-reanimated": ["./node_modules/react-native-reanimated/lib/typescript/index.d.ts"],
-      "@shopify/flash-list": ["./node_modules/@shopify/flash-list/dist/index.d.ts"]
+      // 图标集（packages/ui-native/src/icons）用 react-native-svg 画 SVG。它和其他 RN 依赖一样
+      // 只装在 apps/mobile/node_modules，从 packages/ui-native/src 往上找 node_modules 走不到，
+      // 所以必须在这里钉一条 —— 与上面 react-native / reanimated 同理。
+      "react-native-svg": ["./node_modules/react-native-svg/lib/typescript/index.d.ts"],
+      "@shopify/flash-list": ["./node_modules/@shopify/flash-list/dist/index.d.ts"],
+      // W11 补盲（`app` 纳入 include 后暴露）：路由树 → 装配层 → 原生端口会一路 import
+      // `src/infrastructure/platform/native/*`，而 TS 从那份源码往上找 node_modules 只能走到
+      // 仓库根，根树没有 expo-*（它们只装在 apps/mobile/node_modules），于是三个端口全报
+      // TS2307。三条映射把模块钉到本 app 的那份，与上面 react-native 同理。
+      "expo-file-system": ["./node_modules/expo-file-system/build/index.d.ts"],
+      "expo-secure-store": ["./node_modules/expo-secure-store/build/SecureStore.d.ts"],
+      "expo-sqlite": ["./node_modules/expo-sqlite/build/index.d.ts"]
     }
   },
   // W9-05 起装配层会 import F01–F15 的公开入口，那些文件引用 rspack DefinePlugin 注入的
   // `__ENDPOINTS__` / `__APP_VERSION__` 等标识符。它们的声明在根 `src/env.d.ts`，而 include 只列了
   // `apps/mobile/src`，所以必须显式把这份 d.ts 收进来 —— 否则移动端类型门禁会因为「看不见别人的
   // 全局声明」而报一堆 TS2304（与本次改动无关的假红）。只收声明文件，不把整个根 src 拉进来。
-  "include": ["src", "../../packages/ui-native/src", "../../src/env.d.ts"]
+  // W11 补盲：`app` 是 Expo Router 的路由树（`_layout.tsx` / `index.tsx` / `(auth)/**` / `(main)/**`）。
+  // 以前这里只列了 `src`，导致所有路由页**从未被 tsc 检查过** —— 装配接线、
+  // 屏幕 Props、路由参数写错都只能在真机上炸。现在一并纳入门禁。
+  "include": ["src", "app", "../../packages/ui-native/src", "../../src/env.d.ts"]
 }

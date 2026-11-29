@@ -545,6 +545,52 @@ test('装配：会话读不出来时报错，不当成空会话', async () => {
   core.dispose()
 })
 
+test('装配：会话盘上已经没有（被删后路由残留）且壳给了降级出口 → 降级为新对话，不进 blocked 死状态', async () => {
+  const missing = []
+  const logs = []
+  const harness = makePorts({
+    sessionId: 'deleted-1',
+    loadResult: { ok: false, code: 'session-not-found', message: 'session deleted-1 不在存储里' },
+  })
+  harness.ports.onSessionMissing = (id) => missing.push(id)
+  harness.ports.log = (event, detail) => logs.push({ event, detail })
+  const core = coreModule.createChatScreenCore(harness.ports)
+  await core.boot()
+  await flush()
+
+  const view = core.getSnapshot()
+  assert.deepEqual(missing, ['deleted-1'], '必须把缺的会话 id 交给壳去换路由')
+  assert.equal(view.error, null, '错误不再占满界面（红色横幅不出现）')
+  assert.notEqual(view.blockedReason, 'session-missing', '不得停在「会话还没读出来」')
+  const fresh = await booted({ loadResult: { ok: true, session: null } })
+  assert.equal(view.blockedReason, fresh.core.getSnapshot().blockedReason, '降级后与全新对话完全同态（只是「还没输入」，不是错误）')
+  fresh.core.dispose()
+  assert.equal(view.messages.length, 0)
+  assert.equal(logs[0]?.event, 'chat.session-missing', '错误只留日志')
+  assert.equal(logs[0]?.detail.sessionId, 'deleted-1')
+  core.dispose()
+
+  // 负向对照：壳没给降级出口时仍然失败关闭（不把读不到当成空会话）
+  const { core: closed } = await booted({
+    loadResult: { ok: false, code: 'session-not-found', message: '没有这条会话' },
+  })
+  assert.equal(closed.getSnapshot().blockedReason, 'session-missing')
+  closed.dispose()
+
+  // 只有 session-not-found 才降级：存储故障（可重试）依旧是错误态，不能悄悄换成新对话
+  const storeFailure = makePorts({
+    loadResult: { ok: false, code: 'session-store-failed', message: '存储坏了' },
+  })
+  const calledFor = []
+  storeFailure.ports.onSessionMissing = (id) => calledFor.push(id)
+  const failedCore = coreModule.createChatScreenCore(storeFailure.ports)
+  await failedCore.boot()
+  await flush()
+  assert.deepEqual(calledFor, [], '存储故障不是「会话被删了」，不得降级')
+  assert.equal(failedCore.getSnapshot().error?.code, 'session-store-failed')
+  failedCore.dispose()
+})
+
 test('装配：load 抛错也落成错误态（不炸屏幕）', async () => {
   const { core } = await booted({ loadThrows: true })
   const view = core.getSnapshot()

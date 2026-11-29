@@ -216,7 +216,7 @@ const matchesPathPrefix = (requestPath: string, basePath: string): boolean => {
 /**
  * 把一次请求的地址映射成端点键。
  *
- * W15-07：支持同域名多路径网关（如 `https://apia.ecsafe.cn/v1/chat` vs `/v1/invite` vs `/v1/feedback`）：
+ * W15-07：支持同域名多路径网关（如 `https://api.nekoai.com.cn/v1/chat` vs `/v1/invite` vs `/v1/feedback`）：
  *   1. 优先在同 `origin` 下按**完整前缀（origin + 非空 pathname 前缀）最长匹配**；
  *   2. 若没有任何非空 pathname 前缀命中，再回退到同 `origin` 下无路径（根路径 `/`）的端点，或首个同 `origin` 端点；
  * 既 100% 兼容现有不同端口的端点表，又避免同网关域名下所有请求全部塌缩成 `chatBaseUrl`。

@@ -17,6 +17,7 @@ import { StyleSheet, Text, View } from 'react-native'
 import type { RootContainer } from './composeRoot.js'
 import type { ShellState } from './bootController.js'
 import type { StartupRecoveryReport } from './startupRecovery.js'
+import type { ShellUpdateGate } from './updateGateRuntime.js'
 
 /** 语义色板（最小集合）。key 是语义名，不是颜色名——暗色/高对比只改这里。 */
 export type MobileTheme = {
@@ -83,6 +84,10 @@ export const useReadingSettings = (): ReadingContextValue => {
  *   · `readOnly`   —— 只读安全模式。**由壳判定**，页面只读它，不自己判（否则两处判定迟早不一致）；
  *   · `startupRecovery` —— 启动恢复报告（几条、每条多少字、失败原因）。数据保护屏把它显示出来，
  *                    失败时那句「未保存内容可能丢失」必须原样出现，不许被吞。
+ *   · `updateGate` —— 强制更新门禁的结果（含目标版本号 `requiredVersionCode`）。
+ *                    `readOnly` 的语义不变：它只回答「现在要不要锁」；门禁命中时壳把 `readOnly`
+ *                    置为 true，同时把「为什么锁、要升到哪一版」放在这里给弹窗与设置页读。
+ *                    未检查完 / 检查失败 / 不强制 = `NO_UPDATE_GATE`（放行，绝不因拉取失败锁人）。
  *
  * 与 `useReadingSettings` 同一口径：没有 Provider 就抛错，不给「看起来能用」的默认值。
  */
@@ -91,6 +96,7 @@ export type ShellRuntime = {
   readonly container: RootContainer | null
   readonly readOnly: boolean
   readonly startupRecovery: StartupRecoveryReport | null
+  readonly updateGate: ShellUpdateGate
 }
 
 const ShellRuntimeContext = createContext<ShellRuntime | undefined>(undefined)

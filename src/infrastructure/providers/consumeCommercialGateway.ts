@@ -309,27 +309,104 @@ const badResponse = <T>(endpoint: string, detail: string): ConsumeResult<T> => (
   error: err('bad-response', `${endpoint} 响应缺字段：${detail}`, null, false),
 })
 
-const normalizeKey = (data: unknown, source: 'issued' | 'existing'): ConsumeResult<ConsumeKeyView> => {
+/**
+ * 服务端响应信封解包（服务端实测形态：扁平 `{ code, message, data }`）。
+ *
+ * 三种形态都要兼容：
+ *   1. `{ code: 0, message: 'success', data: {...} }` → 取 `data`（`/api/v1/keys` 的真实返回）；
+ *   2. 顶层直出（现有单测 fixture：`{ key }` / `{ items }`）→ 原样返回；
+ *   3. `{ code: <非 0>, message: '...' }` → 业务错误。
+ *
+ * `message` **不进错误文案**：那是服务端返回的不可信正文（可能回显卡密 / 令牌），
+ * 只把数字 `code` 记进 message，便于排查又不夹带正文。
+ */
+type UnwrappedPayload =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly error: ConsumeGatewayError }
+
+const unwrapEnvelope = (data: unknown, endpoint: string): UnwrappedPayload => {
   const record = asRecord(data)
-  const secret = pickString(record, ['key', 'secret', 'apiKey', 'api_key'])
+  const code = record === null ? null : record['code']
+  if (record === null || typeof code !== 'number' || !Number.isFinite(code)) {
+    return { ok: true, value: data }
+  }
+  if (code !== 0) {
+    return {
+      ok: false,
+      error: err('bad-response', `${endpoint} 业务错误（code=${Math.round(code)}）`, null, false),
+    }
+  }
+  // `code === 0` 但没有 `data` 字段：把整个对象当载荷（扁平形态兼容）
+  return { ok: true, value: 'data' in record ? record['data'] : record }
+}
+
+/** 单条 Key 条目的字段提取（信封解包之后调用） */
+const keyViewOf = (entry: Record<string, unknown>, source: 'issued' | 'existing'): ConsumeResult<ConsumeKeyView> => {
+  const secret = pickString(entry, ['key', 'secret', 'apiKey', 'api_key'])
   if (secret === null) {
     return badResponse<ConsumeKeyView>('keys', 'key')
   }
-  const declaredTail = pickString(record, ['tail', 'keyTail', 'key_tail'])
+  const declaredTail = pickString(entry, ['tail', 'keyTail', 'key_tail'])
   const tail = declaredTail === null ? secret.slice(-4) : declaredTail.slice(-4)
   return {
     ok: true,
     value: {
       secret,
       tail,
-      issuedAtMs: pickTimestamp(record, ['issuedAtMs', 'issued_at_ms', 'issuedAt', 'createdAtMs', 'created_at']),
+      issuedAtMs: pickTimestamp(entry, ['issuedAtMs', 'issued_at_ms', 'issuedAt', 'createdAtMs', 'created_at']),
       source,
     },
   }
 }
 
+/** 「服务端还没有可用 Key」= `not-found`（不是响应损坏）：调用方据此去领取新建 */
+const keyNotFound = (): ConsumeResult<ConsumeKeyView> => ({
+  ok: false,
+  error: err('not-found', 'keys 服务端没有可用的托管 Key', null, false),
+})
+
+/**
+ * 归一化托管 Key。
+ *
+ * 服务端 `GET /api/v1/keys` 的真实形态是 `{ code: 0, data: { items: [...] } }` ——
+ * Key 在 `data.items[]` 里，**不在顶层**；同时保留对「顶层直接有 key」的兼容（单测 fixture）。
+ * 列表里优先取 `status === 'active'` 的第一条，没有 active 就取第一条；
+ * 列表为空或拿不到任何条目 = 还没领过，返回 `not-found`（接口注释一直这么承诺）。
+ */
+const normalizeKey = (data: unknown, source: 'issued' | 'existing'): ConsumeResult<ConsumeKeyView> => {
+  const unwrapped = unwrapEnvelope(data, 'keys')
+  if (!unwrapped.ok) {
+    return { ok: false, error: unwrapped.error }
+  }
+  const payload = unwrapped.value
+  const record = asRecord(payload)
+  const list = pickList(payload) ?? pickList(record === null ? null : record['items'])
+
+  if (list !== null) {
+    const entries: Record<string, unknown>[] = []
+    for (const item of list) {
+      const entry = asRecord(item)
+      if (entry !== null) {
+        entries.push(entry)
+      }
+    }
+    if (entries.length === 0) {
+      return keyNotFound()
+    }
+    const active = entries.find((entry) => pickString(entry, ['status', 'state']) === 'active')
+    return keyViewOf(active ?? entries[0], source)
+  }
+
+  if (record === null || pickString(record, ['key', 'secret', 'apiKey', 'api_key']) === null) {
+    return keyNotFound()
+  }
+  return keyViewOf(record, source)
+}
+
 const normalizeOrder = (data: unknown): ConsumeOrderView | null => {
-  const record = asRecord(data)
+  // 同一份信封口径：`{ code, data }` 与顶层直出都能认；业务错误当作「拿不到条目」
+  const unwrapped = unwrapEnvelope(data, 'orders')
+  const record = unwrapped.ok ? asRecord(unwrapped.value) : null
   const orderId = pickString(record, ['orderId', 'order_id', 'id'])
   if (orderId === null) {
     return null
@@ -348,8 +425,13 @@ const normalizeOrderPage = (
   data: unknown,
   query: Required<Pick<ConsumeOrderQuery, 'page' | 'pageSize'>>
 ): ConsumeResult<ConsumeOrderPage> => {
-  const record = asRecord(data)
-  const list = pickList(data) ?? pickList(record === null ? null : record.items) ?? pickList(record === null ? null : record.list) ?? pickList(record === null ? null : record.orders) ?? pickList(record === null ? null : record.data)
+  const unwrapped = unwrapEnvelope(data, 'orders')
+  if (!unwrapped.ok) {
+    return { ok: false, error: unwrapped.error }
+  }
+  const payload = unwrapped.value
+  const record = asRecord(payload)
+  const list = pickList(payload) ?? pickList(record === null ? null : record.items) ?? pickList(record === null ? null : record.list) ?? pickList(record === null ? null : record.orders) ?? pickList(record === null ? null : record.data)
   if (list === null) {
     return badResponse<ConsumeOrderPage>('orders', 'items')
   }
@@ -376,7 +458,11 @@ const normalizeOrderPage = (
 }
 
 const normalizeUsage = (data: unknown): ConsumeResult<ConsumeUsageView> => {
-  const record = asRecord(data)
+  const unwrapped = unwrapEnvelope(data, 'usage')
+  if (!unwrapped.ok) {
+    return { ok: false, error: unwrapped.error }
+  }
+  const record = asRecord(unwrapped.value)
   const points = pickNumber(record, ['points', 'usedPoints', 'used_points', 'used'])
   if (points === null) {
     return badResponse<ConsumeUsageView>('usage', 'points')
@@ -395,8 +481,14 @@ const normalizeUsage = (data: unknown): ConsumeResult<ConsumeUsageView> => {
 const normalizeHistory = (
   data: unknown
 ): { readonly found: boolean; readonly points: number | null; readonly orderId: string | null } => {
-  const record = asRecord(data)
-  const list = pickList(data) ?? pickList(record === null ? null : record.items) ?? pickList(record === null ? null : record.records) ?? pickList(record === null ? null : record.history)
+  const unwrapped = unwrapEnvelope(data, 'redeem-history')
+  if (!unwrapped.ok) {
+    // 业务错误 = 查不到这一笔：保守落「未到账」，交给 `pending` 语义（绝不当成已到账）
+    return { found: false, points: null, orderId: null }
+  }
+  const payload = unwrapped.value
+  const record = asRecord(payload)
+  const list = pickList(payload) ?? pickList(record === null ? null : record.items) ?? pickList(record === null ? null : record.records) ?? pickList(record === null ? null : record.history)
   const first = list !== null && list.length > 0 ? list[0] : record
   const entry = asRecord(first)
   if (entry === null) {
@@ -415,6 +507,17 @@ const normalizeHistory = (
 }
 
 // ───────────────────────────── 工厂 ─────────────────────────────
+
+/**
+ * 新建托管 Key 的请求体（`POST /api/v1/keys`）**必须带 `name`**：
+ * 服务端 `CreateAPIKeyRequest.Name` 是 required，传 `{}` 会被 400 拒掉
+ * （实测：`Field validation for 'Name' failed on the 'required' tag`）。
+ * 带随机后缀是避免服务端按名字重名；不引入依赖，用 `Date.now()` + `Math.random()`。
+ */
+const managedKeyName = (): string => {
+  const suffix = `${Date.now().toString(36)}${Math.random().toString(16).slice(2, 10)}`
+  return suffix === '' ? 'jingluo-mobile' : `jingluo-mobile-${suffix}`
+}
 
 export const createConsumeCommercialGateway = (deps: ConsumeGatewayDeps): ConsumeCommercialGateway => {
   const fetchHistory = async (
@@ -444,7 +547,10 @@ export const createConsumeCommercialGateway = (deps: ConsumeGatewayDeps): Consum
 
   return {
     async claimManagedKey() {
-      const call = await requestJson(deps, 'keys', CONSUME_PATHS.keys, { method: 'POST', body: {} })
+      const call = await requestJson(deps, 'keys', CONSUME_PATHS.keys, {
+        method: 'POST',
+        body: { name: managedKeyName() },
+      })
       if (!call.ok) {
         return call
       }

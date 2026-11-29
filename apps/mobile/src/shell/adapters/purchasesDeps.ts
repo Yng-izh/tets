@@ -199,8 +199,9 @@ export type MobilePurchasesDepsInput = MobileOrderGatewayInput & {
 }
 
 export const createMobilePurchasesDeps = (input: MobilePurchasesDepsInput): PurchasesDeps => {
-  const nowMs = input.clock ? () => input.clock!.nowMs() : (input.nowMs ?? Date.now)
-  const clock: ClockPort = input.clock ?? { nowMs }
+  const inputClock = input.clock
+  const nowMs = inputClock ? () => inputClock.nowMs() : (input.nowMs ?? Date.now)
+  const clock: ClockPort = inputClock ?? { nowMs }
   const ledger = input.ledger ?? createLedger()
   const wallet: BalanceRefreshPort = input.wallet ?? {
     requestBalanceRefresh: (reason) => {

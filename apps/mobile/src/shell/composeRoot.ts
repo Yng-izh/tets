@@ -41,21 +41,17 @@ import type { SnapshotInfo } from '../../../../src/services/chat/protection/rest
 import type { NetworkPort } from '../../../../src/services/net/port.js'
 import type { FilePort } from '../../../../src/services/platform/filePort.js'
 import type { SecureStorePort } from '../../../../src/services/platform/secureStore.js'
-import {
-  APP_UPDATE_PORT_METHODS,
-  CHECKOUT_PORT_METHODS,
-  CLIPBOARD_AUDIO_PORT_METHODS,
-  DEVICE_IDENTITY_PORT_METHODS,
-  LIFECYCLE_PORT_METHODS,
-} from '../../../../src/infrastructure/platform/index.js'
-import type {
-  AppUpdatePort,
-  Capability as PortCapability,
-  CheckoutPort,
-  ClipboardAudioPort,
-  DeviceIdentityPort,
-  LifecyclePort,
-} from '../../../../src/infrastructure/platform/index.js'
+import { APP_UPDATE_PORT_METHODS } from '../../../../src/infrastructure/platform/appUpdatePort.js'
+import type { AppUpdatePort } from '../../../../src/infrastructure/platform/appUpdatePort.js'
+import type { Capability as PortCapability } from '../../../../src/infrastructure/platform/capability.js'
+import { CHECKOUT_PORT_METHODS } from '../../../../src/infrastructure/platform/checkoutPort.js'
+import type { CheckoutPort } from '../../../../src/infrastructure/platform/checkoutPort.js'
+import { CLIPBOARD_AUDIO_PORT_METHODS } from '../../../../src/infrastructure/platform/clipboardAudioPort.js'
+import type { ClipboardAudioPort } from '../../../../src/infrastructure/platform/clipboardAudioPort.js'
+import { DEVICE_IDENTITY_PORT_METHODS } from '../../../../src/infrastructure/platform/deviceIdentityPort.js'
+import type { DeviceIdentityPort } from '../../../../src/infrastructure/platform/deviceIdentityPort.js'
+import { LIFECYCLE_PORT_METHODS } from '../../../../src/infrastructure/platform/lifecyclePort.js'
+import type { LifecyclePort } from '../../../../src/infrastructure/platform/lifecyclePort.js'
 import { assembleFeatureContainers } from './assembleFeatures.js'
 import type { FeatureContainers } from './assembleFeatures.js'
 import { assertFeaturePorts } from './featurePorts.js'
@@ -167,6 +163,16 @@ export type MobilePorts = {
    * 否则用例跑到运行时才炸，爆炸点离缺端口的地方已经很远了。
    */
   readonly features: FeaturePorts
+  /**
+   * 读本机 SQLite 的库级版本（`PRAGMA user_version`）。
+   * 设置页「数据库版本」用这一口拿真值；没注入就如实显示「读不到」，不回退成编造的数字。
+   */
+  readonly readDatabaseVersion?: () => Promise<number | null>
+  /**
+   * 会话自动标题：文本 → 标题。**永远给得出结果**（模型那头不成会回退本地截取首条消息），
+   * 空串表示这条文本没有可用文字（例如只发了附件），调用方保持「新对话」不动。
+   */
+  readonly generateSessionTitle?: (text: string) => Promise<string>
 }
 
 export type RootEnvironment = {

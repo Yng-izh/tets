@@ -36,11 +36,31 @@ export type ProtectionCardTone = 'ok' | 'warning' | 'danger'
 export interface ProtectionCardRow {
   readonly id: ProtectionCardRowId
   readonly labelKey: string
-  readonly valueKey: string
-  /** 需要直接渲染的数字/串；null 时屏幕显示 valueKey 的文案 */
+  /**
+   * 值的 i18n key；`null` = 这一行的值不是文案（例如格式化后的时间），只能由 `valueText` / `valueMs` 给出。
+   *
+   * 「上次备份」行早先把这里也写成 `protection.card.lastBackup`（文案就是「上次备份」），
+   * 于是界面上是「上次备份 / 上次备份」—— 标签自己回答自己，时间完全不见了。
+   */
+  readonly valueKey: string | null
+  /**
+   * `valueKey` / `detailKey` 文案里要填的占位符（同一份参数两处通用）。
+   *
+   * 为什么占位符要在屏幕侧手填：`t()` 的签名是 `(key: string) => string`，不接参数。
+   * 不填的后果不是「少一句话」，而是值列里原样印着 `第 {generation} 代（共 {points} 个恢复点）`。
+   */
+  readonly params?: Readonly<Record<string, string>> | null
+  /** 需要直接渲染的数字/串；null 时按 `valueMs` → `valueKey` 的顺序决定 */
   readonly valueText: string | null
-  /** 「还剩多少」这类附带说明（已格式化）；没有就 null */
+  /**
+   * 毫秒时间戳。本文件是纯函数、不读 Date（见文件头），所以格式化放在屏幕侧：
+   * `ProtectionScreen.formatTimestamp` 按**设备时区**转成 `YYYY-MM-DD HH:mm`。
+   */
+  readonly valueMs?: number | null
+  /** 已格式化好的附带说明（弱化小字）；没有就 null */
   readonly detailText: string | null
+  /** 需要 i18n + 占位符的附带说明（仅在 `detailText` 为 null 时使用） */
+  readonly detailKey?: string | null
   readonly tone: ProtectionCardTone
 }
 
@@ -88,27 +108,48 @@ export const buildProtectionStatusCard = (facts: ProtectionCardFacts): Protectio
       tone: facts.encryption === 'on' ? 'ok' : facts.encryption === 'off' ? 'warning' : 'warning',
     },
     {
+      // 「上次备份」的值必须是**时间**：值列只给时间戳（屏幕侧按设备时区格式化），
+      // 没备份过才退回到 `protection.card.lastBackup.never`（「还没有备份过」）。
+      // 早先这一行 valueKey 也指向 `protection.card.lastBackup`，界面上就是「上次备份 / 上次备份」；
+      // 而时间被塞进没人渲染的 detailText（还是 13 位毫秒数），等于时间信息全丢。
       id: 'lastBackup',
       labelKey: 'protection.card.lastBackup',
-      valueKey: facts.lastBackupAtMs === null ? 'protection.card.lastBackup.never' : 'protection.card.lastBackup',
+      valueKey: facts.lastBackupAtMs === null ? 'protection.card.lastBackup.never' : null,
+      valueMs: facts.lastBackupAtMs,
       valueText: null,
-      detailText: facts.lastBackupAtMs === null ? null : String(facts.lastBackupAtMs),
+      detailText: null,
       tone: facts.lastBackupAtMs === null ? 'danger' : 'ok',
     },
     {
+      // 有恢复点：照 `protection.card.generation.value`（「第 {generation} 代（共 {points} 个恢复点）」）填；
+      // 没有恢复点：值列只给 `—`，**不许**把整句空态文案（「还没有恢复点（点「立即备份」生成第一份）」）
+      // 塞进值列 —— 那是一句话，挤在值列里会把标签压成竖排。
       id: 'generation',
       labelKey: 'protection.card.generation',
-      valueKey: hasGeneration ? 'protection.card.generation.value' : 'protection.points.empty',
-      valueText: hasGeneration ? String(facts.generation) : null,
-      detailText: hasGeneration ? String(facts.points) : null,
+      valueKey: hasGeneration ? 'protection.card.generation.value' : null,
+      params: hasGeneration
+        ? { generation: String(facts.generation as number), points: String(facts.points) }
+        : null,
+      valueText: hasGeneration ? null : '—',
+      detailText: null,
       tone: hasGeneration ? 'ok' : 'warning',
     },
     {
+      // 值列只放字节数（短），余量说明放到 detailKey 那一行弱化小字。
+      // 早先 headroom 只被格式化进 detailText，而屏幕从不渲染 detailText ——
+      // 「其中这么多要留作余量」这句补充说明永远看不到，用户只看到「可用 12 GB」。
       id: 'freeSpace',
       labelKey: 'protection.card.freeSpace',
-      valueKey: freeKnown ? 'protection.card.freeSpace.value' : 'protection.card.freeSpace.unknown',
+      valueKey: freeKnown ? null : 'protection.card.freeSpace.unknown',
       valueText: freeKnown ? formatBytes(facts.freeBytes as number) : null,
-      detailText: headroomBytes === null ? null : formatBytes(headroomBytes),
+      detailKey: freeKnown ? 'protection.card.freeSpace.value' : null,
+      params: freeKnown
+        ? {
+            free: formatBytes(facts.freeBytes as number),
+            headroom: headroomBytes === null ? '—' : formatBytes(headroomBytes),
+          }
+        : null,
+      detailText: null,
       tone: freeKnown ? 'ok' : 'warning',
     },
   ]

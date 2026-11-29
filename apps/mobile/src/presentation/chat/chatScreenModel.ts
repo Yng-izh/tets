@@ -25,6 +25,7 @@ import { getReplyText } from '../../../../../src/services/chat/pure/reply.js'
 import type { RecoveryState } from './checkpointRecovery.js'
 import { IDLE_RECOVERY } from './checkpointRecovery.js'
 import {
+  COMPOSER_MAX_LENGTH,
   createChatState,
   reduceChat,
   selectComposerView,
@@ -38,6 +39,7 @@ import {
   type ChatState,
   type ComposerView,
   type MessageItemView,
+  type MessageFileView,
   type MessageStatus,
   type RestoreView,
   type SendBlockedReason,
@@ -51,12 +53,43 @@ import {
  */
 export type ChatSession = NonNullable<Parameters<typeof sendRound>[1]['session']>
 export type ChatMessage = ChatSession['messages'][number]
+/** 提问消息（`role === 'user'`）：只有它带附件与「可编辑」这两件事 */
+export type ChatUserMessage = Extract<ChatMessage, { role: 'user' }>
+/** 领域层的附件实体，同样**从公开用例的参数推出来**（不 import `services/contracts/*`） */
+export type ChatAttachment = ChatUserMessage['files'][number]
 
 /** 一条消息在界面上要显示的文字：提问取正文，回复取文本块拼接（与 `getReplyText` 同一口径）。 */
 export const messageTextOf = (message: ChatMessage): string =>
   message.role === 'user' ? message.content : getReplyText(message)
 
 const REPLY_STATUSES: readonly MessageStatus[] = ['pending', 'streaming', 'done', 'stopped', 'error']
+
+/**
+ * 提问附件 → 界面形状（L3 的**唯一** mapper，别再在渲染层造第二套）。
+ *
+ * 逐个字段的出处（旧版真源 —— `MessageFile.tsx` / `FileCard.tsx` 的入参）：
+ *   · `kind` ← `FileAttachment.isImage`：旧版 `UserMessage.tsx:90-91` 把 `files` 拆成
+ *     `documents`（`att-` 前缀的 `AttachmentMeta` 那套）与 `uploads`（图片 / 上传件）两摞；
+ *     RN 侧没有 `att-` 前缀的分叉，按 `isImage` 一分为二 —— 图片画缩略图，其余画文件卡片；
+ *   · `sizeBytes` ← `size`：卡片第二行 `[扩展名, 大小]`（`FileCard.tsx:91`）；
+ *   · `state` ← 固定 `done`：能出现在会话快照里的附件就是**已经挂在这条提问上**的，
+ *     旧版那三态读的是发送期的 uploads store（`MessageFile.tsx:39-48`），本层没有它；
+ *   · `uri` ← 不填：原件在 IndexedDB / 沙箱里，presentation 没有读取端口，
+ *     界面按旧版「原件还没加载出来」的占位态画（`MessageFile.tsx:180-183`）。不编假地址。
+ *
+ * `files` 被写成 `null` 也兜底成空数组（旧版 `asArray(message.files)`，`UserMessage.tsx:70-72`：
+ * 半写入的会话曾因此整屏白屏）。
+ */
+export const toMessageFiles = (
+  files: ChatUserMessage['files'] | null | undefined
+): readonly MessageFileView[] =>
+  (files ?? []).map((file) => ({
+    id: file.id,
+    name: file.name,
+    sizeBytes: file.size,
+    kind: file.isImage ? 'image' : 'doc',
+    state: 'done',
+  }))
 
 /** 回复状态直接透传（`ReplyStatus` 与 UI 的 `MessageStatus` 是同一组字面量）。读不懂的不许猜成 done。 */
 const statusOf = (message: ChatMessage): MessageStatus => {
@@ -79,6 +112,8 @@ export const toMessageItems = (session: ChatSession): readonly ChatMessageView[]
     text: messageTextOf(message),
     status: statusOf(message),
     stopReason: message.role === 'assistant' ? (message.stopReason ?? null) : null,
+    // L3：附件只属于提问；助手消息这一档恒为空（旧版 `AssistantMessage` 不渲染附件）
+    files: message.role === 'user' ? toMessageFiles(message.files) : [],
   }))
 
 /**
@@ -127,7 +162,25 @@ export type WorkbenchState = {
   readonly recovery: RecoveryState
   /** 一次性提示（切版本被拒、用例拒绝一整轮等）：不进消息列表 */
   readonly notice: ChatError | null
+  /** 就地编辑（L4）：同一时刻最多一条提问在编辑态 */
+  readonly editing: EditingState
 }
+
+/**
+ * 就地编辑态（L4）。旧版是每条消息自己的 `useState`（`UserMessage.tsx:77-78`），
+ * RN 侧必须放在**持有点击状态的那一层**：`ChatScreenCore`。
+ * 理由与「UI 不拥有第二套状态」（11-platform-chat §7.1）同一条 —— 放在气泡里，
+ * 「同一时刻只能编辑一条」就没法表达，而且 `ChatWorkbench` 禁止 `useState`。
+ *
+ * 字段就两个：哪条在编辑（`messageId`，null = 不在编辑态）、改到哪了（`draft`）。
+ * 编辑成功后由 `snapshotLoaded` 整段重灌并自动落回 `IDLE_EDITING`。
+ */
+export type EditingState = {
+  readonly messageId: string | null
+  readonly draft: string
+}
+
+export const IDLE_EDITING: EditingState = Object.freeze({ messageId: null, draft: '' })
 
 export const createWorkbenchState = (): WorkbenchState => ({
   chat: createChatState(),
@@ -136,6 +189,7 @@ export const createWorkbenchState = (): WorkbenchState => ({
   sessionError: null,
   recovery: IDLE_RECOVERY,
   notice: null,
+  editing: IDLE_EDITING,
 })
 
 export type WorkbenchEvent =
@@ -151,6 +205,12 @@ export type WorkbenchEvent =
   | { readonly type: 'noticeDismissed' }
   /** 组合态按下了回车：不发送，但要让界面把原因显示出来（不许「点了没反应」） */
   | { readonly type: 'imeBlocked' }
+  /** L4：进入就地编辑（`draft` = 这条提问当前的正文，与旧版 `setDraft(message.content)` 同一口径） */
+  | { readonly type: 'editBegin'; readonly messageId: string; readonly draft: string }
+  /** L4：编辑框里的正文变了 */
+  | { readonly type: 'editDraftChange'; readonly text: string }
+  /** L4：退出编辑态（取消，或提交后有结论） */
+  | { readonly type: 'editEnd' }
 
 export const reduceWorkbench = (state: WorkbenchState, event: WorkbenchEvent): WorkbenchState => {
   switch (event.type) {
@@ -163,6 +223,8 @@ export const reduceWorkbench = (state: WorkbenchState, event: WorkbenchEvent): W
         session: event.session,
         loaded: true,
         sessionError: null,
+        // 整段换血：编辑态一并作废（旧版切分支/换会话时那条被编辑的消息可能已不在可见路径上）
+        editing: IDLE_EDITING,
         chat: {
           ...state.chat,
           messages: event.session === null ? [] : toMessageItems(event.session),
@@ -178,7 +240,7 @@ export const reduceWorkbench = (state: WorkbenchState, event: WorkbenchEvent): W
       return { ...state, session: event.session, loaded: true, sessionError: null }
 
     case 'sessionFailed':
-      return { ...state, session: null, sessionError: event.error }
+      return { ...state, session: null, sessionError: event.error, editing: IDLE_EDITING }
 
     case 'recovery':
       return { ...state, recovery: event.state }
@@ -194,6 +256,19 @@ export const reduceWorkbench = (state: WorkbenchState, event: WorkbenchEvent): W
         ...state,
         chat: { ...state.chat, composer: { ...state.chat.composer, blockedReason: 'ime-composing' } },
       }
+
+    case 'editBegin':
+      return { ...state, editing: { messageId: event.messageId, draft: event.draft } }
+
+    case 'editDraftChange':
+      // 不在编辑态时收到草稿变化 = 串台事件：丢掉，不凭空开一个编辑态
+      if (state.editing.messageId === null) {
+        return state
+      }
+      return { ...state, editing: { ...state.editing, draft: event.text.slice(0, COMPOSER_MAX_LENGTH) } }
+
+    case 'editEnd':
+      return { ...state, editing: IDLE_EDITING }
 
     default:
       return state
@@ -223,6 +298,35 @@ export type WorkbenchView = {
   readonly recovery: RecoveryState
   readonly streaming: boolean
   readonly empty: boolean
+  /** L4：就地编辑态（哪条在编辑、草稿、能不能提交） */
+  readonly editing: EditingView
+}
+
+/**
+ * 就地编辑的展示快照（L4）。
+ *
+ * `canSend` 照抄旧版 `UserMessage.tsx:117` 的判据
+ * （`canSend = !busy && (draft.trim() !== '' || files.length > 0)`）里 RN 侧**拿得到**的两项：
+ * 正文非空 + 没有在飞的一轮。第三项「有没有附件」在编辑态里没有数据来源（编辑框不接管附件），
+ * 所以只按正文判 —— 比旧版更严的那一边（不会在只有附件时放开空正文提交），写在 gaps 里。
+ */
+export type EditingView = {
+  /** 正在编辑的消息 id；null = 不在编辑态（此时其余字段无意义） */
+  readonly messageId: string | null
+  readonly draft: string
+  readonly canSend: boolean
+}
+
+const selectEditingView = (state: WorkbenchState): EditingView => {
+  const draft = state.editing.draft
+  return {
+    messageId: state.editing.messageId,
+    draft,
+    canSend:
+      state.editing.messageId !== null &&
+      draft.trim() !== '' &&
+      state.chat.activeRequestId === null,
+  }
 }
 
 /**
@@ -252,6 +356,7 @@ export const selectWorkbench = (state: WorkbenchState, assembly: AssemblyState):
     recovery: state.recovery,
     streaming: composer.streaming,
     empty: state.chat.messages.length === 0,
+    editing: selectEditingView(state),
   }
 }
 

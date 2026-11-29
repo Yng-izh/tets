@@ -26,6 +26,10 @@
  * 依赖注入：`expo-file-system` 的模块与分享端口都从构造参数进来，单测注入替身即可；
  * `expo-file-system` 的 import **只在本文件出现一处**。
  *
+ * SDK 58 的两处运行期形态（照文档抄的签名曾把这两条写错，真机上直接炸，见 W11-03 回归）：
+ *   · `Paths.document` / `Paths.cache` 是 **`Directory` 实例**，字符串在 `.uri` 上 → 统一走 `toUri`；
+ *   · `File.bytes()` 返回 **`Promise<Uint8Array>`**（同步版是 `bytesSync()`）→ 调用处必须 `await`。
+ *
  * 真机 / 模拟器验证：**NOT_RUN**（见 W11-03-REPORT.md）。
  */
 import * as ExpoFileSystem from 'expo-file-system'
@@ -56,10 +60,16 @@ export type NativeFileEntry = {
   readonly name: string
   exists: boolean
   readonly size: number
-  /** 整份读出（大文件禁止走这条，用句柄分块） */
-  bytes(): Uint8Array
-  /** 整份写入 */
-  write(content: string | Uint8Array): void
+  /**
+   * 整份读出（大文件禁止走这条，用句柄分块）。
+   *
+   * **异步**：SDK 52+ 的 `File.bytes()` 返回 `Promise<Uint8Array>`（同步版另有 `bytesSync()`）。
+   * 类型上两者都收，调用方必须 `await` —— 不 await 拿到的是 Promise 对象，
+   * `instanceof Uint8Array` 恒为 false，每次读文件都会被误判成「文件损坏」。
+   */
+  bytes(): Uint8Array | Promise<Uint8Array>
+  /** 整份写入（SDK 52+ 返回 `Promise<void>`，另有 `writeSync()`） */
+  write(content: string | Uint8Array): void | Promise<void>
   open(): NativeFileHandle
   delete(): void
 }
@@ -81,11 +91,29 @@ export type NativeDirectoryEntry = NativeDirectoryChild & {
   list(): NativeDirectoryChild[]
 }
 
+/**
+ * 路径取值的三种真实形态（`Paths.document` / `Paths.cache` / `baseUri` 都走它）：
+ *
+ *   · `string`                 —— 老版本 API 与单测替身给的就是一串 uri；
+ *   · `{ uri: string }`        —— **SDK 52+ 的 `Paths.document` 是 `Directory` 实例**，
+ *                                 字符串在它的 `.uri` 上（`file:///data/user/0/<pkg>/files/`）；
+ *   · 其它                     —— 明确的 `unavailable`，不做「凑合当字符串用」。
+ *
+ * 这一条是「读不到恢复点目录」的真正原因：对 `Directory` 实例调 `.replace()` 会抛
+ * `TypeError: uri.replace is not a function`，`listBackupSets` 第一步就炸。
+ */
+export type NativePathLike = string | { readonly uri: string }
+
 /** 注入点：`expo-file-system` 的模块形状（只写本端口用到的成员） */
 export type NativeFileSystemModule = {
   File: new (uri: string) => NativeFileEntry
   Directory: new (uri: string) => NativeDirectoryEntry
-  Paths: { document: string; cache: string }
+  Paths: {
+    document: NativePathLike
+    cache: NativePathLike
+    /** 设备剩余空间（字节）；SDK 52+ 有这个只读属性，老宿主可能没有 → 缺省即「读不到」 */
+    availableDiskSpace?: number
+  }
 }
 
 /** 注入点：分享 / SAF 出口（`expo-sharing` 由组合根注入，端口层不认识它） */
@@ -103,8 +131,8 @@ export type NativeSharePort = {
 export type NativeFilePortOptions = {
   /** 缺省用真 `expo-file-system`；`null` = 宿主没有这个能力（每次调用都抛 unavailable） */
   module?: NativeFileSystemModule | null
-  /** 沙盒根；缺省取 `module.Paths.document` */
-  baseUri?: string
+  /** 沙盒根；缺省取 `module.Paths.document`。字符串或 `Directory` 实例（取 `.uri`）都收 */
+  baseUri?: NativePathLike
   /** 分享出口；不注入则 `exportArchive` 抛 unavailable */
   share?: NativeSharePort
   /** 默认分块大小，可被单次调用的 `chunkBytes` 覆盖 */
@@ -197,6 +225,22 @@ const classifyNativeFault = (error: unknown, target: string): FilePortError => {
 
 const trimTrailing = (uri: string): string => uri.replace(/\/+$/, '')
 
+/**
+ * 把 {@link NativePathLike} 归一成 uri 字符串。
+ *
+ * 只在**进入**本端口时做一次：里面所有字符串操作（`trimTrailing` / 拼 `/` / 判断前缀）
+ * 拿到的就一定是 `string`，不会再出现「对 Directory 实例调 `.replace()`」那类运行期爆点。
+ * 认不出形态时抛 `unavailable`（kind 不新增，仍是既有四档），而不是悄悄把对象当路径用。
+ */
+const toUri = (value: NativePathLike | null | undefined, label: string): string => {
+  const raw =
+    typeof value === 'string' ? value : value !== null && typeof value === 'object' ? value.uri : undefined
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    throw new FilePortError('unavailable', `${label} is not a usable uri: ${typeof value}`)
+  }
+  return raw
+}
+
 const assertChunkBytes = (value: unknown, label: string): number => {
   if (!Number.isInteger(value) || (value as number) < 1) {
     throw new TypeError(`${label} must be a positive integer, got ${String(value)}`)
@@ -205,6 +249,31 @@ const assertChunkBytes = (value: unknown, label: string): number => {
 }
 
 const defaultModule = ExpoFileSystem as unknown as NativeFileSystemModule
+
+/**
+ * 尽力而为地读**设备剩余空间**（字节）。
+ *
+ * 为什么探测放在本文件、而不是放在屏幕里：`expo-file-system` 全仓只在本文件 import 一处
+ * （见文件头「模块纪律」）。屏幕要真实数字，就从这里拿；单测注入替身也只需要替
+ * `Paths.availableDiskSpace`。
+ *
+ * 读不到（宿主没有这个字段、原生取值抛错、返回 NaN / 负数）一律返回 `null` ——
+ * 上层据此落到「系统没有返回剩余空间」的诚实文案，**绝不编一个数字**替它。
+ */
+export const readAvailableDiskSpaceBytes = (
+  module: NativeFileSystemModule | null = defaultModule
+): number | null => {
+  try {
+    if (module === null) {
+      return null
+    }
+    const value = module.Paths.availableDiskSpace
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+  } catch {
+    // 原生属性取值失败（老宿主 / 权限 / Web 壳）不是错误状态，只是「不知道」
+    return null
+  }
+}
 
 export const createNativeFilePort = (
   options: NativeFilePortOptions = {}
@@ -223,7 +292,13 @@ export const createNativeFilePort = (
     return native
   }
 
-  const base = (): string => trimTrailing(options.baseUri ?? requireModule().Paths.document)
+  // 沙盒根：`baseUri` 与 `Paths.document` 都可能是 Directory 实例，统一走 toUri 取字符串
+  const base = (): string =>
+    trimTrailing(
+      options.baseUri === undefined
+        ? toUri(requireModule().Paths.document, 'Paths.document')
+        : toUri(options.baseUri, 'baseUri')
+    )
   const uriOf = (logical: string): string => `${base()}/${logical}`
   const logicalOf = (uri: string): string => {
     const root = `${base()}/`
@@ -334,12 +409,14 @@ export const createNativeFilePort = (
   return {
     async readBytes(path) {
       const logical = normalizeLogicalPath(path)
-      return run(logical, () => {
+      return run(logical, async () => {
         const file = fileAt(logical)
         if (!file.exists) {
           throw new FilePortError('not_found', `no such file: ${logical}`)
         }
-        const bytes = file.bytes()
+        // 必须 await：SDK 52+ 的 `File.bytes()` 返回 Promise，不 await 拿到的是 Promise 对象，
+        // 下面的 instanceof 恒为 false → 每次读文件都被误判成 corrupt
+        const bytes = await file.bytes()
         if (!(bytes instanceof Uint8Array)) {
           throw new FilePortError('corrupt', `file is corrupt: ${logical}`)
         }
@@ -350,11 +427,12 @@ export const createNativeFilePort = (
     async writeBytes(path, bytes) {
       const logical = normalizeLogicalPath(path)
       const copy = assertBytes(bytes).slice()
-      return run(logical, () => {
+      return run(logical, async () => {
         const mod = requireModule()
         ensureParentUri(mod, uriOf(logical))
         const file = new mod.File(uriOf(logical))
-        file.write(copy)
+        // 同理 await：`write()` 在新 API 里是异步的，不等它落地就 reload 会读到「还没写完」
+        await file.write(copy)
       })
     },
 
@@ -413,7 +491,9 @@ export const createNativeFilePort = (
           )
         }
         // 导出的是缓存副本：沙盒原件保持不动，分享端拿到的是这份临时文件
-        const targetUri = `${trimTrailing(mod.Paths.cache)}/${exportOptions.fileName ?? file.name}`
+        const targetUri = `${trimTrailing(toUri(mod.Paths.cache, 'Paths.cache'))}/${
+          exportOptions.fileName ?? file.name
+        }`
         const copied = await copyToUri(file.uri, targetUri, {
           ...(exportOptions.chunkBytes === undefined ? {} : { chunkBytes: exportOptions.chunkBytes }),
           ...(exportOptions.onProgress === undefined ? {} : { onProgress: exportOptions.onProgress }),

@@ -38,9 +38,16 @@ import {
   type SqliteSlotPorts,
 } from '../featureWiring.js'
 import { createMobileAccountsDeps, type MobileTokenSource } from './accounts.js'
-import { createAnnouncementReadStore, createRemoteAnnouncementPort } from './announcements.js'
+import {
+  ANNOUNCEMENT_READ_KEY,
+  createAnnouncementGateBookStore,
+  createAnnouncementReadStore,
+  createRemoteAnnouncementPort,
+} from './announcements.js'
 import { createMobileAttachmentDeps } from './attachmentDeps.js'
+import { createMobileTitleGenerator } from './autoTitleDeps.js'
 import { createMobileChatDeps } from './chatDeps.js'
+import { chatRequestPreferences } from './chatRequestPreferences.js'
 import { createMobileDataProtectionDeps } from './dataProtectionDeps.js'
 import { createMobileFeedbackDeps } from './feedbackDeps.js'
 import { createMobileHistoryDeps } from './historyDeps.js'
@@ -50,7 +57,8 @@ import { createMobileModelsDeps } from './modelsDeps.js'
 import { createMobilePurchasesDeps } from './purchasesDeps.js'
 import { createMobileSessionStore } from './sessionStore.js'
 import { createMobileSettingsDeps, createSqlSettingsStore } from './settingsDeps.js'
-import { createMemoryStorage, type StorageLike } from './storage.js'
+import { createMemoryStorage, createWriteThroughStorage, type StorageLike } from './storage.js'
+import { GATE_BOOK_STORAGE_KEY } from '../../../../../src/features/announcements/index.js'
 import { createReleaseManifestPort } from './updates.js'
 import { createMobileWalletDeps } from './walletDeps.js'
 
@@ -159,7 +167,7 @@ export const createEmptyLegacyIdbSlotPorts = (): LegacyIdbSlotPorts => {
 }
 
 /** 纯 JS 确定性 SHA-256（WebCrypto 可用时走 WebCrypto，不可用时走轻量确定性 64 位 hex 摘要）。 */
-const fallbackSha256Hex = async (bytes: Uint8Array): Promise<string> => {
+export const fallbackSha256Hex = async (bytes: Uint8Array): Promise<string> => {
   const subtle = globalThis.crypto?.subtle
   if (subtle !== undefined) {
     const copy = new Uint8Array(bytes.byteLength)
@@ -207,6 +215,11 @@ export type FullMobileHostInput = {
   readonly checksum?: Checksum
   readonly hashBytes?: HashFn
   readonly tokens?: MobileTokenSource
+  /**
+   * 会话真失效（refresh token 被服务端拒 / 刷新后仍 401）的壳回调：壳负责清登录态并提示重新登录。
+   * 断网等暂时性失败不会触发它。`tokens` 自带时由 `tokens.onSessionLost` 负责，本项不生效。
+   */
+  readonly onSessionLost?: () => void
   readonly translate?: (key: string) => string
   readonly installer?: UpdateInstallerPort
   readonly capabilities?: Partial<CapabilityReport>
@@ -218,6 +231,17 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
   readonly ids: IdSource
   readonly checksum: Checksum
   readonly snapshot: SnapshotPort
+  /** 当前生效的模型端点（来源 / 协议 / 鉴权 / Key / 模型名）：聊天与自动标题共用同一份 */
+  readonly resolveModelEndpoint: () => Promise<{
+    readonly baseUrl: string
+    readonly protocol: 'openai' | 'anthropic'
+    readonly auth: 'bearer' | 'x-api-key'
+    readonly apiKey: string | null
+    readonly model?: string
+    readonly providerKind?: 'anthropic' | 'deepseek' | 'openai' | 'ours'
+  }>
+  /** 托管 Key 读口（内置 / 自有来源只认账号的托管 Key） */
+  readonly readModelApiKey: () => Promise<string | null>
 } => {
   const clock: Clock = input.clock ?? { now: () => Date.now() }
   let seq = 0
@@ -245,6 +269,7 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     baseUrl: input.baseUrl,
     nowMs,
     ...(input.tokens === undefined ? {} : { tokens: input.tokens }),
+    ...(input.onSessionLost === undefined ? {} : { onSessionLost: input.onSessionLost }),
   })
 
   const announcements = {
@@ -253,6 +278,7 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
       baseUrls: input.announcementBaseUrls ?? [input.baseUrl],
     }),
     store: createAnnouncementReadStore(storage),
+    gateBook: createAnnouncementGateBookStore(storage),
   }
 
   const attachments = createMobileAttachmentDeps({
@@ -316,13 +342,87 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     readAccountId: () => accounts.readAccountId(),
   })
 
+  /**
+   * 托管 Key 读口：内置 / 自有来源只认账号的托管 Key。
+   * 提取成变量是因为聊天 transport 与会话自动标题两条链路要用同一份口径。
+   */
+  const readModelApiKey = async (): Promise<string | null> => {
+    const accountId = accounts.readAccountId()
+    const modelKey = await accounts.store.readModelKey(accountId)
+    if (typeof modelKey === 'string' && modelKey.trim() !== '') {
+      return modelKey.trim()
+    }
+    // 不回落到登录 JWT：契约（docs/sub2api-client-contract.md）里 JWT 打 /v1/** 得 401 INVALID_API_KEY，
+    // 没有托管 Key 就应失败关闭（chatDeps 预检抛 noApiKeyError），别拿 JWT 去撞网关。
+    return null
+  }
+
+  /** 当前生效的模型端点（来源 / 协议 / 鉴权 / Key / 模型名）：聊天与自动标题共用 */
+  const resolveModelEndpoint = async () => {
+    const selection = await models.selection.read()
+    if (selection !== null) {
+      const facts = await models.catalog.get(selection.sourceId)
+      const cred = await models.credentials.read(selection.sourceId)
+      const accountId = accounts.readAccountId()
+      const managedKey = await accounts.store.readModelKey(accountId)
+      const protocol: 'anthropic' | 'openai' = facts?.protocol === 'anthropic' ? 'anthropic' : 'openai'
+      const auth: 'bearer' | 'x-api-key' = facts?.auth === 'x-api-key' ? 'x-api-key' : 'bearer'
+      // 同步缓存给 `plan.model.current()` 用（它是同步端口，读不了异步的 selection）
+      chatRequestPreferences.set({ model: selection.model.trim() === '' ? null : selection.model })
+      return {
+        baseUrl: selection.baseUrl || input.baseUrl,
+        protocol,
+        auth,
+        // 托管来源（目录里 locked：builtin / ours）只认账号的托管 Key，不读凭证槽：
+        // 槽里可能残留别的来源写的 Key（串号）；其余来源用自己槽里的 Key。均不回落到登录 JWT。
+        apiKey: facts?.locked === true ? managedKey : cred,
+        // 请求体里的 model 跟随模型页的选择；空串 = 没选，交给默认
+        model: selection.model,
+        // 渠道档位决定请求体形状（思考/搜索字段）：官方 DeepSeek 与 deepseek 源走 deepseek 档，
+        // 内置与自有后端（builtin / ours）走 ours 档，其余按协议归 anthropic / openai
+        providerKind:
+          selection.sourceId === 'deepseek-official' || selection.sourceId === 'deepseek'
+            ? ('deepseek' as const)
+            : selection.sourceId === 'builtin' || selection.sourceId === 'ours'
+              ? ('ours' as const)
+              : protocol === 'anthropic'
+                ? ('anthropic' as const)
+                : ('openai' as const),
+      }
+    }
+    chatRequestPreferences.set({ model: null })
+    const accountId = accounts.readAccountId()
+    const managedKey = await accounts.store.readModelKey(accountId)
+    return {
+      baseUrl: input.baseUrl,
+      protocol: 'openai' as const,
+      auth: 'bearer' as const,
+      apiKey: managedKey,
+    }
+  }
+
   const chat = createMobileChatDeps({
     store: sessionStore,
     network: input.network,
     baseUrl: input.baseUrl,
     clock,
     ids,
+    translate: input.translate,
+    // 附件正文：提问落盘只存文字，请求组装时按 files[].id 从附件库取回
+    attachments: attachments.port,
+    readApiKey: readModelApiKey,
+    resolveEndpoint: resolveModelEndpoint,
   })
+
+  // 预热「当前选择的模型」同步缓存：第一轮之前 `plan.model.current()` 就能跟随模型页的选择
+  void models.selection
+    .read()
+    .then((selection) => {
+      if (selection !== null && selection.model.trim() !== '') {
+        chatRequestPreferences.set({ model: selection.model })
+      }
+    })
+    .catch(() => undefined)
 
   const dataProtectionWiring = createMobileDataProtectionDeps({
     files: input.files,
@@ -400,6 +500,7 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     purchases,
     sessions: {
       store: sessionStore,
+      memory: { dropSession: (sessionId: string) => memory.store.drop(sessionId) },
       clock: { now: nowMs },
       ids: { next: () => ids.next() },
       translate: input.translate ?? ((key) => key),
@@ -415,6 +516,28 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     ids,
     checksum,
     snapshot,
+    // 端点 / Key 解析口一并交出去：会话自动标题要在同一份来源口径下再发一次很小的请求
+    resolveModelEndpoint,
+    readModelApiKey,
+  }
+}
+
+/**
+ * 读库级版本（`PRAGMA user_version`）：第一列就是版本号，读不出来返回 `null`。
+ * 不把失败吞成 0 —— 0 是「库存在但没写过版本」，和「读不到」是两回事。
+ */
+const readSqliteUserVersion = async (driver: SqliteDriverPort): Promise<number | null> => {
+  try {
+    const stmt = await driver.prepare('PRAGMA user_version')
+    const rows = await stmt.all([])
+    const first: unknown = rows[0]
+    if (typeof first !== 'object' || first === null) {
+      return null
+    }
+    const value = Object.values(first as Record<string, unknown>)[0]
+    return typeof value === 'number' && Number.isFinite(value) ? value : null
+  } catch {
+    return null
   }
 }
 
@@ -431,8 +554,27 @@ export const assembleFullMobileEnvironment = async (
   input: FullMobileHostInput,
 ): Promise<RootEnvironment> => {
   const registry = input.registry ?? createPortRegistry()
-  const built = assembleFullFeaturePorts(input)
+  // 公告已读账 + 门禁账：没注入 storage 就用 `settings` 表做持久层（启动预读，运行期同步读写）。
+  // 之前这里缺省是纯内存 ⇒ 冷启动已读状态重置、同一公告反复弹 5 秒强制阅读。
+  const storage =
+    input.storage ??
+    (await createWriteThroughStorage(createSqlSettingsStore(input.driver, () => Date.now()), [
+      ANNOUNCEMENT_READ_KEY,
+      GATE_BOOK_STORAGE_KEY,
+    ]))
+  const built = assembleFullFeaturePorts({ ...input, storage })
   const nowMs = () => built.clock.now()
+
+  /**
+   * 会话自动标题：首轮回答结束后由页面触发一次（见 `app/index.tsx`）。
+   * 端点与 Key 口径和聊天 transport 完全同一份，避免标题请求打到一个来源、正文打到另一个。
+   */
+  const generateSessionTitle = createMobileTitleGenerator({
+    network: input.network,
+    baseUrl: input.baseUrl,
+    resolveEndpoint: built.resolveModelEndpoint,
+    readApiKey: built.readModelApiKey,
+  })
 
   const sqliteSlot = input.sqliteSlot ?? createDefaultSqliteSlotPorts(input.driver, nowMs)
   const legacySlot = input.legacySource ?? createEmptyLegacyIdbSlotPorts()
@@ -481,7 +623,13 @@ export const assembleFullMobileEnvironment = async (
   const ports = await assembleMobilePorts(registry, seed)
   return {
     platform: input.platform,
-    ports,
+    // 「数据库版本」读真值：`PRAGMA user_version` 是库级版本，和 `schema_tables` 的每表版本不是一回事。
+    // 读失败返回 null，设置页照旧显示「读不到」—— 不拿目标版本冒充当前版本。
+    ports: {
+      ...ports,
+      readDatabaseVersion: () => readSqliteUserVersion(input.driver),
+      generateSessionTitle,
+    },
     ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
   }
 }

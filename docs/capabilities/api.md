@@ -8,7 +8,7 @@
 | 项目 | 值 |
 | --- | --- |
 | 兼容基线 | Android WebView **83**（Chromium 83.0.4103.106，Android 11 出厂镜像） |
-| 扫描范围 | `src/**` 共 **597** 个文件（**473** `.ts` / 58 `.tsx` / 45 `.css` / 1 `.html` / 20 `.md`） |
+| 扫描范围 | `src/**` 共 **599** 个文件（**475** `.ts` / 58 `.tsx` / 45 `.css` / 1 `.html` / 20 `.md`） |
 | 真值来源 | `scripts/check-bundle-syntax.mjs` 的 `LEGACY_RUNTIME_APIS`、`scripts/compat/matrix-scan.mjs` 的 `RUNTIME_APIS` / `LEGACY_POLYFILLED`、`src/polyfills/legacy.ts`；本单**没有**新建第四份清单 |
 
 ## 一、按类别的命中总数
@@ -46,7 +46,7 @@
 | `src/components/messages/MessageList.tsx:109` | `Array.prototype.at / String.prototype.at` 存在（Chromium 92；`at` 在数组与字符串上同名同版本，接收者类型文本层分不出，见模块「已知边界」d） | 1 | 中 | 已有兜底 |
 | `src/components/messages/ReplyArea.tsx:155` | `Array.prototype.at / String.prototype.at` 存在（Chromium 92；`at` 在数组与字符串上同名同版本，接收者类型文本层分不出，见模块「已知边界」d） | 1 | 中 | 已有兜底 |
 | `src/features/attachments/providerCapabilityGate.ts:163` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |
-| `src/i18n/fragments/w14-04.ts:144` | `String.prototype.replaceAll` 存在（Chromium 85） | 1 | 中 | 已有兜底 |
+| `src/i18n/fragments/w14-04.ts:146` | `String.prototype.replaceAll` 存在（Chromium 85） | 1 | 中 | 已有兜底 |
 | `src/i18n/index.ts:16` | `Object.hasOwn` 存在（Chromium 93） | 1 | 中 | 已有兜底 |
 | `src/infrastructure/attachments/parsers/docx.ts:111` | `String.prototype.trimEnd` 存在（Chromium 66，低于基线） | 1 | 低 | —（基线内，无需处置） |
 | `src/infrastructure/platform/appUpdatePortFake.ts:54` | `Array.prototype.flatMap` 存在（Chromium 69，低于基线） | 1 | 低 | —（基线内，无需处置） |

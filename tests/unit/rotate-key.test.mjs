@@ -11,7 +11,7 @@
 //       500 internal / 429 rate_limited 六种失败下存档一个字节都不动
 //   [5] 200 但没给 key：不落盘（否则本地会存一把空 Key），报 KEY_MISSING
 //   [6] 绝不自愈：device_not_found 不补 POST /apply，400 invalid_device 不重发（文案让用户重启）
-//   [7] 兜底只兜链路不通：NETWORK/TIMEOUT → https://apia.ecsafe.cn/invite/rotate；业务错误不重发
+//   [7] 兜底只兜链路不通：NETWORK/TIMEOUT → https://api.nekoai.com.cn/invite/rotate；业务错误不重发
 //   [8] 文案：错误码与 issue 表格逐字一致；二次确认文案必须写明「立即失效」+「无法找回」
 //   [9] 隐私：整条链路一条 console 都没有；返回值里没有完整 device_id / 旧 Key
 //   [10] UI 接线（源码断言）：设置页有入口 + 二次确认 + 置灰防连点 + 成功时 setApiKey 落盘
@@ -248,14 +248,14 @@ test('[6b] 400 invalid_device 不重生设备码、不重发：交用户重启 A
 
 // ------------------------------------------------------------------ [7] 兜底只兜链路不通
 
-test('[7] 主链路不通 → 兜底 https://apia.ecsafe.cn/invite/rotate，且只兜一次', async () => {
+test('[7] 主链路不通 → 兜底 https://api.nekoai.com.cn/invite/rotate，且只兜一次', async () => {
   const { transport, calls } = makeTransport([{ kind: 'timeout', message: 't' }, json(200, SUCCESS_BODY)])
   const { outcome, storage } = await runRotate({ transport })
 
   assert.equal(calls.length, 2)
   assert.equal(calls[0].url, rotate.ROTATE_URL)
-  assert.equal(calls[1].url, 'https://apia.ecsafe.cn/invite/rotate')
-  assert.equal(rotate.ROTATE_FALLBACK_URL, 'https://apia.ecsafe.cn/invite/rotate')
+  assert.equal(calls[1].url, 'https://api.nekoai.com.cn/invite/rotate')
+  assert.equal(rotate.ROTATE_FALLBACK_URL, 'https://api.nekoai.com.cn/invite/rotate')
   assert.equal(JSON.parse(calls[1].body).device_id, DEVICE_ID)
   assert.equal(outcome.kind, 'ok')
   assert.equal(outcome.via, 'fallback')

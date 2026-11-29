@@ -9,7 +9,12 @@
  */
 import type { MaskedCredential } from './credentialMask.js'
 import { maskCredential } from './credentialMask.js'
-import type { DangerDialogView, DangerGateState, DangerousActionId } from './dangerousAction.js'
+import type {
+  DangerDialogView,
+  DangerGateState,
+  DangerousActionId,
+  DangerousActionSpec,
+} from './dangerousAction.js'
 import { dangerousActionSpec, selectDangerDialog } from './dangerousAction.js'
 import type { SettingsBlockId, SettingsBlockView, SettingsCapability, SettingsPorts } from './settingsBlocks.js'
 import { hasOnlyFinalStates, resolveSettingsBlocks, summarizeBlocks } from './settingsBlocks.js'
@@ -109,17 +114,61 @@ const credentialOf = (
   return maskCredential(raw)
 }
 
+/**
+ * 危险动作「本版有没有真实现」的判据 —— **运行时优先**，静态表只作兜底。
+ *
+ * 为什么不能只看 `dangerousActionSpec().availability`：那张表把 `historyClear` /
+ * `sessionsDelete` / `resetKey` 统一写成 `unsupported`（P4 装配前的历史默认值），而
+ * `resolveSettingsBlocks(ports)` 已经按**注入的端口**把这些区块算成 `wired: true`。
+ * 两者不联动，同一屏上就会同时出现「区块徽章：已接」与「按钮灰 + 本版不提供：…」——
+ * 用户看到的是自相矛盾，而实际能力是有的。
+ *
+ * 判据因此改成：承载该动作的区块 `wired === true` ⇒ 它需要的能力端口已装进容器 ⇒
+ * 危险动作可用（`enabled: true`、`reasonKey: null`）。`resetPreferences` 由本地偏好
+ * reducer 实现，静态表本身就是 `wired`，保持永远可用。
+ */
+const dangerEnabledOf = (block: SettingsBlockView, spec: DangerousActionSpec): boolean =>
+  block.wired === true || spec.availability === 'wired'
+
 const dangerOf = (block: SettingsBlockView): SettingsPanelBlock['danger'] => {
   if (block.dangerousAction === null) {
     return null
   }
   const spec = dangerousActionSpec(block.dangerousAction)
+  const enabled = dangerEnabledOf(block, spec)
   return {
     id: spec.id,
     labelKey: spec.labelKey,
     // 危险动作**永远**需要二次确认，所以这里的 enabled 指的是「本版有真实现」
-    enabled: spec.availability === 'wired',
-    reasonKey: spec.availability === 'wired' ? null : spec.unavailableReasonKey,
+    enabled,
+    reasonKey: enabled ? null : spec.unavailableReasonKey,
+  }
+}
+
+/**
+ * 弹窗里的「确认」按钮同样要用运行时事实。
+ *
+ * `selectDangerDialog`（`dangerousAction.ts`，本包不可改）按静态表算
+ * `confirmEnabled` 与 `unavailableReasonKey`，于是端口已就绪时弹窗仍会写「本版不提供」
+ * 并把确认按钮锁死 —— 那是同一处矛盾的第二半。这里在视图层覆盖这两项：
+ * 动作所属区块 `wired` 就点亮，否则如实保留静态原因。
+ */
+const dangerDialogOf = (
+  gate: DangerGateState,
+  panels: readonly SettingsPanelBlock[],
+): DangerDialogView => {
+  const base = selectDangerDialog(gate)
+  if (gate.armed === null) {
+    return base
+  }
+  const armedId = gate.armed
+  const wired =
+    armedId === 'resetPreferences' ||
+    panels.some((panel) => panel.danger !== null && panel.danger.id === armedId && panel.danger.enabled)
+  return {
+    ...base,
+    confirmEnabled: gate.acknowledged && wired,
+    unavailableReasonKey: wired ? null : dangerousActionSpec(armedId).unavailableReasonKey,
   }
 }
 
@@ -168,6 +217,6 @@ export const selectSettingsPanels = (input: SettingsPanelsInput): SettingsPanels
     preferenceRows: preferences,
     clampNoticeKey: input.preferences.clampedFrom === null ? null : 'settings.streamFlush.clamped',
     credentialNoticeKey: 'settings.credential.neverShown',
-    dangerDialog: selectDangerDialog(input.dangerGate),
+    dangerDialog: dangerDialogOf(input.dangerGate, panels),
   }
 }

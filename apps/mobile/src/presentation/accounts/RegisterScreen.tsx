@@ -9,14 +9,19 @@
  *
  * 每秒一次的 `tick(nowMs)` 由路由层（`app/(auth)/register.tsx`）的 `setInterval` 驱动：
  * 屏幕组件本身不持有时钟，`nowMs` 一律从外面进来。
+ *
+ * 结构照旧版 `src/components/auth/RegisterPage.tsx:201-380` 复刻：
+ * `.page > .card > (.title, .banner?, .hint?, .form > (field…, .actions), .switchRow)`，
+ * 其中验证码那一格是 `.field > (.label, .codeRow > (.input, .codeButton), .hint)`
+ * （`AuthPages.module.css:144-159`）。
  */
 import type { ReactNode } from 'react'
-import { ScrollView, StyleSheet, View } from 'react-native'
+import { StyleSheet, View } from 'react-native'
 
-import { AppText, Button, Input, useTokens } from '@jingluo/ui-native'
+import { Button } from '@jingluo/ui-native'
 
 import { ACCOUNT_TEST_IDS } from './accountTestIds.js'
-import { PasswordField } from './PasswordField.js'
+import { AuthBanner, AuthFieldFrame, AuthInput, AuthLinkButton, AuthPage, AuthTitle, PasswordField } from './PasswordField.js'
 import {
   cooldownSeconds,
   registerErrorCopyKey,
@@ -41,118 +46,145 @@ export interface RegisterScreenProps {
 }
 
 export function RegisterScreen(props: RegisterScreenProps): ReactNode {
-  const tokens = useTokens()
   const { view, t } = props
   const errorKey = registerErrorCopyKey(view)
   const sendCodeErrorKey = sendCodeErrorCopyKey(view)
   return (
-    <ScrollView
-      testID={ACCOUNT_TEST_IDS.registerScreen}
-      contentContainerStyle={[
-        styles.content,
-        { paddingTop: props.insets.top + tokens.space.xl, paddingBottom: props.insets.bottom + tokens.space.xl },
-      ]}
-      keyboardShouldPersistTaps="handled"
-    >
-      <AppText variant="title" accessibilityRole="header">
-        {t('auth.register.title')}
-      </AppText>
+    <AuthPage testID={ACCOUNT_TEST_IDS.registerScreen} insets={props.insets}>
+      <AuthTitle>{t('auth.register.title')}</AuthTitle>
 
-      <Input
-        testID={ACCOUNT_TEST_IDS.registerEmail}
-        label={t('auth.field.email')}
-        placeholder={t('auth.field.emailPlaceholder')}
-        value={view.email}
-        onChangeText={props.onEmailChanged}
-        onBlur={() => props.onFieldBlur('email')}
-        editable={!view.submitting}
-        errorText={view.emailError === null ? undefined : t(view.emailError)}
-      />
+      {/* 旧版 `.banner`（`AuthPages.module.css:40-56`） */}
+      {errorKey === '' ? null : <AuthBanner testID={ACCOUNT_TEST_IDS.registerError} tone="error" text={t(errorKey)} />}
 
-      <PasswordField
-        testID={ACCOUNT_TEST_IDS.registerPassword}
-        toggleTestID={ACCOUNT_TEST_IDS.registerPasswordToggle}
-        label={t('auth.field.password')}
-        placeholder={t('auth.field.newPasswordPlaceholder')}
-        value={view.password}
-        onChangeText={props.onPasswordChanged}
-        visible={view.passwordVisible}
-        onToggleVisible={props.onTogglePasswordVisible}
-        showLabel={t('auth.field.showPassword')}
-        hideLabel={t('auth.field.hidePassword')}
-        autoComplete="new-password"
-        editable={!view.submitting}
-        errorText={view.passwordError === null ? undefined : t(view.passwordError)}
-      />
-
-      <View style={styles.codeRow}>
-        <View style={styles.codeField}>
-          <Input
-            testID={ACCOUNT_TEST_IDS.registerVerifyCode}
-            label={t('auth.field.verifyCode')}
-            placeholder={t('auth.field.verifyCodePlaceholder')}
-            value={view.verifyCode}
-            onChangeText={props.onVerifyCodeChanged}
-            onBlur={() => props.onFieldBlur('verifyCode')}
+      {/* 旧版 `.form`（`AuthPages.module.css:69-73`）：列排 + gap 14 */}
+      <View style={styles.form}>
+        <AuthFieldFrame
+          label={t('auth.field.email')}
+          errorText={view.emailError === null ? undefined : t(view.emailError)}
+        >
+          <AuthInput
+            testID={ACCOUNT_TEST_IDS.registerEmail}
+            label={t('auth.field.email')}
+            placeholder={t('auth.field.emailPlaceholder')}
+            value={view.email}
+            onChangeText={props.onEmailChanged}
+            onBlur={() => props.onFieldBlur('email')}
+            invalid={view.emailError !== null}
             editable={!view.submitting}
-            maxLength={6}
-            errorText={view.verifyCodeError === null ? undefined : t(view.verifyCodeError)}
+            keyboardType="email-address"
+            autoComplete="username"
+            autoCapitalize="none"
+            autoCorrect={false}
+            returnKeyType="next"
+          />
+        </AuthFieldFrame>
+
+        <PasswordField
+          testID={ACCOUNT_TEST_IDS.registerPassword}
+          toggleTestID={ACCOUNT_TEST_IDS.registerPasswordToggle}
+          label={t('auth.field.password')}
+          placeholder={t('auth.field.newPasswordPlaceholder')}
+          value={view.password}
+          onChangeText={props.onPasswordChanged}
+          visible={view.passwordVisible}
+          onToggleVisible={props.onTogglePasswordVisible}
+          showLabel={t('auth.field.showPassword')}
+          hideLabel={t('auth.field.hidePassword')}
+          autoComplete="new-password"
+          editable={!view.submitting}
+          errorText={view.passwordError === null ? undefined : t(view.passwordError)}
+        />
+
+        {/*
+         * 验证码那一格（旧版 `RegisterPage.tsx:245-289`）：
+         * `.field > .label + .codeRow(.input flex:1 + .codeButton flex-shrink:0) + .hint`。
+         * `.codeRow`（`AuthPages.module.css:145-149`）是 `align-items: stretch; gap: 8px`，
+         * 输入框 `flex: 1; min-width: 0`（`:151-154`），按钮 `flex-shrink: 0; white-space: nowrap`（`:156-159`）。
+         */}
+        <AuthFieldFrame
+          label={t('auth.field.verifyCode')}
+          errorText={view.verifyCodeError === null ? undefined : t(view.verifyCodeError)}
+          hint={
+            view.codeSentTo === null ? undefined : t('auth.register.codeSentHint', { email: view.codeSentTo })
+          }
+        >
+          <View style={styles.codeRow}>
+            <AuthInput
+              testID={ACCOUNT_TEST_IDS.registerVerifyCode}
+              label={t('auth.field.verifyCode')}
+              placeholder={t('auth.field.verifyCodePlaceholder')}
+              value={view.verifyCode}
+              onChangeText={props.onVerifyCodeChanged}
+              onBlur={() => props.onFieldBlur('verifyCode')}
+              invalid={view.verifyCodeError !== null}
+              editable={!view.submitting}
+              keyboardType="number-pad"
+              autoComplete="one-time-code"
+              maxLength={6}
+              containerStyle={styles.codeInput}
+            />
+            {/* 旧版发码按钮：`variant="outlined" size="l"`（`RegisterPage.tsx:258-262`）= RN 的 secondary + l */}
+            <Button
+              testID={ACCOUNT_TEST_IDS.registerSendCode}
+              label={t(sendCodeButtonLabelKey(view), sendCodeButtonParams(view))}
+              busyLabel={t('auth.register.sendingCode')}
+              busy={view.sendingCode}
+              variant="secondary"
+              size="l"
+              disabled={view.sendingCode || cooldownSeconds(view) > 0}
+              onPress={props.onSendCode}
+            />
+          </View>
+        </AuthFieldFrame>
+
+        {/* 发码那一路的错误紧贴发码按钮（旧版 `.banner` 语义）：不能让用户以为是码填错了 */}
+        {sendCodeErrorKey === '' ? null : (
+          <AuthBanner testID={ACCOUNT_TEST_IDS.registerSendCodeError} tone="error" text={t(sendCodeErrorKey)} />
+        )}
+
+        {/* 旧版 `.actions`（`AuthPages.module.css:161-166`）+ 主按钮 `primary/l/block` */}
+        <View style={styles.actions}>
+          <Button
+            testID={ACCOUNT_TEST_IDS.registerSubmit}
+            label={t('auth.register.submit')}
+            busyLabel={t('auth.register.submitting')}
+            busy={view.submitting}
+            fullWidth
+            onPress={props.onSubmit}
           />
         </View>
-        <Button
-          testID={ACCOUNT_TEST_IDS.registerSendCode}
-          label={t(sendCodeButtonLabelKey(view), sendCodeButtonParams(view))}
-          busyLabel={t('auth.register.sendingCode')}
-          busy={view.sendingCode}
-          variant="secondary"
-          disabled={view.sendingCode || cooldownSeconds(view) > 0}
-          onPress={props.onSendCode}
-        />
       </View>
 
-      {sendCodeErrorKey === '' ? null : (
-        <View testID={ACCOUNT_TEST_IDS.registerSendCodeError} style={[styles.errorBox, { backgroundColor: tokens.color.warningBg }]}>
-          <AppText variant="caption" tone="warning" selectable>
-            {t(sendCodeErrorKey)}
-          </AppText>
-        </View>
-      )}
-
-      {view.codeSentTo === null ? null : (
-        <AppText variant="caption" tone="secondary">
-          {t('auth.register.codeSentHint', { email: view.codeSentTo })}
-        </AppText>
-      )}
-
-      {errorKey === '' ? null : (
-        <View testID={ACCOUNT_TEST_IDS.registerError} style={[styles.errorBox, { backgroundColor: tokens.color.dangerBg }]}>
-          <AppText variant="caption" tone="danger" selectable>
-            {t(errorKey)}
-          </AppText>
-        </View>
-      )}
-
-      <Button
-        testID={ACCOUNT_TEST_IDS.registerSubmit}
-        label={t('auth.register.submit')}
-        busyLabel={t('auth.register.submitting')}
-        busy={view.submitting}
-        fullWidth
-        onPress={props.onSubmit}
-      />
-      <Button
-        testID={ACCOUNT_TEST_IDS.registerToLogin}
-        label={t('auth.register.toLogin')}
-        variant="ghost"
-        onPress={props.onToLogin}
-      />
-    </ScrollView>
+      {/* 旧版 `.switchRow`（`AuthPages.module.css:186-196`） */}
+      <View style={styles.switchRow}>
+        <AuthLinkButton
+          testID={ACCOUNT_TEST_IDS.registerToLogin}
+          label={t('auth.register.toLogin')}
+          onPress={props.onToLogin}
+          disabled={view.submitting}
+        />
+      </View>
+    </AuthPage>
   )
 }
 
 const styles = StyleSheet.create({
-  content: { paddingHorizontal: 24, gap: 16 },
-  codeRow: { flexDirection: 'row', alignItems: 'flex-end', gap: 8 },
-  codeField: { flex: 1 },
-  errorBox: { padding: 12, borderRadius: 8 },
+  /** 对应旧版 `AuthPages.module.css:69-73` `.form`（`flex-direction: column; gap: 14px`） */
+  form: { flexDirection: 'column', gap: 14 },
+  /** 对应旧版 `AuthPages.module.css:145-149` `.codeRow`（`align-items: stretch; gap: 8px`） */
+  codeRow: { flexDirection: 'row', alignItems: 'stretch', gap: 8 },
+  /** 对应旧版 `AuthPages.module.css:151-154` `.codeRow .input`（`flex: 1; min-width: 0`） */
+  codeInput: { flex: 1, minWidth: 0 },
+  /** 对应旧版 `AuthPages.module.css:161-166` `.actions`（`gap: 4px; margin-top: 2px`） */
+  actions: { flexDirection: 'column', gap: 4, marginTop: 2 },
+  /** 对应旧版 `AuthPages.module.css:186-196` `.switchRow` */
+  switchRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'center',
+    rowGap: 6,
+    columnGap: 14,
+    marginTop: 6,
+  },
 })

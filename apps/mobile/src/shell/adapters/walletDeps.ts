@@ -291,8 +291,9 @@ export type MobileWalletDepsInput = MobileWalletGatewayInput & {
 }
 
 export const createMobileWalletDeps = (input: MobileWalletDepsInput): WalletDeps => {
-  const nowMs = input.clock ? () => input.clock!.nowMs() : (input.nowMs ?? Date.now)
-  const clock: ClockPort = input.clock ?? { nowMs }
+  const inputClock = input.clock
+  const nowMs = inputClock ? () => inputClock.nowMs() : (input.nowMs ?? Date.now)
+  const clock: ClockPort = inputClock ?? { nowMs }
   return {
     gateway: createMobileWalletGateway({ ...input, nowMs }),
     store: createSqlBalanceProjectionStore(input.driver, input.readAccountId, nowMs),

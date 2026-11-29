@@ -576,8 +576,8 @@ test('F3 文案：zh / en 键集合逐一齐平，键名统一 models. / wallet.
     MODELS_SCREEN,
     'apps/mobile/src/presentation/wallet/walletViewModel.ts',
     WALLET_SCREEN,
-    'apps/mobile/app/(main)/models.tsx',
-    'apps/mobile/app/(main)/wallet.tsx',
+    'apps/mobile/app/(screen)/models.tsx',
+    'apps/mobile/app/(screen)/wallet.tsx',
   ]) {
     for (const match of sourceOf(file).matchAll(/'(models\.[a-zA-Z.]+|wallet\.[a-zA-Z.]+)'/g)) {
       referenced.add(match[1])

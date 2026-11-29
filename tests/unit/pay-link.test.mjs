@@ -1,7 +1,7 @@
 // [layer: unit | 依赖: 无（纯 Node，零浏览器 / 零 React；@capacitor/browser 用替身） | 耗时: <1s]
 // Issue #331（购买入口改为「App 内打开联动小铺收款页」）的单测。
 //
-// 服务端契约（实测 https://apia.ecsafe.cn/api/pay-link）：
+// 服务端契约（实测 https://api.nekoai.com.cn/api/pay-link）：
 //   200 → { "ok": true, "url": "https://wzyp.cn/shop/...", "note": "外部收款页：付款后由联动小铺直接发放卡密" }
 //   503 → { "code": "PAY_LINK_NOT_CONFIGURED", "message": "收款页地址未配置" }
 //

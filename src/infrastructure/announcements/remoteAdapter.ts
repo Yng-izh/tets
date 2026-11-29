@@ -49,6 +49,20 @@ export type RemoteAnnouncementAttempt = {
   readonly ok: boolean
   /** 失败原因（`http-status` / `network` / `timeout` / `payload`），成功时不带 */
   readonly reason?: string
+  /** 失败的底层说明（错误消息前 120 字，如 `HTTP 404` / `Network request failed`）；**不含响应正文**，成功时不带 */
+  readonly detail?: string
+}
+
+/** 诊断事件：给接线层打日志用（适配器层自己不碰 console）。只带地址 / 原因 / 条数，**不带正文**。 */
+export type RemoteAnnouncementDiagnostic = {
+  /** unavailable = 所有源都没拿到合法载荷；invalid = 有坏行；empty = 拿到了载荷但一条合法行都没有 */
+  readonly kind: 'unavailable' | 'invalid' | 'empty'
+  readonly baseUrl: string | null
+  readonly attempts: readonly RemoteAnnouncementAttempt[]
+  /** 通过宽松解析的行数 / 坏行数（unavailable 时都是 0） */
+  readonly rows: number
+  readonly invalid: number
+  readonly invalidProblems: readonly string[]
 }
 
 export type RemoteAnnouncementResult = {
@@ -67,10 +81,28 @@ export type RemoteAnnouncementDeps = {
   path?: string
   signal?: AbortSignal
   timeoutMs?: number
+  /** 失败 / 坏行 / 空列表时回调一次；回调自己抛错也不影响拉取结果 */
+  onDiagnostic?: (event: RemoteAnnouncementDiagnostic) => void
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
+
+/**
+ * 发布时间归一成 epoch 毫秒。服务器真实载荷（v17 真机实测）是 ISO 8601 字符串
+ * （`"2026-11-27T11:58:29Z"`），旧约定是毫秒数；两种都收，其余（缺失 / 乱字符串 / NaN）判坏行，返回 `null`。
+ * 字符串必须以 `YYYY-MM-DD` 起头才解析：`Date.parse("1")` 这类引擎的宽松解析会把随便一段数字当成日期。
+ */
+export const parsePublishedAt = (value: unknown): number | null => {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null
+  }
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/u.test(value.trim())) {
+    const parsed = Date.parse(value.trim())
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  return null
+}
 
 /**
  * 单行宽松解析：返回原因而不是布尔（原因要能进 `invalid`）。
@@ -96,12 +128,14 @@ export const parseAnnouncementRow = (
   if (typeof level !== 'string' || !REMOTE_LEVELS.includes(level)) {
     return { ok: false, problem: `row[${index}].level` }
   }
-  if (typeof publishedAt !== 'number' || !Number.isFinite(publishedAt)) {
+  const publishedAtMs = parsePublishedAt(publishedAt)
+  if (publishedAtMs === null) {
     return { ok: false, problem: `row[${index}].publishedAt` }
   }
   return {
     ok: true,
-    row: { id: id.trim(), title, body, level: level as RemoteAnnouncementLevel, publishedAt },
+    // 下游（领域层严格校验、排序、界面相对时间）一律按毫秒数处理，字符串在这一层就归一掉
+    row: { id: id.trim(), title, body, level: level as RemoteAnnouncementLevel, publishedAt: publishedAtMs },
   }
 }
 
@@ -160,6 +194,15 @@ const joinUrl = (baseUrl: string, path: string): string => `${baseUrl.replace(/\
 const baseOf = (baseUrl: string): string => baseUrl.replace(/\/+$/, '')
 
 const reasonOf = (error: unknown): string => {
+  // NetworkError 自带分类（`kind`）：优先用它。只看 String(error) 会把 `NetworkError: HTTP 502` 误归 network
+  // （文本里没有 "status" 字样），真机上就分不清「服务器 5xx」和「没网」。
+  const kind = (error as { kind?: unknown } | null)?.kind
+  if (kind === 'http-status' || kind === 'protocol' || kind === 'network') {
+    return kind
+  }
+  if (kind === 'timeout' || kind === 'aborted') {
+    return 'timeout'
+  }
   const text = String(error)
   if (/abort|timeout/i.test(text)) {
     return 'timeout'
@@ -168,6 +211,17 @@ const reasonOf = (error: unknown): string => {
     return 'http-status'
   }
   return 'network'
+}
+
+const detailOf = (error: unknown): string =>
+  (error instanceof Error ? error.message : String(error)).slice(0, 120)
+
+const notify = (deps: RemoteAnnouncementDeps, event: RemoteAnnouncementDiagnostic): void => {
+  try {
+    deps.onDiagnostic?.(event)
+  } catch {
+    // 诊断只是旁路：它自己出错不能影响公告
+  }
 }
 
 /**
@@ -200,9 +254,10 @@ export const fetchAnnouncements = async (
       attempts.push({ url, ok: true })
       return { rows: parsed.rows, invalid: parsed.invalid, baseUrl: baseOf(baseUrl), attempts }
     } catch (error) {
-      attempts.push({ url, ok: false, reason: reasonOf(error) })
+      attempts.push({ url, ok: false, reason: reasonOf(error), detail: detailOf(error) })
     }
   }
+  notify(deps, { kind: 'unavailable', baseUrl: null, attempts, rows: 0, invalid: 0, invalidProblems: [] })
   return null
 }
 
@@ -235,6 +290,16 @@ export const createAnnouncementPort = (deps: RemoteAnnouncementDeps): RemoteAnno
       last = await fetchAnnouncements({ ...deps, signal: signal ?? deps.signal })
       if (last === null) {
         throw new Error('announcements-unavailable')
+      }
+      if (last.invalid.length > 0 || last.rows.length === 0) {
+        notify(deps, {
+          kind: last.rows.length === 0 ? 'empty' : 'invalid',
+          baseUrl: last.baseUrl,
+          attempts: last.attempts,
+          rows: last.rows.length,
+          invalid: last.invalid.length,
+          invalidProblems: last.invalid.slice(0, 5).map((item) => item.problem),
+        })
       }
       return last.rows
     },

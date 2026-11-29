@@ -84,7 +84,10 @@ export const toQuotaNotice = (snapshot: ClaimSnapshotLike | null): QuotaNotice =
 }
 
 /** 用户点了关闭：回到「不显示」。关闭是终局，不会因为下一次快照订阅被重新打开。 */
-export const dismissQuotaNotice = (_notice: QuotaNotice): QuotaNotice => HIDDEN_QUOTA_NOTICE
+export const dismissQuotaNotice = (_notice?: QuotaNotice): QuotaNotice => {
+  void _notice
+  return HIDDEN_QUOTA_NOTICE
+}
 
 /** 一次认领执行的结果（含**逐步留痕**，让「顺序」可被断言） */
 export interface PostLoginClaimResult {

@@ -71,7 +71,7 @@ import {
 export const ROTATE_URL = `${INVITE_API_BASE}/rotate`
 
 /** 备用域名：主链路整条不通（DNS / 反代没配 / 超时）时用，HTTPS，会绕跨机链路但能通 */
-export const ROTATE_FALLBACK_URL = 'https://apia.ecsafe.cn/invite/rotate'
+export const ROTATE_FALLBACK_URL = 'https://api.nekoai.com.cn/invite/rotate'
 
 export const ROTATE_TIMEOUTS = {
   rotate: 15000,

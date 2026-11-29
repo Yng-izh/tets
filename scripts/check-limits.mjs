@@ -53,8 +53,6 @@ const WATCHED = [
     file: 'src/services/attachments.ts',
     allow: [
       { value: 1024, count: 2, reason: 'getMaxSizeMB() * 1024 * 1024：MB → 字节换算' },
-      { value: 1024, count: 1, reason: 'formatBytes 的 KB 分档（bytes < 1024）' },
-      { value: 1024, count: 3, reason: 'formatBytes 的单位递进（/1024、>= 1024、/= 1024）' },
     ],
   },
   {

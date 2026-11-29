@@ -32,7 +32,7 @@ const { en } = await import('../../src/i18n/en.ts')
 const fixtures = await import('../fixtures/domain06-07/ours-trail.mjs')
 
 const KEY = 'sk-card-trail-325'
-const BASE = 'https://apia.ecsafe.cn'
+const BASE = 'https://api.nekoai.com.cn'
 const FULL_CARD_NO = fixtures.cardTrailRedeemed.card_no
 
 /** 只认 zh 表：本用例断言的重点是「哪句文案」，不是语言切换 */

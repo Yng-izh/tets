@@ -632,3 +632,299 @@ export const branchConfirmView = (source: Session, atMessageId?: string): Branch
     confirmable: true,
   }
 }
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * 子项 F：Markdown 版式口径（逐条对表 `src/components/markdown/markdown.css`）
+ *
+ * 为什么这些数字放纯层而不是写进 JSX：它们是旧版 CSS 的**字面属性值**（32px / 16px / 18px …），
+ * 一旦散进 style 对象，「标题 32/16、段落 16/16」这种口径就会在十几处各写一遍。
+ * 放这里还能单测，并且把「相邻 margin 折叠」这件 RN 不做、CSS 一定会做的事收成一处换算。
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+/** 块级节点的版式类别（markdown.css 的间距规则按选择器组给，先归一成类别再取间距） */
+export type MarkdownBlockKind =
+  | 'h1'
+  | 'h2'
+  | 'h3'
+  | 'h4'
+  | 'h5'
+  | 'h6'
+  | 'paragraph'
+  | 'list'
+  | 'blockquote'
+  | 'code'
+  | 'table'
+  | 'math'
+  | 'hr'
+  | 'other'
+
+/** 一个块级节点的上下外边距（px，取自 markdown.css）。 */
+export interface MarkdownBlockSpacing {
+  readonly marginTop: number
+  readonly marginBottom: number
+}
+
+/**
+ * mdast 节点 → 版式类别。
+ *
+ * 归一的意义：旧版把间距写成选择器组（`h1,h2,h3` 一组 / `h4,h5,h6,.ds-markdown-paragraph` 一组），
+ * 组件里按 mdast 类型到处 `if` 的话，下次旧版改一组规则要同时改五处。
+ */
+export const markdownBlockKindOf = (node: unknown): MarkdownBlockKind => {
+  const record = asRecord(node)
+  if (record === null) {
+    return 'other'
+  }
+  switch (record.type) {
+    case 'heading': {
+      const depth = typeof record.depth === 'number' ? record.depth : 1
+      const clamped = Math.min(6, Math.max(1, Math.trunc(depth)))
+      return `h${clamped}` as MarkdownBlockKind
+    }
+    case 'paragraph':
+      return 'paragraph'
+    case 'list':
+      return 'list'
+    case 'blockquote':
+      return 'blockquote'
+    case 'code':
+      return 'code'
+    case 'table':
+      return 'table'
+    case 'math':
+    case 'mathBlock':
+      return 'math'
+    case 'thematicBreak':
+      return 'hr'
+    default:
+      return 'other'
+  }
+}
+
+/** 标题档位 → `tokens.type` 键名（`theme.css:236-247`：h1-h4 各有令牌，h5/h6 走 base-strong） */
+export type MarkdownHeadingTypeName = 'h1' | 'h2' | 'h3' | 'h4' | 'bodyStrong'
+
+export const markdownHeadingTypeName = (depth: number): MarkdownHeadingTypeName => {
+  switch (depth) {
+    case 1:
+      return 'h1'
+    case 2:
+      return 'h2'
+    case 3:
+      return 'h3'
+    case 4:
+      return 'h4'
+    default:
+      // `markdown.css:27-30` h5/h6 是 `font: var(--dsw-font-markdown-base-strong)`
+      return 'bodyStrong'
+  }
+}
+
+/** 无序列表的 marker 字符（旧版是浏览器默认圆点，`li::marker` 只改行高与颜色） */
+export const MARKDOWN_BULLET_MARKER = '•'
+
+/** 列表缩进 18（`markdown.css:123-127` `ul, ol { padding-left: 18px }`） */
+export const MARKDOWN_LIST_INDENT_PX = 18
+/** marker 与正文的间距 6（旧版由浏览器 `::marker` 默认间距给，RN 必须显式写） */
+export const MARKDOWN_LIST_MARKER_GAP_PX = 6
+/** 列表项之间 6（`markdown.css:128-130` `li:not(:first-child) { margin-top: 6px }`） */
+export const MARKDOWN_LIST_ITEM_SPACING_PX = 6
+/** 列表项里的段落 8（`markdown.css:263-265` `li > .ds-markdown-paragraph { margin: 8px 0 }`） */
+export const MARKDOWN_LIST_ITEM_PARAGRAPH_PX = 8
+/** 列表项里的嵌套列表上间距 4（`markdown.css:118-121` `li > ul, li > ol { margin-top: 4px }`） */
+export const MARKDOWN_NESTED_LIST_TOP_PX = 4
+/** 任务列表的复选框 14×14（`markdown.css:136-141`：`list-style: none` + `margin-left: -18px`） */
+export const MARKDOWN_TASK_CHECKBOX_PX = 14
+export const MARKDOWN_TASK_CHECKBOX_RADIUS_PX = 3
+
+/** 行内代码左内边距 5（`markdown.css:211-221` `padding: 0 5px`） */
+export const MARKDOWN_INLINE_CODE_PADDING_PX = 5
+/** 表格里的行内代码字号 13（`markdown.css:236-240` `table code { font-size: 13px }`） */
+export const MARKDOWN_TABLE_CODE_FONT_PX = 13
+
+/** 表格单元格内边距（`markdown.css:177-197` th / td 都是 `padding: 10px 16px`） */
+export const MARKDOWN_TABLE_CELL_PADDING_VERTICAL_PX = 10
+export const MARKDOWN_TABLE_CELL_PADDING_HORIZONTAL_PX = 16
+/** 单元格宽度上下限（`markdown.css:183-185` / `:194-196`：`min-width: 100px` + `max-width: min(30vw, 320px)`） */
+export const MARKDOWN_TABLE_CELL_MIN_WIDTH_PX = 100
+export const MARKDOWN_TABLE_CELL_MAX_WIDTH_PX = 320
+export const MARKDOWN_TABLE_CELL_MAX_WIDTH_RATIO = 0.3
+
+/** 引用块左边线 2 + 左内边距 14（`markdown.css:166-170` blockquote） */
+export const MARKDOWN_QUOTE_BORDER_PX = 2
+export const MARKDOWN_QUOTE_PADDING_LEFT_PX = 14
+
+/** 分隔线高度 1、上下 32（`markdown.css:158-164` hr） */
+export const MARKDOWN_HR_HEIGHT_PX = 1
+export const MARKDOWN_HR_MARGIN_PX = 32
+
+/** 浮起复制钮 24×24、左右内边距 4、图标 14（`markdown.css:408-432` `.md-float-copy`） */
+export const MARKDOWN_FLOAT_COPY_SIZE_PX = 24
+export const MARKDOWN_FLOAT_COPY_PADDING_PX = 4
+export const MARKDOWN_FLOAT_COPY_ICON_PX = 14
+
+/** 行间公式块的内边距 4（`markdown.css:242-249` `.ds-markdown-math.katex-display { padding: 4px }`） */
+export const MARKDOWN_MATH_BLOCK_PADDING_PX = 4
+
+/**
+ * 块级间距表（逐条对表 markdown.css）。
+ *
+ * 出处逐条标在选择器上，改任何一个数字都能回到旧版那一行。
+ */
+const BLOCK_SPACING: Readonly<Record<MarkdownBlockKind, MarkdownBlockSpacing>> = Object.freeze({
+  // `markdown.css:42-48` `h1, h2, h3 { margin: 32px 0 16px 0 }`
+  h1: Object.freeze({ marginTop: 32, marginBottom: 16 }),
+  h2: Object.freeze({ marginTop: 32, marginBottom: 16 }),
+  h3: Object.freeze({ marginTop: 32, marginBottom: 16 }),
+  // `markdown.css:49-56` `h4, h5, h6, .ds-markdown-paragraph { margin: 16px 0 }`
+  h4: Object.freeze({ marginTop: 16, marginBottom: 16 }),
+  h5: Object.freeze({ marginTop: 16, marginBottom: 16 }),
+  h6: Object.freeze({ marginTop: 16, marginBottom: 16 }),
+  paragraph: Object.freeze({ marginTop: 16, marginBottom: 16 }),
+  // `markdown.css:123-127` `ul, ol { margin: 16px 0 }`
+  list: Object.freeze({ marginTop: 16, marginBottom: 16 }),
+  // `markdown.css:166-170` `blockquote { margin: 16px 0 0 }` —— 只有上间距
+  blockquote: Object.freeze({ marginTop: 16, marginBottom: 0 }),
+  // `markdown.css:328-330` `.ds-markdown .md-code-block { margin: 16px 0 }`
+  code: Object.freeze({ marginTop: 16, marginBottom: 16 }),
+  // `markdown.css:251-253` `.ds-markdown > * .ds-markdown-math { margin: 16px 0 }`
+  math: Object.freeze({ marginTop: 16, marginBottom: 16 }),
+  // 表格在旧版没有 margin（`markdown.css:172-176` 只给 border-collapse / width）
+  table: Object.freeze({ marginTop: 0, marginBottom: 0 }),
+  // `markdown.css:158-164` `hr { margin: 32px 0 }`
+  hr: Object.freeze({ marginTop: MARKDOWN_HR_MARGIN_PX, marginBottom: MARKDOWN_HR_MARGIN_PX }),
+  other: Object.freeze({ marginTop: 0, marginBottom: 0 }),
+})
+
+const isSmallHeading = (kind: MarkdownBlockKind | null): boolean =>
+  kind === 'h4' || kind === 'h5' || kind === 'h6'
+
+/** 一个块级节点在上下文里的上下间距（不做 margin 折叠，折叠在 `markdownBlockMargins` 里做一次）。 */
+export interface MarkdownBlockSpacingOptions {
+  readonly isFirst?: boolean
+  readonly isLast?: boolean
+  readonly prevKind?: MarkdownBlockKind | null
+  readonly nextKind?: MarkdownBlockKind | null
+  /** 在列表项里（`li > *`）：段落 8、嵌套列表上间距 4 */
+  readonly inListItem?: boolean
+  /** 嵌套列表（`li > ul/ol`）：上间距 4 */
+  readonly isNestedList?: boolean
+}
+
+export const markdownBlockSpacing = (
+  kind: MarkdownBlockKind,
+  options: MarkdownBlockSpacingOptions = {}
+): MarkdownBlockSpacing => {
+  const base = BLOCK_SPACING[kind]
+  let marginTop = base.marginTop
+  let marginBottom = base.marginBottom
+
+  if (options.inListItem === true && kind === 'paragraph') {
+    // `markdown.css:263-265` li > .ds-markdown-paragraph { margin: 8px 0 }
+    marginTop = MARKDOWN_LIST_ITEM_PARAGRAPH_PX
+    marginBottom = MARKDOWN_LIST_ITEM_PARAGRAPH_PX
+  }
+  if (options.isNestedList === true) {
+    // `markdown.css:118-121` li > ul / li > ol { margin-top: 4px }：只压下上间距，下间距仍是 16
+    marginTop = MARKDOWN_NESTED_LIST_TOP_PX
+  }
+  if (isSmallHeading(kind) && options.nextKind === 'list') {
+    // `markdown.css:58-81` h4-h6 紧跟列表：标题下间距 8、列表上间距 8（补状态类的那半边）
+    marginBottom = 8
+  }
+  if (kind === 'list' && isSmallHeading(options.prevKind ?? null)) {
+    marginTop = 8
+  }
+  if (kind === 'code' && options.isLast !== true) {
+    // `markdown.css:343-345` `.md-code-block:not(:last-child) { margin-bottom: 11px }`
+    marginBottom = 11
+  }
+  if (options.isFirst === true) {
+    // `markdown.css:283-285` `> *:first-child { margin-top: 0 !important }`；
+    // 列表项里同口径（`markdown.css:267-269` `li > *:first-child`）
+    marginTop = 0
+  }
+  if (options.isLast === true) {
+    // `markdown.css:287-289` `> *:last-child { margin-bottom: 0 !important }`。
+    // 唯一例外：`markdown.css:271-273` `li > *:last-child:not(.md-code-block)` ——
+    // 列表项里以代码块收尾时，代码块的下间距保留。
+    const keepsBottom = options.inListItem === true && kind === 'code'
+    if (!keepsBottom) {
+      marginBottom = 0
+    }
+  }
+  return Object.freeze({ marginTop, marginBottom })
+}
+
+/**
+ * 一串块级节点 → 逐块「只有上边距」的间距（等价于 CSS 的相邻 margin 折叠）。
+ *
+ * 为什么必须换算：CSS 里相邻两个块的上下 margin 会折叠成较大者（段落 16 + 列表 16 → 16），
+ * RN 不折叠（→ 32）。旧版整篇正文的纵向节奏都建立在这条规则上，不折叠就等于全篇行距翻倍。
+ * 换算口径：第 i 块的上边距 = max(前一块的下边距, 本块的上边距)，下边距只留给最后一块。
+ */
+export const markdownBlockMargins = (
+  kinds: readonly MarkdownBlockKind[],
+  options: { readonly inListItem?: boolean } = {}
+): readonly MarkdownBlockSpacing[] => {
+  const spacings = kinds.map((kind, index) =>
+    markdownBlockSpacing(kind, {
+      isFirst: index === 0,
+      isLast: index === kinds.length - 1,
+      prevKind: index === 0 ? null : kinds[index - 1],
+      nextKind: index === kinds.length - 1 ? null : kinds[index + 1],
+      inListItem: options.inListItem === true,
+      // `markdown.css:118-121` `li > ul, li > ol { margin-top: 4px }`：列表项里的列表就是嵌套列表
+      isNestedList: options.inListItem === true && kind === 'list',
+    })
+  )
+  const lastIndex = spacings.length - 1
+  return spacings.map((spacing, index) => {
+    // 折叠后的下边距只剩「最后一块」那一个（其余都并进下一块的上边距里了）
+    const marginBottom = index === lastIndex ? spacing.marginBottom : 0
+    if (index === 0) {
+      return Object.freeze({ marginTop: spacing.marginTop, marginBottom })
+    }
+    const previous = spacings[index - 1]
+    return Object.freeze({
+      marginTop: Math.max(previous.marginBottom, spacing.marginTop),
+      marginBottom,
+    })
+  })
+}
+
+/**
+ * 列表项标记：无序是圆点，有序是 `1.` `2.` …（`markdown.css:131-134` 只改 `::marker` 的行高与颜色，
+ * 编号本身由浏览器按 `start` / `value` 生成 —— RN 没有 `::marker`，只能自己拼）。
+ */
+export const markdownListMarkerOf = (input: {
+  readonly ordered: boolean
+  readonly start: number
+  readonly index: number
+}): string => {
+  if (!input.ordered) {
+    return MARKDOWN_BULLET_MARKER
+  }
+  const start = Number.isFinite(input.start) ? Math.trunc(input.start) : 1
+  return `${start + input.index}.`
+}
+
+/** 有序列表的起始序号（mdast `start` 为空时按 GFM 规则从 1 起） */
+export const markdownListStart = (node: unknown): number => {
+  const record = asRecord(node)
+  const start = record?.start
+  return typeof start === 'number' && Number.isFinite(start) ? Math.trunc(start) : 1
+}
+
+/** 表格单元格宽度（`markdown.css:183-185`：`min-width: 100px` / `max-width: min(30vw, 320px)`） */
+export const markdownTableCellWidth = (
+  viewportWidth: number
+): { readonly minWidth: number; readonly maxWidth: number } => {
+  const ratioLimit = Number.isFinite(viewportWidth)
+    ? viewportWidth * MARKDOWN_TABLE_CELL_MAX_WIDTH_RATIO
+    : MARKDOWN_TABLE_CELL_MAX_WIDTH_PX
+  return Object.freeze({
+    minWidth: MARKDOWN_TABLE_CELL_MIN_WIDTH_PX,
+    maxWidth: Math.min(ratioLimit, MARKDOWN_TABLE_CELL_MAX_WIDTH_PX),
+  })
+}

@@ -8,7 +8,7 @@
 //   2. 四态拦截：`blocked` / `version-too-new` / `recovering` 绝不挂载主界面或暴露可写聊天端口；
 //      只有 `ready`（且非只读）时才构造并注入 `ChatScreenPorts`，且注入后 `createChatScreenCore`
 //      直接进入 `assembly.ready === true`（消除「本机装配未完成，输入已关闭」）；
-//   3. `app/index.tsx` 顶栏具备去往 `/sessions`、`/models`、`/wallet`、`/login`（及已登录 `/profile`）、
+//   3. `app/index.tsx` 顶栏具备去往 `/sessions`、`/models`、`/wallet`、`/login`、
 //      `/settings` 的可达 `<Link>` 导航入口，且文案支持 zh / en 双语；
 //   4. `app/(main)/sessions.tsx` 支持点选会话或新建会话跳回 `/` 并切换 `sessionId`。
 import assert from 'node:assert/strict'
@@ -265,27 +265,73 @@ test('2b. 只有 ready（且非只读）才构造并注入 ChatScreenPorts，聊
   coreExisting.dispose()
 })
 
+test('2c. 删掉路由里的会话后：端口不再报它的 id、不再去盘上读它（死状态根因）', async () => {
+  const loadedIds = []
+  const sessionsStore = {
+    loadSessionSummaries: async () => [],
+    loadSession: async (id) => {
+      loadedIds.push(id)
+      return { id, title: '将被删除', createdAt: 1_000, updatedAt: 2_000, messages: [] }
+    },
+    saveSession: async () => {},
+    renameSession: async () => {},
+    deleteSession: async () => {},
+  }
+  const { load } = readyLoader({ sessions: { store: sessionsStore } })
+  const seq = await sequenceMod.runStartupSequence({ load, readPersistence: async () => ({ kind: 'ok' }) })
+
+  const ports = gateChatPorts(seq, { readOnly: false, sessionId: 'deleted-1' })
+  assert.equal(ports.currentSessionId(), 'deleted-1', '删之前报的是路由里的会话')
+  const first = await ports.useCases.load()
+  assert.equal(first.ok, true)
+
+  // 删掉正在看的会话 → 界面调 resetSession（index.tsx confirmDelete）
+  ports.resetSession()
+  assert.equal(ports.currentSessionId(), null, '删掉之后不得再报已删会话的 id（否则自定义提示词 / 分支 / 设置会写到幽灵 id 上）')
+  loadedIds.length = 0
+  const reloaded = await ports.useCases.load()
+  assert.deepEqual(reloaded, { ok: true, session: null }, '重建 core 时不得再去读已删会话，而是一屏全新对话')
+  assert.deepEqual(loadedIds, [], '没有对已删 id 的存储读取')
+
+  // 负向对照：没有 resetSession 的端口，会话 id 一直是路由里的那个
+  const untouched = gateChatPorts(seq, { readOnly: false, sessionId: 'deleted-1' })
+  assert.equal(untouched.currentSessionId(), 'deleted-1')
+})
+
 // ───────────────────────── 3. `app/index.tsx` 顶栏导航入口与双语覆盖
 
-test('3. app/index.tsx 具备去往 /sessions、/models、/wallet、/login（及 /profile）、/settings 的可达导航入口', () => {
-  const source = readFileSync(path.join(REPO, 'apps/mobile/app/index.tsx'), 'utf8')
+test('3. 首页与设置页具备去往 /settings、/models、/wallet、/login 的可达导航入口', () => {
+  const indexSource = readFileSync(path.join(REPO, 'apps/mobile/app/index.tsx'), 'utf8')
+  const settingsSource = readFileSync(
+    path.join(REPO, 'apps/mobile/src/presentation/settings/SettingsScreen.tsx'),
+    'utf8',
+  )
 
-  const requiredRoutes = ['/sessions', '/models', '/wallet', '/login', '/settings']
-  for (const route of requiredRoutes) {
-    const linkPattern = new RegExp(`<Link\\s+[^>]*href=["']${route.replace('/', '\\/')}["']`)
-    assert.match(source, linkPattern, `app/index.tsx 顶栏必须包含指向 ${route} 的 <Link>`)
+  // 旧 APK 首页没有顶栏链接：只有抽屉（对话列表）+ 「账号与设置」入口，其余页面都从设置页进。
+  // 所以断言的是「真有一条 push 调用」，而不是某种具体的 <Link> 写法。
+  const pushOf = (source, route) =>
+    new RegExp(`(?:router\\.push|go)\\(\\s*['"\`]${route.replace('/', '\\/')}['"\`]`).test(source)
+
+  assert.equal(pushOf(indexSource, '/settings'), true, 'app/index.tsx 必须能去 /settings（抽屉「账号与设置」）')
+  for (const route of ['/models', '/wallet', '/login']) {
+    assert.equal(pushOf(settingsSource, route), true, `SettingsScreen 必须能去 ${route}`)
   }
-  assert.match(source, /<Link\s+[^>]*href=["']\/profile["']/, '已登录态应包含指向 /profile 的 <Link>')
 
-  // 负向对照：删掉任一导航入口（如 /wallet），同一条正则必须变红
-  const broken = source.replace(/href=["']\/wallet["']/g, 'href="/broken"')
-  assert.equal(/<Link\s+[^>]*href=["']\/wallet["']/.test(broken), false)
+  // `/sessions` 整屏在首页**没有**入口：旧 APK 抽屉里只有一个会话列表，没有「查看全部会话」这种元素
+  // （UI 以原版为准）。路由 `(main)/sessions.tsx` 保留（下面第 4 组），但不在首页加入口。
+  assert.equal(pushOf(indexSource, '/sessions'), false, 'app/index.tsx 不得有去 /sessions 的入口（旧 APK 抽屉没有）')
+  assert.doesNotMatch(indexSource, /viewAll/, 'app/index.tsx 不应残留 viewAll 文案')
+
+  // 负向对照：删掉任一入口（如 /wallet），同一条判定必须变红
+  const broken = settingsSource.replace(/router\.push\(\s*['"]\/wallet['"]/g, "router.push('/broken'")
+  assert.equal(pushOf(broken, '/wallet'), false)
+  // `/profile` 已随 `(auth)/profile.tsx` 一并移除；残留引用的负向断言在 w16-required-version-gate.test.mjs。
 })
 
 // ───────────────────────── 4. `app/(main)/sessions.tsx` 会话切换回跳
 
 test('4. app/(main)/sessions.tsx 支持点选已有会话或新建会话跳回 / 并切换会话', () => {
-  const sessionsSource = readFileSync(path.join(REPO, 'apps/mobile/app/(main)/sessions.tsx'), 'utf8')
+  const sessionsSource = readFileSync(path.join(REPO, 'apps/mobile/app/(screen)/sessions.tsx'), 'utf8')
   const layoutSource = readFileSync(path.join(REPO, 'apps/mobile/app/_layout.tsx'), 'utf8')
 
   assert.match(sessionsSource, /buildSessionSwitchHref/, 'sessions.tsx 必须提供会话切换 href 构造器')

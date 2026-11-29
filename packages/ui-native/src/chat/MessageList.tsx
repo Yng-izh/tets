@@ -17,7 +17,7 @@
  *      这样在 node 侧可测，也不需要额外安装 safe-area 库。
  *   5. **键盘避让**：本组件不碰；由 ChatScreen 用 KeyboardAvoidingView 包裹（见 ChatScreen 注释）。
  */
-import { StyleSheet, View } from 'react-native'
+import { StyleSheet, useWindowDimensions, View } from 'react-native'
 
 import { List, ListContainer, type ScrollOffsets } from '../components/List.js'
 import { Button } from '../components/Button.js'
@@ -43,6 +43,16 @@ export interface MessageScrollState extends ScrollOffsets {
   readonly anchoredToBottom: boolean
 }
 
+/**
+ * 消息列最大宽（本模块逐值抄自旧版 `src/app/global.css`）：
+ *   · `:2` `--message-list-max-width: 840px`（宽屏）；
+ *   · `:8` 712px（窄屏覆盖），断点在 `:6` `@media (max-width: 1023px)`，即 **≤ 1023 生效**。
+ * `tokens.layout` 只收了 padding 与断点、没有这两档宽（本轮不得改 `tokens.ts`），所以就地给出并标出处；
+ * 断点直接用 `tokens.layout.messageListNarrowMaxWidth`（1023），与 `ChatBubble` 同一个判据。
+ */
+const MESSAGE_LIST_MAX_WIDTH = 840
+const MESSAGE_LIST_MAX_WIDTH_NARROW = 712
+
 export interface MessageListProps {
   readonly items: readonly MessageListItem[]
   readonly streamingLabel: string
@@ -67,6 +77,27 @@ export interface MessageListProps {
 
 export function MessageList(props: MessageListProps) {
   const tokens = useTokens()
+  const { width } = useWindowDimensions()
+  /**
+   * 消息列表 + 列容器（对应旧版 `MessageList.module.css:83-88` `.column`）：
+   *   `width: calc(var(--message-list-max-width) - 2 * var(--message-list-padding-horizontal));`
+   *   `max-width: calc(100% - 40px);` `margin: 0 auto;` `padding-bottom: 24px;`
+   *
+   * 那两条 calc 里减掉的 2×padding 就是消息行的**左右行内 padding**（44 / 窄屏 36，
+   * `src/app/global.css:3` / `:9`，`tokens.layout.messageListPaddingHorizontal{,Narrow}`）。
+   * RN 侧这 2×padding 由每个消息行自己带着（`ChatBubble` 的 `.container`、`ChatWorkbench`
+   * 的消息行都用 `tokens.layout` 同一个值），所以本组件只给「列容器总宽」：
+   *   min(--message-list-max-width, 屏宽) −  行内 2×padding  =  旧版 `.column` 的内容宽
+   * 即 840−88 = 752（≤1023 时 712−72 = 640），与旧版逐像素相同 —— 这也是「气泡宽的第二个真源」：
+   * 行 padding 与这里取同一个 token，两边不会各写一份，气泡就不会像 L1 那样比旧版宽 56px。
+   * `max-width: calc(100% - 40px)` 的两侧最小留白被 min(…, 屏宽) 覆盖（列宽永不超过屏宽）。
+   */
+  const columnWidth = Math.min(
+    width <= tokens.layout.messageListNarrowMaxWidth
+      ? MESSAGE_LIST_MAX_WIDTH_NARROW
+      : MESSAGE_LIST_MAX_WIDTH,
+    width
+  )
   return (
     <ListContainer>
       <View style={[styles.wrap, { paddingTop: props.insets.top, paddingBottom: props.insets.bottom }]}>
@@ -75,6 +106,18 @@ export function MessageList(props: MessageListProps) {
           items={props.items}
           keyExtractor={(item) => item.id}
           pinNewContent={props.pinnedToBottom}
+          /**
+           * `.column` 的三条：宽度、`margin: 0 auto`（RN = `alignSelf: 'center'`）、
+           * `padding-bottom: 24px`（`MessageList.module.css:87`，= `tokens.space.xl`）。
+           * 旧版列容器没有消息间距（`gap`），行与行之间的留白住在每一行身上
+           * （用户行 `UserMessage.module.css:5` 16px、助手行 `AssistantMessage.module.css:9-11` 6px），
+           * 所以这里也不加 `gap` / `ItemSeparatorComponent`，否则间距会翻倍。
+           */
+          contentStyle={{
+            width: columnWidth,
+            alignSelf: 'center',
+            paddingBottom: tokens.space.xl,
+          }}
           onScrollOffsets={(offsets) => {
             props.onScrollOffsets(offsets)
             props.onScroll?.({ ...offsets, anchoredToBottom: isAnchoredToBottom(offsets) })
@@ -90,6 +133,13 @@ export function MessageList(props: MessageListProps) {
               streamingLabel={props.streamingLabel}
             />
           )}
+          /**
+           * 空态：旧版 `MessageList.module.css` **没有**空态样式 —— 空会话由 `Welcome` 绘制
+           * （`Welcome.module.css:31` `max-width: var(--message-list-max-width)`，即与本节同一条 840），
+           * 所以 RN 侧把 `EmptyState` 放进同一个列容器里（列宽已由 `contentStyle` 约束成 840/712），
+           * 视觉口径与旧版 Welcome 一致。加载态在旧版这一模块里也没有（首屏骨架是 `VirtualRows`
+           * 的估算行高，不在 CSS 里），故不虚构一套，见 gaps。
+           */
           empty={<EmptyState title={props.emptyTitle} description={props.emptyDescription} />}
         />
         {props.showJumpToBottom ? (
@@ -109,9 +159,22 @@ export function MessageList(props: MessageListProps) {
 }
 
 const styles = StyleSheet.create({
+  /**
+   * 对应旧版 `MessageList.module.css:1-5` `.container`
+   * （`flex: 1; min-height: 0; display: flex; flex-direction: column`）。
+   * `min-height: 0` 在 RN 里要显式写：列表在纵向 flex 里必须有可收缩的下界，
+   * 否则内容一多它会把父容器顶出屏外（`overflow-y: scroll` 那条旧版靠滚动容器表达，
+   * RN 由 FlashList 自己承担，不在这一层）。
+   */
   wrap: {
     flex: 1,
+    minHeight: 0,
+    flexDirection: 'column',
   },
+  /**
+   * 对应旧版 `MessageList.module.css` 无对应块：`ScrollToBottomButton` 是单独模块，
+   * 旧版由输入区（footer）挂载；RN 侧窄屏没有输入区外墙，这里先用绝对定位居中兜住。
+   */
   jumpWrap: {
     position: 'absolute',
     alignSelf: 'center',

@@ -25,11 +25,23 @@
  * 「迁移失败不许自动重试、不许清库」在这里同样是结构性的保证：本文件没有重试循环、
  * 没有清库调用，每次挂载 / 每次点「重试」只跑一次；重试是**用户点出来的动作**。
  */
-import { Link, Slot, useGlobalSearchParams } from 'expo-router'
+import { Link, Slot, Stack, useGlobalSearchParams } from 'expo-router'
 import type { ReactNode } from 'react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
+import { ActivityIndicator, Appearance, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
 
+import endpointsConfig from '../../../config/endpoints.json'
+import { createFakeAppUpdatePort } from '../../../src/infrastructure/platform/appUpdatePortFake.js'
+import { createFakeCheckoutPort } from '../../../src/infrastructure/platform/checkoutPortFake.js'
+import { createFakeClipboardAudioPort } from '../../../src/infrastructure/platform/clipboardAudioPortFake.js'
+import { createFakeDeviceIdentityPort } from '../../../src/infrastructure/platform/deviceIdentityPortFake.js'
+import { createFakeLifecyclePort } from '../../../src/infrastructure/platform/lifecyclePortFake.js'
+import { createNativeFilePort } from '../../../src/infrastructure/platform/native/filePortNative.js'
+import { createNativeNetworkPort } from '../../../src/infrastructure/platform/native/netSseNative.js'
+import { createNativeSecureStore } from '../../../src/infrastructure/platform/native/secureStoreNative.js'
+import { createExpoSqliteDriver } from '../../../src/infrastructure/storage/sqlite/expoSqliteDriver.js'
+import { applySqliteSchema } from '../../../src/infrastructure/storage/sqlite/schema.js'
+import { translateUntrusted } from '../../../src/i18n/index.js'
 import {
   describeBootState,
   mayRenderMainUi,
@@ -39,15 +51,78 @@ import {
   type VersionTooNewBootState,
 } from '../src/bootstrap/index.js'
 import { ChatScreenPortsProvider } from '../src/presentation/chat/chatScreenPortsContext.js'
-import { createChatScreenPorts } from '../src/presentation/chat/chatScreenWiring.js'
+import { restoreAccountSession } from '../src/presentation/accounts/sessionRestore.js'
+import { attachSettingsPersistence, useSettingsStore } from '../src/presentation/settings/settingsStore.js'
+import { createChatScreenPorts, recoverInterruptedReplies } from '../src/presentation/chat/chatScreenWiring.js'
+import { assembleFullMobileEnvironment } from '../src/shell/adapters/productionAssembly.js'
 import { startShell } from '../src/shell/bootController'
-import type { ShellResult, ShellState } from '../src/shell/bootController'
+import type { ShellEnvironmentLoader, ShellResult, ShellState } from '../src/shell/bootController'
 import type { BootPhase } from '../src/shell/bootstrap'
+import type { MobilePlatform, PlatformPorts } from '../src/shell/composeRoot'
 import { createMobileEnvironmentLoader, describePortSlots } from '../src/shell/featureWiring'
+import { ForcedUpdateDialog } from '../src/shell/ForcedUpdateDialog'
 import { MobileProviders, MOBILE_THEME, ShellRuntimeProvider } from '../src/shell/providers'
 import type { ShellRuntime } from '../src/shell/providers'
-import { runStartupRecovery } from '../src/shell/startupRecovery'
+import { useScreenInsets } from '../src/shell/screenInsets'
+import { runStartupRecovery, registerChatRecoveryPort } from '../src/shell/startupRecovery'
 import type { StartupRecoveryReport } from '../src/shell/startupRecovery'
+import { useStartupUpdateGate } from '../src/shell/useStartupUpdateGate'
+
+const resolveMobilePlatform = (): MobilePlatform => {
+  if (Platform.OS === 'ios') {
+    return 'ios'
+  }
+  if (Platform.OS === 'web') {
+    return 'web'
+  }
+  return 'android'
+}
+
+const createProductionHostLoader = (onSessionLost: () => void): ShellEnvironmentLoader => async () => {
+  const driver = await createExpoSqliteDriver({ databaseName: 'jingluo-main.db' })
+  await applySqliteSchema(driver, { now: () => Date.now() })
+  const network = createNativeNetworkPort()
+  const secureStore = createNativeSecureStore()
+  const files = createNativeFilePort()
+  const adapters: PlatformPorts = {
+    lifecycle: createFakeLifecyclePort(),
+    clipboardAudio: createFakeClipboardAudioPort(),
+    checkout: createFakeCheckoutPort(),
+    deviceIdentity: createFakeDeviceIdentityPort({ deviceId: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' }),
+    appUpdate: createFakeAppUpdatePort({
+      installed: {
+        version: typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.4.0-beta.10',
+        versionCode: typeof __APP_VERSION_CODE__ !== 'undefined' ? __APP_VERSION_CODE__ : 48,
+      },
+    }),
+  }
+  const environment = await assembleFullMobileEnvironment({
+    platform: resolveMobilePlatform(),
+    driver,
+    network,
+    secureStore,
+    files,
+    adapters,
+    baseUrl: endpointsConfig.consume.baseUrl,
+    // 公告是静态站文件（`/announcements.json`），在分发站（download.*）上，不在消费网关（consume.baseUrl，该主机 404）。
+    // 主备按顺序试，第一个回了合法载荷的算成功。
+    announcementBaseUrls: [endpointsConfig.download.primaryBase, endpointsConfig.download.fallbackBase],
+    translate: (key) => translateUntrusted(key),
+    // 会话真失效（refresh 被服务端拒）才会走到这里；真刷新逻辑在 `adapters/accounts.ts` 的默认 token 源里。
+    onSessionLost,
+  })
+  // WP-C：把启动恢复的进程级端口接上（此前全仓零调用点 ⇒ `runStartupRecovery()` 只会报 not-wired）。
+  // 用的是同一个 `sessions.store` 实例 —— 容器随后由 `composeRoot(env)` 装配，拿到的正是这份 apply 过的
+  // SQLite 仓储（此处 driver 已开、schema 已建）。**不在这里再 compose 一个容器**：那会装出两套
+  // accounts / wallet 服务实例（两个缓存、两个台账），而恢复只需要仓储与时钟。
+  registerChatRecoveryPort(() =>
+    recoverInterruptedReplies({
+      store: environment.ports.features.sessions.store,
+      now: () => environment.ports.clock.now(),
+    })
+  )
+  return environment
+}
 
 /**
  * 把 `runStartupSequence` 的四态结果投影为 `ShellResult`（保持 `ShellRuntime` 与既有 `RescueScreen` 100% 兼容）。
@@ -82,15 +157,29 @@ export const toShellResult = (seq: StartupSequenceResult, phases: readonly BootP
  *   · 只有 `mayRenderMainUi(bootState)` 为真（即 `ready`）、非只读模式、且 `container !== null` 时，
  *     才调用 `createChatScreenPorts(container, { sessionId })` 返回可写端口；
  *   · `blocked` / `version-too-new` / `recovering` 或只读模式下，一律返回 `null`（绝不暴露可写聊天端口）。
+ *
+ * `insets` 为什么从这里进：聊天工作台（首页顶栏 / 抽屉 / 输入区）与设置弹层的顶底让位
+ * 都靠 `ports.insets`，而 `createChatScreenPorts` 的 `insets` 是**可选**参数（缺省 0）。
+ * 以前这里没传 ⇒ `app/index.tsx` 一直走 `ZERO_INSETS` ⇒ 首页整屏上移 24dp（状态栏）、
+ * 抽屉底行压在导航条上。根布局是唯一读窗口安全区的地方（见 `src/shell/screenInsets.ts`），
+ * 所以只在这里把真值灌进端口，页面一个 `paddingTop` 字面量都不用写。
  */
 export const resolveChatScreenPorts = (
   seq: StartupSequenceResult | null,
-  options: { readonly readOnly: boolean; readonly sessionId: string | null },
+  options: {
+    readonly readOnly: boolean
+    readonly sessionId: string | null
+    /** 系统栏 inset（状态栏 / 导航条）。缺省 = 独立挂载 / 装配未就绪，按 0 处理。 */
+    readonly insets?: { readonly top: number; readonly bottom: number }
+  },
 ) => {
   if (seq === null || options.readOnly || !mayRenderMainUi(seq.state) || seq.container === null) {
     return null
   }
-  return createChatScreenPorts(seq.container, { sessionId: options.sessionId })
+  return createChatScreenPorts(seq.container, {
+    sessionId: options.sessionId,
+    ...(options.insets === undefined ? {} : { insets: options.insets }),
+  })
 }
 
 /**
@@ -248,6 +337,32 @@ const RescueScreen = ({
   )
 }
 
+const SESSION_EXPIRED_NOTICE = '登录已过期，请重新登录'
+
+/** 登录态失效横幅：本机已清掉失效会话，点「重新登录」进登录页。 */
+const SessionExpiredNotice = ({
+  notice,
+  onDismiss,
+}: {
+  readonly notice: string | null
+  readonly onDismiss: () => void
+}): ReactNode => {
+  if (notice === null) {
+    return null
+  }
+  return (
+    <View style={[styles.banner, styles.bannerWarn]}>
+      <Text style={styles.line}>{notice}</Text>
+      <Link href="/login" onPress={onDismiss}>
+        重新登录
+      </Link>
+      <Pressable onPress={onDismiss}>
+        <Text style={styles.link}>知道了</Text>
+      </Pressable>
+    </View>
+  )
+}
+
 /** 判定中：只有这一态允许转圈，并且把已经走过的阶段显示出来（卡在哪一步要看得见）。 */
 const LoadingScreen = ({ phases }: { readonly phases: readonly BootPhase[] }): ReactNode => (
   <View style={styles.centered}>
@@ -288,12 +403,33 @@ const Shell = (): ReactNode => null
 export default function RootLayout(): ReactNode {
   const params = useGlobalSearchParams<{ sessionId?: string }>()
   const activeSessionId = readSessionIdParam(params.sessionId)
+  /**
+   * 状态栏 / 导航条 inset：**全站只读这一次**（见 `src/shell/screenInsets.ts` 的文件头）。
+   * 往下只传 `{top, bottom}` 对象，不在任何页面里写 `paddingTop: 24` 之类的字面量。
+   */
+  const insets = useScreenInsets()
   const [attempt, setAttempt] = useState(0)
   const [sequenceResult, setSequenceResult] = useState<StartupSequenceResult | null>(null)
   const [result, setResult] = useState<ShellResult | null>(null)
   const [report, setReport] = useState<StartupRecoveryReport | null>(null)
   const [phases, setPhases] = useState<readonly BootPhase[]>([])
   const [readOnlyMode, setReadOnlyMode] = useState(false)
+  /** 登录态失效提示（恢复被拒 / 运行中刷新被拒）；用户点关闭或重新登录后清掉。 */
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null)
+  /**
+   * 外观偏好 → 系统方案：除了 `useTokens()`（ui-native 主题 store）之外，把 RN 的 `Appearance` 也强制到
+   * 用户选的档（`system` = 解除强制），这样直接读 `useColorScheme()` 的页面（侧栏等）和状态栏也一起跟随。
+   */
+  const themePreference = useSettingsStore((store) => store.state.theme)
+  useEffect(() => {
+    try {
+      Appearance.setColorScheme(themePreference === 'system' ? 'unspecified' : themePreference)
+    } catch {
+      // 旧宿主没有这个 API：只失去「强制系统方案」，`useTokens` 仍按偏好换色
+    }
+  }, [themePreference])
+  // 强制更新门禁：独立于启动序列，异步到达；检查中 / 失败 / 不强制都是「放行」。
+  const updateGate = useStartupUpdateGate()
 
   useEffect(() => {
     let alive = true
@@ -302,6 +438,8 @@ export default function RootLayout(): ReactNode {
     setPhases([])
     // 启动恢复与启动判定**并行**跑：恢复读检查点，判定读迁移状态，互不等待。
     // 恢复失败不许挡住启动 —— `runStartupRecovery` 自己不抛，只把事实带出来。
+    // WP-C：这一次跑的时机早于 SQLite 装配，端口可能还没注册，因此它只给出「诚实但不完整」的结论；
+    // 装配完成后（见下面 `bootPromise.then`）会用同一个 store 再跑一次并覆盖它。
     void runStartupRecovery().then((next) => {
       if (alive) {
         setReport(next)
@@ -314,7 +452,19 @@ export default function RootLayout(): ReactNode {
         setPhases((prev) => [...prev, phase])
       }
     }
-    const loader = createMobileEnvironmentLoader()
+    const hasRegisteredSlots = describePortSlots().some((slot) => slot.state === 'registered')
+    // 会话真失效：清本地登录态（service.logout 会 drop 会话、清缓存）并给出可点的「重新登录」提示。
+    // 容器在装配完成后才有，所以用闭包变量晚绑定；容器还没出来时只记提示。
+    let bootedContainer: ShellResult['container'] = null
+    const handleSessionLost = (): void => {
+      if (alive) {
+        setSessionNotice(SESSION_EXPIRED_NOTICE)
+      }
+      if (bootedContainer !== null) {
+        void bootedContainer.features.accounts.service.logout()
+      }
+    }
+    const loader = hasRegisteredSlots ? createMobileEnvironmentLoader() : createProductionHostLoader(handleSessionLost)
     // 只跑一次（含用户点「重试」）：不轮询、不自增长循环、不重跑迁移。
     // 优先走 W14-01 的 `runStartupSequence`（`assemble → read-persistence → migrate → enter-ui` 四步守卫），
     // 并保持与 `startShell` 的契约一致。
@@ -322,14 +472,62 @@ export default function RootLayout(): ReactNode {
       typeof runStartupSequence === 'function'
         ? runStartupSequence({
             load: loader,
+            readPersistence: async () => ({ kind: 'ok' }),
             hooks: { onPhase },
           }).then((seq) => ({ seq, shell: toShellResult(seq, collectedPhases) }))
         : startShell(loader, { onPhase }).then((shell) => ({ seq: null, shell }))
-    void bootPromise.then(({ seq, shell }) => {
-      if (alive) {
-        setSequenceResult(seq)
-        setResult(shell)
+    void bootPromise.then(async ({ seq, shell }) => {
+      if (!alive) {
+        return
       }
+      bootedContainer = shell.container
+      // 启动恢复会话：SecureStore → 账号快照 + 内存 token；过期则先刷新，被拒则提示重新登录。
+      // 只在主界面可渲染（ready）时做；最多等 2.5 秒让首屏拿到登录态，超时不阻塞（恢复在后台继续，
+      // 设置页订阅了账号快照，完成后自会刷新）。
+      if (shell.container !== null && shell.state === 'ready') {
+        const container = shell.container
+        const restoring = restoreAccountSession({
+          service: container.features.accounts.service,
+          store: container.ports.features.accounts.store,
+          nowMs: () => Date.now(),
+        }).then(
+          (outcome) => {
+            if (alive && outcome.status === 'expired') {
+              setSessionNotice(SESSION_EXPIRED_NOTICE)
+            }
+          },
+          () => undefined,
+        )
+        // 外观偏好冷启动读回：不然「深色」要等用户打开设置页才生效（首屏闪一下浅色）。幂等，读失败保持缺省。
+        const themeHydrated = attachSettingsPersistence(container.ports.features.settings.store).catch(() => undefined)
+        await Promise.race([
+          Promise.all([restoring, themeHydrated]),
+          new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+        ])
+        if (!alive) {
+          return
+        }
+      }
+      setSequenceResult(seq)
+      setResult(shell)
+      // WP-C：启动顺序修正 —— 装配完成（driver 已开、schema 已建、容器可用）之后才跑真恢复，
+      // 用容器里那份 store 重新注册端口再跑一次，覆盖掉上面那次在「未装配」状态下得到的结论。
+      // 容器没装出来（blocked / recovering）就不重跑：那种情况下「未保存内容可能丢失」是诚实的结论。
+      const container = shell.container
+      if (container === null) {
+        return
+      }
+      registerChatRecoveryPort(() =>
+        recoverInterruptedReplies({
+          store: container.ports.features.sessions.store,
+          now: () => container.ports.clock.now(),
+        })
+      )
+      void runStartupRecovery().then((next) => {
+        if (alive) {
+          setReport(next)
+        }
+      })
     })
     return () => {
       // 卸载时只解除回调，不 dispose 容器：容器随进程存活，句柄由 App 退出时统一关闭。
@@ -353,8 +551,10 @@ export default function RootLayout(): ReactNode {
     state: result === null ? 'loading' : result.state,
     container: result === null ? null : result.container,
     // 只读由壳判定：非 ready 一律只读；ready 时看更新闸门或用户是否主动进了只读模式。
-    readOnly: readOnlyMode || gateReadOnly || (result !== null && result.state !== 'ready'),
+    // `updateGate.forced`：强制更新门禁（requiredVersionCode > 本机 versionCode）命中也锁，语义仍是「只读」。
+    readOnly: readOnlyMode || gateReadOnly || updateGate.forced || (result !== null && result.state !== 'ready'),
     startupRecovery: report,
+    updateGate,
   }
 
   const chatPorts = useMemo(
@@ -362,14 +562,17 @@ export default function RootLayout(): ReactNode {
       resolveChatScreenPorts(sequenceResult, {
         readOnly: runtime.readOnly,
         sessionId: activeSessionId,
+        insets,
       }),
-    [sequenceResult, runtime.readOnly, activeSessionId],
+    [sequenceResult, runtime.readOnly, activeSessionId, insets],
   )
 
   return (
     <MobileProviders>
       <ShellRuntimeProvider value={runtime}>
         <Shell />
+        {/* 强制更新弹窗挂在根部：不依赖启动四态，救急页 / 只读安全模式下也要能看到；不可关闭 */}
+        <ForcedUpdateDialog />
         {result === null ? <LoadingScreen phases={phases} /> : null}
         {result !== null && bootState !== null && bootState.kind === 'version-too-new' ? (
           <VersionTooNewScreen state={bootState} report={report} onRetry={retry} />
@@ -388,7 +591,27 @@ export default function RootLayout(): ReactNode {
           <ChatScreenPortsProvider ports={chatPorts}>
             <View style={styles.flex}>
               <RecoveryNotice report={report} />
-              <Slot />
+              <SessionExpiredNotice notice={sessionNotice} onDismiss={() => setSessionNotice(null)} />
+              {/*
+                根导航用 Stack，不是 Slot：Slot 没有导航栈，切分组就会把聊天页整个卸掉 —— 背后只剩一片白，
+                回来还得重新装载。两个分组按语义分开呈现：
+                  · `(main)` 仍是 transparentModal —— 它现在只剩设置弹层，弹层必须与背后的聊天页共存
+                    （遮罩压暗的是**真实存在**的聊天界面，不是一张截图），所以聊天页留在下面不 detach，
+                    代价是一次透明合成，而设置本来就是低频动作；
+                  · `(screen)` 是普通推屏 —— 钱包 / 模型 / 数据保护 / 会话抽屉是换屏，聊天页应当正常 detach。
+                    以前它们也在 `(main)` 里，于是每次进这些整屏页都要做整屏透明合成、聊天页还不释放，
+                    那才是切页卡顿的结构性原因。推屏用 `slide_from_right` 给「进入 / 返回」方向感。
+              */}
+              <Stack screenOptions={{ headerShown: false, animation: 'none' }}>
+                <Stack.Screen
+                  name="(main)"
+                  options={{
+                    presentation: 'transparentModal',
+                    animation: 'fade',
+                    contentStyle: { backgroundColor: 'transparent' },
+                  }}
+                />
+              </Stack>
             </View>
           </ChatScreenPortsProvider>
         ) : null}

@@ -6,7 +6,7 @@
  * 见 transport.ts）。因此 Node 单测可以直接 import 本文件，用假 transport 断言
  * 「发了什么请求、怎么解释响应」。
  *
- * 服务端契约（2026-11-19 实测，https://apia.ecsafe.cn，全站 HTTPS）：
+ * 服务端契约（2026-11-19 实测，https://api.nekoai.com.cn，全站 HTTPS）：
  *   GET  /api/plans                      → { plans: [{ id, name, price, points, currency, enabled }] }
  *                                          价格与积分由服务端决定，App 不得硬编码
  *                                          （Issue #331：套餐全线下架，现返回 {"plans": []}）
@@ -38,7 +38,7 @@ import { maskCard, maskKey, maskTail } from './mask.js'
 export { maskCard, maskDeviceId, maskKey, maskTail } from './mask.js'
 
 /** 卡密 / 支付服务地址（HTTPS）：价格、积分、发卡、兑换都问它 */
-export const OURS_API_BASE = 'https://apia.ecsafe.cn'
+export const OURS_API_BASE = 'https://api.nekoai.com.cn'
 
 /** 各接口的读超时（毫秒）；超时与网络错误在状态里分开，文案也不同 */
 export const OURS_TIMEOUTS = {

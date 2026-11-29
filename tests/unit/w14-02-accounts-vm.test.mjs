@@ -753,9 +753,10 @@ test('[10] token 只落进安全 KV：读写往返、索引维护、清账号不
   assert.equal(await store.readModelKey('acc-B'), null, '模型 Key 槽必须按账号隔离')
 
   // 三份 key 各归各的命名空间：不许出现「把 session 写进 modelkey」
+  // 分隔符必须是点号：原生 SecureStore 只接受 [A-Za-z0-9._-]，冒号会直接抛 TypeError
   const keys = [...kv.map.keys()]
-  assert.equal(keys.filter((key) => key.includes('session:')).length, 2)
-  assert.equal(keys.filter((key) => key.includes('modelkey:')).length, 1)
+  assert.equal(keys.filter((key) => key.includes('session.')).length, 2)
+  assert.equal(keys.filter((key) => key.includes('modelkey.')).length, 1)
   assert.ok(keys.includes('jingluo.auth.index'))
 
   await store.clearAccount('acc-A')

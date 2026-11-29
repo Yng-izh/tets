@@ -101,7 +101,9 @@ const write = (key: string, value: string | null) => {
 
 /** 位置选择模式跟随浏览器语言，与应用内选择的界面语言无关。 */
 export const isChineseBrowser = (): boolean =>
-  (typeof navigator === 'undefined' ? 'zh' : navigator.language).toLowerCase().startsWith('zh')
+  (typeof navigator !== 'undefined' && typeof navigator.language === 'string' ? navigator.language : 'zh')
+    .toLowerCase()
+    .startsWith('zh')
 
 const initialLocale = (): Locale => {
   const saved = read(KEYS.locale)
