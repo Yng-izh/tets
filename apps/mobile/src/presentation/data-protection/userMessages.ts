@@ -277,13 +277,52 @@ export const toUserMessage = (input: unknown, context: UserMessageContext = 'bac
 export const joinUserMessage = (message: UserMessage): string =>
   message.hint === undefined || message.hint === '' ? message.text : `${message.text}。${message.hint}`
 
+/** 诊断文本里单个字段值的上限：原因要完整，但不能让一条超长错误撑爆 console / 折叠区。 */
+const RAW_DETAIL_LIMIT = 2000
+
+const clipRaw = (text: string): string => (text.length > RAW_DETAIL_LIMIT ? `${text.slice(0, RAW_DETAIL_LIMIT)}…` : text)
+
+/**
+ * 一个 Error 的**完整**诊断文本：`name: message`，再接上它自带的 `detail`（`HistoryError` 把真正的
+ * 原因放在 `detail.reason` / `detail.rollback`，`message` 只是错误码）和 `cause` 链。
+ * 没有 detail / cause 的普通 Error 文本与旧版逐字相同。
+ */
+const describeErrorChain = (error: Error, depth = 0): string => {
+  const parts = [`${error.name}: ${error.message}`]
+  const detail = (error as { detail?: unknown }).detail
+  if (typeof detail === 'object' && detail !== null) {
+    for (const [key, value] of Object.entries(detail as Record<string, unknown>)) {
+      if (typeof value === 'string' || typeof value === 'number') {
+        parts.push(`${key}=${clipRaw(String(value))}`)
+      }
+    }
+  }
+  const cause = (error as { cause?: unknown }).cause
+  if (depth < 4 && cause instanceof Error) {
+    parts.push(`cause=${describeErrorChain(cause, depth + 1)}`)
+  }
+  return parts.join(' | ')
+}
+
+/**
+ * 供**归类**用的简短原因（旧版 `rawReasonOf` 的口径）：`name: message`，不含 detail / cause。
+ * 用户可见文案由 `toUserMessage` 按这段文字里的字样归类；把完整原因也喂进去会让同一个失败
+ * 因为 reason 里碰巧出现「残留」之类的词而换一句话 —— 可见文案必须不变，所以归类仍用这份。
+ */
+export const briefReasonOf = (input: unknown): string => {
+  if (input instanceof Error) {
+    return `${input.name}: ${input.message}`
+  }
+  return rawReasonOf(input)
+}
+
 /** 任意失败值 → 给诊断区看的原始原因（只进折叠区与 console，不进默认可见文案）。 */
 export const rawReasonOf = (input: unknown): string => {
   if (typeof input === 'string') {
     return input
   }
   if (input instanceof Error) {
-    return `${input.name}: ${input.message}`
+    return describeErrorChain(input)
   }
   if (typeof input === 'object' && input !== null) {
     const parsed = input as UserMessageInput

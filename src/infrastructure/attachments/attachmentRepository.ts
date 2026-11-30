@@ -36,7 +36,7 @@
 import type { ParserCachePort, ParsedDocument } from '../../features/attachments/parserPort.js'
 import type { AttachmentMeta, AttachmentPorts, ParseProgress } from '../../features/attachments/types.js'
 import { assertSupportedSchemaVersion, tableSchemaVersion } from '../storage/sqlite/schema.js'
-import type { SqlParams, SqlRow, SqliteDriverPort, SqlValue } from '../storage/sqlite/driver.js'
+import type { SqlParams, SqlRow, SqliteDriverPort } from '../storage/sqlite/driver.js'
 import { publishFileObject, readFileObjectBytes, writeFileObjectRow } from '../storage/sqlite/repository.js'
 import type { ContentStoreBinding } from '../storage/sqlite/repository.js'
 
@@ -164,24 +164,42 @@ export const createSqliteAttachmentRepository = (
   }
 
   const writeMeta = async (meta: AttachmentMeta): Promise<void> => {
-    // 先读旧的 server_id：`INSERT OR REPLACE` 会先删行，不带回来就等于「写元数据把上传结果清了」
-    const existingStatement = await driver.prepare('SELECT server_id FROM attachment_meta WHERE id = ?')
+    // 先查再写，**不用 `INSERT OR REPLACE`**：REPLACE 先删行再插，行被 `message_attachments` 引用时
+    // （外键 ON 的连接上是 `ON DELETE RESTRICT`；撤销时把前像写回来正是这种情形）会直接失败；
+    // 同时 `server_id` 这类由别的入口写的列不在 UPDATE 的 SET 里，天然不会被抹掉。
+    const existingStatement = await driver.prepare('SELECT id FROM attachment_meta WHERE id = ?')
     const existing = await existingStatement.get([meta.id])
-    const serverId = existing === undefined ? null : (existing.server_id as SqlValue)
-    const insert = await driver.prepare(
-      `INSERT OR REPLACE INTO attachment_meta
-       (id, name, size, is_image, mime_type, server_id, schema_version, payload)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    if (existing === undefined) {
+      const insert = await driver.prepare(
+        `INSERT INTO attachment_meta
+         (id, name, size, is_image, mime_type, server_id, schema_version, payload)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      await insert.run([
+        meta.id,
+        meta.name,
+        meta.size,
+        isImageMime(meta.mimeType),
+        meta.mimeType,
+        null,
+        metaVersion,
+        encodeMetaPayload(meta),
+      ])
+      return
+    }
+    const update = await driver.prepare(
+      `UPDATE attachment_meta
+          SET name = ?, size = ?, is_image = ?, mime_type = ?, schema_version = ?, payload = ?
+        WHERE id = ?`,
     )
-    await insert.run([
-      meta.id,
+    await update.run([
       meta.name,
       meta.size,
       isImageMime(meta.mimeType),
       meta.mimeType,
-      serverId,
       metaVersion,
       encodeMetaPayload(meta),
+      meta.id,
     ])
   }
 

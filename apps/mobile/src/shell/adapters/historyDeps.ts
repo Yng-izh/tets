@@ -204,6 +204,10 @@ const encode = (text: string): Uint8Array => new TextEncoder().encode(text)
 const describe = (error: unknown): string =>
   (error instanceof Error ? error.message : String(error)).slice(0, 200)
 
+/** 失败原因的完整文本（不截断到 200 字；上限只防失控的超长输出）。导入失败的 reason 用它。 */
+const describeFull = (error: unknown): string =>
+  (error instanceof Error ? error.message : String(error)).slice(0, 4000)
+
 // 撤销记录的类型只有一份：`@jingluo/core/data-protection` 的 `UndoRecord`（entries 口径，
 // 覆盖会话/附件元数据/原件字节/草稿/设置/素材/记忆，并带保护窗口 protectUntil）。
 // 本文件早期那份 `{sessions, attachments}` 的局部形状已删除 —— 两套形状正是「导入漏撤原件」的根。
@@ -246,6 +250,35 @@ export type ImportRecoveryInput = {
  */
 const notWiredHash = async (): Promise<string> => {
   throw new Error('结清不需要重算摘要：这条 hash 端口未接线（只有写入前像 blob 时才需要）')
+}
+
+/**
+ * 导入撤销的执行顺序：**写入的严格逆序**。写入是 元数据 → 会话 → 原件，所以撤销是
+ * 原件 → 会话（连同消息与 `message_attachments` 引用）→ 元数据。
+ *
+ * 为什么不能只靠记录里的入账顺序：`applyUndoRecord` 对 `record.entries` 取逆序执行，而旧版本
+ * 把前像按 会话 → 元数据 → 原件 入账，逆序执行就成了 原件 → 元数据 → 会话：元数据先于会话被处理，
+ * 引用方（本次导入写进去的消息）还在，`deleteMeta` 的引用保护（用户主动删除时是对的）把撤销拒了，
+ * 回滚永远不干净。已经落盘在用户手机上的旧 journal 也是那个入账顺序，所以这里按**类型**重排，
+ * 对新旧记录一视同仁；`deleteMeta` 的引用保护一个字不放宽。
+ *
+ * 同类型内保持记录原有相对顺序（`applyUndoRecord` 再整体逆序，所以这里先给它「执行顺序的逆序」）。
+ */
+const UNDO_RANK: Readonly<Record<string, number>> = {
+  // 数字越小越先执行
+  'attachment-original': 0,
+  session: 1,
+  'attachment-meta': 2,
+}
+
+const inUndoOrder = (record: UndoRecord): UndoRecord => {
+  const rankOf = (kind: string): number => UNDO_RANK[kind] ?? 3
+  const execution = record.entries
+    .map((entry, index) => ({ entry, index }))
+    // 同类型内：后入账的先执行（与 applyUndoRecord 的整体逆序一致）
+    .sort((a, b) => rankOf(a.entry.kind) - rankOf(b.entry.kind) || b.index - a.index)
+    .map((item) => item.entry)
+  return { ...record, entries: execution.reverse() }
 }
 
 const createImportJournalKit = (input: ImportRecoveryInput) => {
@@ -292,7 +325,7 @@ const createImportJournalKit = (input: ImportRecoveryInput) => {
    * 不吞、不跳过。
    */
   const applyUndoEntries = async (record: UndoRecord): Promise<readonly string[]> =>
-    applyUndoRecord(record, async (entry) => {
+    applyUndoRecord(inUndoOrder(record), async (entry) => {
       switch (entry.kind) {
         case 'session': {
           if (entry.existed && entry.before !== null) {
@@ -431,9 +464,18 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
     let state: 'open' | 'committed' | 'rolled-back' = 'open'
     /** 事务本体（协议句柄）：只有 commit() 真正开始写主库时才建。 */
     let txn: HighRiskTxn | null = null
+    /**
+     * 第一次 rollback 的残留。`commit()` 的失败路径会先回滚一次，`commitImport` 随后再调一次
+     * `rollback()`（幂等）：若第二次直接 return，它就看不到残留，把 `rollback: 'failed'`
+     * 报成 `'ok'`（设备上 journal 停在 applying，错误却说回滚正常）。所以残留要**记住并重抛**。
+     */
+    let rollbackResidue: Error | null = null
 
     const rollback = async (): Promise<void> => {
       if (state === 'rolled-back') {
+        if (rollbackResidue !== null) {
+          throw rollbackResidue
+        }
         return
       }
       if (state === 'committed') {
@@ -449,9 +491,10 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
       state = 'rolled-back'
       if (!outcome.ok) {
         // 回滚有残留 ⇒ 保留 applying + 撤销记录（协议已写好 journal），如实抛错。
-        throw new Error(
+        rollbackResidue = new Error(
           `导入回滚有残留 ${outcome.problems.length} 项（journal 保留 applying，下次启动继续结清）：${outcome.problems.join('; ')}`,
         )
+        throw rollbackResidue
       }
     }
 
@@ -499,9 +542,10 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
         await created.verifyStaged(staged)
 
         // ④ 前像：读失败即**终止**（不把异常当成「记录不存在」）
+        // 入账顺序 = 写入顺序（元数据 → 会话 → 原件），撤销取其严格逆序（见 `inUndoOrder`）。
         const queries: BeforeImageQuery[] = [
-          ...[...stagedSessions.keys()].map((id): BeforeImageQuery => ({ kind: 'session', id })),
           ...[...stagedAttachments.keys()].map((id): BeforeImageQuery => ({ kind: 'attachment-meta', id })),
+          ...[...stagedSessions.keys()].map((id): BeforeImageQuery => ({ kind: 'session', id })),
           ...[...stagedOriginals.keys()].map((id): BeforeImageQuery => ({ kind: 'attachment-original', id })),
         ]
         const entries = await collectBeforeImages({
@@ -614,8 +658,8 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
         } catch (thrown) {
           rollbackError = thrown
         }
-        const suffix = rollbackError === undefined ? '' : `（回滚有残留：${describe(rollbackError)}）`
-        throw new Error(`${describe(error)}${suffix}`)
+        const suffix = rollbackError === undefined ? '' : `（回滚有残留：${describeFull(rollbackError)}）`
+        throw new Error(`${describeFull(error)}${suffix}`)
       }
     }
 

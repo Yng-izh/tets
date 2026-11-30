@@ -109,6 +109,8 @@ export type PortableFailureCode =
   | 'commit-failed'
 
 export interface PortableFailure {
+  /** 诊断用的完整原因（含 HistoryError 的 reason / rollback）；不进默认可见文案。 */
+  readonly rawDetail?: string
   readonly code: PortableFailureCode
   /** 有现成文案 key 时优先用它（复用既有 i18n，不新造第二套） */
   readonly titleKey: string | null
@@ -244,7 +246,28 @@ const FAILURE_TEXT: Readonly<Record<PortableFailureCode, { titleKey: string | nu
     },
   })
 
-const failureOf = (code: PortableFailureCode, detail?: string): PortableFailure => {
+/** 失败值 → 完整诊断原因：Error 带上 `detail`（HistoryError 的 reason / rollback）与 `cause`。 */
+const rawReasonOfError = (error: unknown): string => {
+  if (!(error instanceof Error)) {
+    return String(error)
+  }
+  const parts = [`${error.name}:${error.message}`]
+  const detail = (error as { detail?: unknown }).detail
+  if (typeof detail === 'object' && detail !== null) {
+    for (const [key, value] of Object.entries(detail as Record<string, unknown>)) {
+      if (typeof value === 'string' || typeof value === 'number') {
+        parts.push(`${key}=${String(value).slice(0, 2000)}`)
+      }
+    }
+  }
+  const cause = (error as { cause?: unknown }).cause
+  if (cause instanceof Error) {
+    parts.push(`cause=${cause.name}:${cause.message}`)
+  }
+  return parts.join(' | ')
+}
+
+const failureOf = (code: PortableFailureCode, detail?: string, rawDetail?: string): PortableFailure => {
   const text = FAILURE_TEXT[code]
   return {
     code,
@@ -253,6 +276,7 @@ const failureOf = (code: PortableFailureCode, detail?: string): PortableFailure 
     hintKey: text.hintKey,
     hint: text.hint,
     ...(detail === undefined || detail === '' ? {} : { detail }),
+    ...(rawDetail === undefined || rawDetail === '' ? {} : { rawDetail }),
   }
 }
 
@@ -1057,7 +1081,12 @@ export const commitPortableImport = async (input: PortableCommitInput): Promise<
   } catch (error) {
     return {
       ok: false,
-      failure: failureOf('commit-failed', error instanceof Error ? `${error.name}:${error.message}` : String(error)),
+      failure: failureOf(
+        'commit-failed',
+        error instanceof Error ? `${error.name}:${error.message}` : String(error),
+        // 完整原因：`HistoryError` 的 message 只是错误码，真原因在 detail.reason / detail.rollback（只进诊断，不进可见文案）
+        rawReasonOfError(error),
+      ),
     }
   }
   return {

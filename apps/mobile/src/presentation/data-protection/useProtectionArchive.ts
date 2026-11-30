@@ -50,7 +50,7 @@ import {
   preparePortableImport,
 } from './portableArchive.js'
 import type { UserMessageContext } from './userMessages.js'
-import { COPY, IMPORT_MESSAGES, joinUserMessage, rawReasonOf, toUserMessage } from './userMessages.js'
+import { briefReasonOf, COPY, IMPORT_MESSAGES, joinUserMessage, rawReasonOf, toUserMessage } from './userMessages.js'
 
 /** 容器形状（鸭子类型）：只认本面板真正用到的两口。 */
 type ContainerLike = {
@@ -330,11 +330,16 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
 
   /** 一条失败 → 人话进 notice，原始原因进诊断区与 console（默认可见文案里没有它）。 */
   const reportFailure = useCallback(
-    (code: string, context: UserMessageContext, raw: unknown) => {
+    (code: string, context: UserMessageContext, raw: unknown, classifyAs?: string) => {
+      // 诊断（console + 折叠区「最近一次原始错误」）用完整原因；用户可见文案仍按简短原因归类（文案不变）。
       const rawText = rawReasonOf(raw)
       console.warn(`[protection] ${context} 失败 code=${code}：${rawText}`)
       setRawError(`${code}${rawText === '' ? '' : ` | ${rawText}`}`)
-      setNotice({ tone: 'error', text: joinUserMessage(toUserMessage({ code, reason: rawText }, context)), hint: null })
+      setNotice({
+        tone: 'error',
+        text: joinUserMessage(toUserMessage({ code, reason: classifyAs ?? briefReasonOf(raw) }, context)),
+        hint: null,
+      })
       setReceipt(null)
     },
     [],
@@ -342,10 +347,12 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
 
   const reportPortableFailure = useCallback(
     (failure: PortableFailure, context: UserMessageContext) => {
+      const brief = `${failure.title}${failure.detail === undefined ? '' : `（${failure.detail}）`}`
       reportFailure(
         failure.code,
         context,
-        `${failure.title}${failure.detail === undefined ? '' : `（${failure.detail}）`}`,
+        failure.rawDetail === undefined ? brief : `${failure.title}（${failure.rawDetail}）`,
+        brief,
       )
     },
     [reportFailure],

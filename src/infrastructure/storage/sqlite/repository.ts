@@ -435,6 +435,20 @@ export const readSessionBranches = async (
   }))
 }
 
+/** 从 `attachment_meta.payload` 取已登记的 sha256；坏 JSON / 没登记 / 空串都当作「没有」（读路径自己会抛，这里不抢）。 */
+const registeredSha256Of = (payload: SqlValue | undefined): string | undefined => {
+  if (typeof payload !== 'string') {
+    return undefined
+  }
+  try {
+    const parsed: unknown = JSON.parse(payload)
+    const sha256 = typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>).sha256 : undefined
+    return typeof sha256 === 'string' && sha256 !== '' ? sha256 : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export const createSqliteSessionRepository = (
   driver: SqliteDriverPort,
   options: SqliteSessionRepositoryOptions = {},
@@ -698,10 +712,20 @@ export const createSqliteSessionRepository = (
     const isImage = attachment.isImage === true ? 1 : 0
     const mimeType = typeof attachment.mimeType === 'string' ? attachment.mimeType : ''
     const serverId = typeof attachment.serverId === 'string' ? attachment.serverId : null
-    const payload = jsonText(attachment)
     // 不能 `INSERT OR REPLACE`：别的会话可能正引用这行，REPLACE 先删行会撞上
     // `message_attachments.attachment_id ON DELETE RESTRICT`。先查再 UPDATE 才是安全写法。
-    const existing = await get(scope, 'SELECT id FROM attachment_meta WHERE id = ?', [attachmentId])
+    const existing = await get(scope, 'SELECT id, payload FROM attachment_meta WHERE id = ?', [attachmentId])
+    // 保真：消息里的附件形状（`FileAttachment`）没有 `sha256`，而附件仓储（`writeMeta`）登记的
+    // `payload.sha256` 是 `writeOriginal` 核对「元数据 ↔ 字节」的依据。会话保存是**第二个写者**：
+    // 整份覆盖 payload 就把这条登记抹掉，之后 `writeOriginal` 报「payload 里没有 sha256」
+    // （导入带附件的归档时 元数据 → 会话 → 原件 的顺序正是这样失败的）。
+    // 所以传入的附件没带摘要、而库里已登记了摘要时，把那份摘要带过来；传入的有摘要则以传入为准。
+    const carriedSha256 = existing === undefined ? undefined : registeredSha256Of(existing.payload)
+    const payload = jsonText(
+      carriedSha256 !== undefined && typeof attachment.sha256 !== 'string'
+        ? { ...attachment, sha256: carriedSha256 }
+        : attachment,
+    )
     if (existing === undefined) {
       await run(
         scope,
