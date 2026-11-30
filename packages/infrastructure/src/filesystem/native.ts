@@ -517,3 +517,104 @@ export const createNativeFilePort = (
     },
   }
 }
+
+/* ── 整份字节 ⇄ uri：归档导入 / 导出用的两个动作 ────────────────────────────────
+ *
+ * 为什么需要它们：屏幕（`useDataManagement.ts`）只要两件事 —— 「把用户选中的 ZIP 变成字节」和
+ * 「把打包好的字节写成缓存里的一个文件，再交给分享面板」。它不需要整个 `FilePort`（那套是**逻辑
+ * 路径 + 分块流**，给备份 / 恢复搬几十上百 MB 的归档用）。收口前屏幕直接
+ * `import * as FileSystem from 'expo-file-system/legacy'`，于是平台库在 `apps/mobile` 里出现了
+ * 第二处直连（门禁只允许 `expo-file-system` 出现在本文件）。
+ *
+ * 用本文件已在用的 SDK 52+ File API 实现，不额外 import `expo-file-system/legacy` —— 理由不只是
+ * 「少一个 platform 依赖点」，还有体积与峰值内存：legacy 的
+ * `readAsStringAsync(..., { encoding: 'Base64' })` 要先把字节编成一整条 base64 字符串，调用方再
+ * 解回字节；`File.bytes()` / `File.write(Uint8Array)` 直接搬字节，省掉一次编解码和一份常驻大字符串。
+ *
+ * 与 `FilePort` 的分工：这两个函数吃 / 吐**任意 uri**（DocumentPicker 的缓存副本、缓存目录），
+ * 不做逻辑路径归一（`normalizeLogicalPath` 会把 `file:///…` 判成非法）。归档导入之后的落盘仍然
+ * 走 `FilePort`，边界清晰。
+ */
+
+/** 这两个动作的注入点：与 {@link NativeFilePortOptions.module} 同一口径 */
+export type NativeUriIoOptions = {
+  /** 缺省用真 `expo-file-system`；`null` = 宿主没有这个能力（调用即抛 unavailable） */
+  module?: NativeFileSystemModule | null
+}
+
+/** 缓存文件名只允许安全字符：拼 uri 时不接受分隔符进来（`../` 之类直接 TypeError，不是转义） */
+const CACHE_FILE_NAME = /^[A-Za-z0-9._-]+$/
+
+const resolveModule = (options: NativeUriIoOptions): NativeFileSystemModule => {
+  const native = options.module === undefined ? defaultModule : options.module
+  if (native === null) {
+    throw new FilePortError('unavailable', 'expo-file-system module is not installed')
+  }
+  return native
+}
+
+/** 与 `createNativeFilePort` 里的 `run` 同一口径：底层异常一律归到端口的四档 kind 上 */
+const runUri = async <T>(target: string, task: () => Promise<T> | T): Promise<T> => {
+  try {
+    return await task()
+  } catch (error) {
+    throw classifyNativeFault(error, target)
+  }
+}
+
+/**
+ * 读任意 `file://` uri 的**整份**字节（DocumentPicker 的缓存副本、分享进来的临时文件）。
+ *
+ * 大文件不要走这里（它按定义要求整份进内存），那种场景用 `createNativeFilePort().importArchive`。
+ * 文件不存在抛 `not_found`、读回来不是字节抛 `corrupt`、空间/权限按 `classifyNativeFault` 分类 ——
+ * 一律抛，不返回空数组假装「文件是空的」。
+ */
+export const readUriBytes = (uri: string, options: NativeUriIoOptions = {}): Promise<Uint8Array> => {
+  const mod = resolveModule(options)
+  return runUri(uri, async () => {
+    const file = new mod.File(uri)
+    if (!file.exists) {
+      throw new FilePortError('not_found', `no such file: ${uri}`)
+    }
+    // 必须 await：SDK 52+ 的 `File.bytes()` 返回 Promise，不 await 拿到的是 Promise 对象，
+    // 下面的 instanceof 恒为 false → 每次读都被误判成 corrupt
+    const bytes = await file.bytes()
+    if (!(bytes instanceof Uint8Array)) {
+      throw new FilePortError('corrupt', `file is corrupt: ${uri}`)
+    }
+    return bytes.slice()
+  })
+}
+
+/**
+ * 把字节写成**缓存目录**下的一个文件，返回它的 uri（交给 `expo-sharing` 的就是这一份副本）。
+ *
+ * 写出的是副本，不是原件：调用方拿到的 uri 只用于「交出去」，缓存由系统回收，不需要也不该由这里
+ * 清理。覆盖同名旧文件（先删再写）—— 否则上一次导出的尾巴会留在新文件后面。
+ */
+export const writeCacheBytes = (
+  fileName: string,
+  bytes: Uint8Array,
+  options: NativeUriIoOptions = {}
+): Promise<string> => {
+  const mod = resolveModule(options)
+  if (!CACHE_FILE_NAME.test(fileName)) {
+    throw new TypeError(`cache file name must match ${String(CACHE_FILE_NAME)}, got ${fileName}`)
+  }
+  const copy = assertBytes(bytes).slice()
+  const cacheUri = trimTrailing(toUri(mod.Paths.cache, 'Paths.cache'))
+  const targetUri = `${cacheUri}/${fileName}`
+  return runUri(targetUri, async () => {
+    // 缓存目录按约定已存在，但宿主清过缓存 / 首启时可能不在：建一次是幂等动作
+    const dir = new mod.Directory(cacheUri)
+    if (!dir.exists) {
+      dir.create({ intermediates: true, idempotent: true })
+    }
+    const target = new mod.File(targetUri)
+    if (target.exists) {
+      target.delete()
+    }
+    await target.write(copy)
+    return targetUri
+  })
+}

@@ -67,7 +67,7 @@ import { MODEL_CREDENTIAL_KEY_PREFIX } from '../../src/shell/adapters/modelsDeps
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useShellRuntime } from '../../src/shell/providers.js'
 // 外壳画在容器这一层：跨子页复用同一个弹层，切页时它不重挂、不重新计算窗口高度
-import { SettingsDialogShell } from '../../../../packages/ui-native/src/settings/SettingsDialogShell.js'
+import { SettingsDialogShell } from '@jingluo/ui-native/settings'
 
 /**
  * 从迁移 journal 读出「数据库版本 / 上次迁移」两项事实（原来用的是 `unknownStorageFacts`，

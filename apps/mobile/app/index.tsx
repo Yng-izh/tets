@@ -86,6 +86,7 @@ import {
 } from '../../../src/features/announcements/index.js'
 import { translateUntrusted } from '../../../src/i18n/index.js'
 import { isUntouchedSessionTitle } from '../src/shell/adapters/autoTitleDeps.js'
+import { copyTextWithFeedback } from '../src/shell/adapters/productionPorts.js'
 import type { DraftAttachment } from '@jingluo/core/assets'
 import type { Session, SessionSummary } from '../../../src/services/contracts/chat.js'
 import {
@@ -871,8 +872,8 @@ export default function ChatWorkbenchRoute(): ReactNode {
   const [deletingIds, setDeletingIds] = useState<readonly string[] | null>(null)
   /** 会话动作进行中：禁重复提交（连点两次「删除」不该删两遍） */
   const [sessionBusy, setSessionBusy] = useState(false)
-  /** 会话动作失败的提示（`null` = 没有错误）；失败如实弹出来，不吞 */
-  const [sessionActionError, setSessionActionError] = useState<string | null>(null)
+  /** 用户动作失败的提示（`null` = 没有错误）；重命名 / 删除 / 复制失败如实弹出来，不吞 */
+  const [actionNotice, setActionNotice] = useState<string | null>(null)
 
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
   /** 全选 / 反选的作用域 = 抽屉当前的整份列表（含置顶组），与旧版 `Sider.tsx:50-56` 同口径 */
@@ -922,13 +923,13 @@ export default function ChatWorkbenchRoute(): ReactNode {
     try {
       const result = await renameSession({ store: container.ports.features.sessions.store }, target.id, next)
       if (!result.ok) {
-        setSessionActionError(DRAWER_LABELS.renameFailed)
+        setActionNotice(DRAWER_LABELS.renameFailed)
         return
       }
       setRenaming(null)
       await reloadDrawerSessions()
     } catch {
-      setSessionActionError(DRAWER_LABELS.renameFailed)
+      setActionNotice(DRAWER_LABELS.renameFailed)
     } finally {
       setSessionBusy(false)
     }
@@ -981,7 +982,7 @@ export default function ChatWorkbenchRoute(): ReactNode {
     }
     await reloadDrawerSessions()
     if (failed) {
-      setSessionActionError(translateUntrusted('sessionDeleteFailed'))
+      setActionNotice(translateUntrusted('sessionDeleteFailed'))
     }
     if (deletedViewed) {
       // 删掉的正是正在看的会话：留在它的空壳上没有意义，回到一个新对话。
@@ -1277,9 +1278,17 @@ export default function ChatWorkbenchRoute(): ReactNode {
 
   // ── 复制 / 下载 / 从此处分支 ──────────────────────────────────────────────────────────
   const copyToClipboard = (payload: RichCopyPayload | string): void => {
-    if (rich !== null) {
-      void rich.copyText(payload).catch(() => undefined)
+    if (rich === null) {
+      return
     }
+    // 失败**必须**弹出来：写剪贴板会因权限 / 原生模块缺失失败，`.catch(() => undefined)` 会让
+    // 用户点了复制却什么都没发生（`10-recovery-safety.md §5.8`）。文案取主词典现成的 `copyFailed`
+    // （「复制失败，请长按或选中文本后复制」），复用上面的失败弹窗，不新造 UI、也不另抄一份中文。
+    void copyTextWithFeedback(
+      () => rich.copyText(payload),
+      setActionNotice,
+      translateUntrusted('copyFailed')
+    )
   }
   const [branchTarget, setBranchTarget] = useState<{
     readonly session: Session
@@ -1870,15 +1879,17 @@ export default function ChatWorkbenchRoute(): ReactNode {
         </Text>
       </Modal>
 
-      {/* 会话动作失败：如实弹出来（重命名失败 / 删除失败各自带明确的失败文案），不静默吞掉。
-          标题就是失败原因，正文不再补一句万能话术（`Modal` 的 children 可省）。 */}
+      {/* 用户动作失败：如实弹出来（重命名 / 删除 / 复制失败各自带明确的失败文案），不静默吞掉。
+          标题就是失败原因，正文不再补一句万能话术（`Modal` 的 children 可省）。
+          复制失败这条是 Phase 6 补的：以前 `copyToClipboard` 写的是 `.catch(() => undefined)`，
+          点复制没反应、界面看着还像成功了；现在失败会走到这里（`copyTextWithFeedback` 的 notify）。 */}
       <Modal
-        visible={sessionActionError !== null}
-        title={sessionActionError ?? ''}
+        visible={actionNotice !== null}
+        title={actionNotice ?? ''}
         confirmLabel={translateUntrusted('close')}
         showCancelButton={false}
-        onConfirm={() => setSessionActionError(null)}
-        onRequestClose={() => setSessionActionError(null)}
+        onConfirm={() => setActionNotice(null)}
+        onRequestClose={() => setActionNotice(null)}
       />
     </View>
   )

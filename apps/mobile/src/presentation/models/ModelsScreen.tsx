@@ -19,7 +19,7 @@
  * 绝不伪造「已对齐 / 已探测」的成功态。
  */
 import { Fragment, type ReactNode } from 'react'
-import { presentation } from '../../../../../packages/design-tokens/presentation.js'
+import { presentation } from '@jingluo/design-tokens/presentation'
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 
 import type { SourceRowId } from '../../../../../src/features/models/index.js'

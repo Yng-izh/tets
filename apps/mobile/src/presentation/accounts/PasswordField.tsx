@@ -25,7 +25,7 @@
  * 无障碍：切换按钮带 `accessibilityRole="button"` 与读屏标签，且**不显示明文时也念得出**「显示密码」。
  */
 import type { ReactNode } from 'react'
-import { presentation } from '../../../../../packages/design-tokens/presentation.js'
+import { presentation } from '@jingluo/design-tokens/presentation'
 import { useState } from 'react'
 import type { StyleProp, TextInputProps, ViewStyle } from 'react-native'
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'

@@ -16,7 +16,7 @@
  * 本文件不读端口、不做业务判定，缺数据就如实画空 —— 要补数据得去内核补，不在这里编。
  */
 import { useRouter } from 'expo-router'
-import { presentation } from '../../../../../packages/design-tokens/presentation.js'
+import { presentation } from '@jingluo/design-tokens/presentation'
 import type { ReactNode } from 'react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Alert, Pressable, Share, StyleSheet, Text as RNText, TextInput, View } from 'react-native'
@@ -48,7 +48,7 @@ import {
   testId,
   useTokens,
 } from '@jingluo/ui-native'
-import { SETTINGS_CONTENT_PADDING_H, SettingsDialogShell } from '../../../../../packages/ui-native/src/settings/SettingsDialogShell.js'
+import { SETTINGS_CONTENT_PADDING_H, SettingsDialogShell } from '@jingluo/ui-native/settings'
 
 // 公告栏数据来自壳容器（`features.announcements`）。设置屏仍只渲染：`container === null` 时画空。
 import { useShellRuntime } from '../../shell/providers.js'
@@ -75,7 +75,7 @@ import {
   updateSnapshotText,
   type UpdateDialogProps,
   type UpdateDialogState,
-} from '../../../../../packages/ui-native/src/update/index.js'
+} from '@jingluo/ui-native/update'
 
 /** 静态度量（间距 / 圆角与配色无关，两种外观下取值相同） */
 const metrics = pickMetrics()

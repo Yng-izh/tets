@@ -47,6 +47,9 @@ config.resolver.extraNodeModules = {
   // Phase 5：移动端也按包名引用 ui-native。此前 45 处 `@jingluo/ui-native` 只靠 tsc paths 解析，
   // Metro 侧一直缺这条映射 —— 真打 APK 会 ERR_MODULE_NOT_FOUND。
   '@jingluo/ui-native': path.join(repoRoot, 'packages/ui-native/src'),
+  // Phase 6：design-tokens 建包。它的源码在包根（没有 src/ 层），所以映射到包根而不是包根 + '/src'：
+  // `@jingluo/design-tokens/presentation` → packages/design-tokens/presentation（subjectExts 里补 .ts）。
+  '@jingluo/design-tokens': path.join(repoRoot, 'packages/design-tokens'),
 }
 // ② `.js` 说明符 → 同名 `.ts` / `.tsx` / `.jsx`（仅在默认解析失败后兜底）
 const JS_SPECIFIER = /\.(?:js|jsx|mjs|cjs)$/
@@ -64,6 +67,10 @@ const PKG_SUBPATH_ALIASES = {
     repoRoot,
     'packages/infrastructure/src/backup/private-dir-adapter',
   ),
+  // Phase 6：ui-native 的 `./settings` 入口是 settings/SettingsDialogShell.tsx —— 拼成目录拿到的是
+  // `src/settings`（没有 index.ts），只能按精确说明符别名兜住。`./update`（update/index.ts）与
+  // `./theme/themePreference`（theme/themePreference.ts）拼出来就是真目录入口 / 真文件，Metro 自己能收。
+  '@jingluo/ui-native/settings': path.join(repoRoot, 'packages/ui-native/src/settings/SettingsDialogShell'),
 }
 
 config.resolver.resolveRequest = (context, moduleName, platform) => {

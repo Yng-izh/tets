@@ -2,8 +2,8 @@
  * user-selectable reading presets remain compatible. Common semantic colors and presentation
  * metrics are sourced from packages/design-tokens; this file handles RN shape/format conversion.
  */
-import { lightTokens, darkTokens } from '../../../design-tokens/tokens.js'
-import { presentation, presentationColors } from '../../../design-tokens/presentation.js'
+import { lightTokens, darkTokens } from '@jingluo/design-tokens/tokens'
+import { presentation, presentationColors } from '@jingluo/design-tokens/presentation'
 
 // Shared colors are expressed as CSS rgb strings; retain the native hex representation.
 const nativeColor = (value: string): string => value.replace(/^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/, (_, r: string, g: string, b: string) =>

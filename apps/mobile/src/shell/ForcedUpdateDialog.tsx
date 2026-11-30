@@ -16,7 +16,7 @@ import type { ReactNode } from 'react'
 import { useState } from 'react'
 import { Linking } from 'react-native'
 
-import { UpdateDialog, updateSizeText } from '../../../../packages/ui-native/src/update/UpdateDialog.js'
+import { UpdateDialog, updateSizeText } from '@jingluo/ui-native/update'
 import { RELEASE_HOME_URL } from '../../../../src/services/updateManifest.js'
 import { useShellRuntime } from './providers.js'
 import { installedVersion } from './useStartupUpdateGate.js'

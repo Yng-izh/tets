@@ -12,6 +12,15 @@
     "paths": {
       "@jingluo/ui-native": ["../../packages/ui-native/src/index.ts"],
       "@jingluo/ui-native/*": ["../../packages/ui-native/src/*"],
+      // Phase 6：ui-native 补开的三个 exports。精确键优先于上面的通配（TS 先取 exact match），
+      // 且 ./settings 的入口是 SettingsDialogShell.tsx —— 通配拼出的是目录 `src/settings`，那里没有 index.ts。
+      "@jingluo/ui-native/settings": ["../../packages/ui-native/src/settings/SettingsDialogShell.tsx"],
+      "@jingluo/ui-native/update": ["../../packages/ui-native/src/update/index.ts"],
+      "@jingluo/ui-native/theme/themePreference": ["../../packages/ui-native/src/theme/themePreference.ts"],
+      // Phase 6：design-tokens 建包。它的源码直接放在**包根**（没有 src/ 层），
+      // 所以通配映射写成 `../../packages/design-tokens/*.ts`，而不是其它包那样的 `src/*`。
+      "@jingluo/design-tokens": ["../../packages/design-tokens/index.ts"],
+      "@jingluo/design-tokens/*": ["../../packages/design-tokens/*.ts"],
       // W11 合并步：ui-native 删掉假桩后，React/RN 的类型必须只有一份。根 node_modules 是
       // react 18（Capacitor 壳），apps/mobile 是 react 19（Expo SDK 58）；不钉死就会让 ui-native
       // 的组件在 apps/mobile 的类型检查里变成另一套 ReactNode，报成片的 TS2786。
@@ -52,6 +61,9 @@
       "@jingluo/infrastructure/parsers": ["../../packages/infrastructure/src/parsers/index.ts"],
       "@jingluo/infrastructure/storage/sqlite": ["../../packages/infrastructure/src/storage/sqlite/index.ts"],
       "@jingluo/infrastructure/filesystem/native": ["../../packages/infrastructure/src/filesystem/native.ts"],
+      // Phase 6（平台库直连收口）：安全存储的实现在 packages/infrastructure/src/security/native.ts，
+      // 子路径名与文件名一致，但同样要一条映射 —— 没有 workspace 链接就没有 node_modules 解析链。
+      "@jingluo/infrastructure/security/native": ["../../packages/infrastructure/src/security/native.ts"],
       // private-dir 的导出文件是 private-dir-adapter.ts（子路径名与文件名不一致），只能逐条写死。
       "@jingluo/infrastructure/backup/private-dir": ["../../packages/infrastructure/src/backup/private-dir-adapter.ts"],
       "expo-file-system": ["./node_modules/expo-file-system/build/index.d.ts"],

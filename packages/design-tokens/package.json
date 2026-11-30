@@ -1,0 +1,13 @@
+{
+  "name": "@jingluo/design-tokens",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Phase 6：设计令牌真源（平台无关 tokens / RN presentation 度量 / Web CSS 变量生成器）。零运行时依赖、不 import React 与任何 DOM API；源码直接放在包根（没有 src/ 层），所以 exports 逐条列子路径、并映射到包根文件。禁止写 \"./*\" 通配 —— 那会把包边界退化成目录穿透。",
+  "exports": {
+    ".": "./index.ts",
+    "./tokens": "./tokens.ts",
+    "./presentation": "./presentation.ts",
+    "./webVars": "./webVars.ts"
+  }
+}

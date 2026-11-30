@@ -50,15 +50,24 @@ export const ALLOW_MAX = {}
 // Phase 1 基线（2026-11-30，commit fdf703f 的既有债务）：只减不增。
 // 采集：node scripts/check-mono-boundaries.mjs --json 统计各 rule 命中数。
 // 减到 0 后把这里改成 0 —— 但只允许下调，上调必须在 PR 里说明为什么债务变多。
-// Phase 5 起基线 = 224，剩余部分是目标仍在根 src/ 的 import（208 条，Phase 6 清）
-// + 目标包 exports 还没开放该子路径的 10 条（ui-native 的 settings/update/themePreference、design-tokens 整包无 package.json）
-// + packages/ui-native 自己逃出包根够 design-tokens 的 5 条（属 ui-native 那一刀收口）
-// + apps/mobile/app/_layout.tsx 引 config/endpoints.json 的 1 条（跨的是仓库根配置，不是包）。
+// Phase 6 起基线 = 209，剩余两部分（都不在本切片的写域里）：
+//   · 目标仍在根 src/ 的 import —— 208 条，等「根 src 收口」切片；
+//   · apps/mobile/app/_layout.tsx 引 config/endpoints.json 的 1 条（跨的是仓库根配置，不是包）。
+// 注：packages/ui-native 与 packages/design-tokens 现在都已被包名引用，跨包相对 import 在这两个包里为 0。
 export const DEBT_BASELINE = {
-  'MONO-CROSS-PKG-REL': 224,      // 282 → 224。Phase 5「移动端相对 import 归零」切片改了 56 条（→ 229）；
-                                  // 另 5 条由并行的 Fake 注入切片改 app/_layout.tsx 时一并消掉（→ 224）。
-  'MONO-PLATFORM-ISOLATION': 2,   // apps/mobile/src/presentation/{accounts/expoSecureStoreKv,settings/useDataManagement}.ts
-                                  // 直接 import expo-secure-store / expo-file-system/legacy（Phase 5 收口到 infrastructure）
+  'MONO-CROSS-PKG-REL': 209,      // 224 → 209。Phase 6「补齐包 exports + 跨包相对 import 清零」切片改了 15 条：
+                                  //   · packages/design-tokens 新建 package.json（tokens/presentation/webVars）：
+                                  //     ui-native 自己逃出包根的 5 条 + apps/mobile 的 4 条 → 包名；
+                                  //   · packages/ui-native 补 ./settings、./update、./theme/themePreference 三个 exports：
+                                  //     apps/mobile 的 6 条深层相对 import → 包名（settings 3 / update 2 / themePreference 1）。
+  'MONO-PLATFORM-ISOLATION': 0,   // 2 → 0。Phase 6「平台库直连收口」切片把最后两处收进 infrastructure：
+                                  //   · accounts/expoSecureStoreKv.ts 不再 import expo-secure-store，改走
+                                  //     @jingluo/infrastructure/security/native 的 createNativeSecureStore()
+                                  //     （端口 SecureKvPort：get / set / remove，不含 keys()—— 平台没有枚举 API）；
+                                  //   · settings/useDataManagement.ts 不再 import expo-file-system/legacy，改走
+                                  //     @jingluo/infrastructure/filesystem/native 的 readUriBytes / writeCacheBytes
+                                  //     （SDK 52+ File API 直接搬字节，省掉 legacy 的 base64 编解码）。
+                                  // 平台库因此只出现在 PLATFORM_ISOLATION 登记的那几个文件里，实测 0 命中。
 }
 
 /**

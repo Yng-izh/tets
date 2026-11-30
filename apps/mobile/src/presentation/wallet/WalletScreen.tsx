@@ -31,7 +31,7 @@
  * **套餐与邀请两块当前没有数据端口**（`WalletService` 只回余额与订单）：按任务书要求只渲染空态，
  * 价格、邀请码、邀请人数一个都不编 —— 空态文案取自既有 i18n key（`oursPayEmpty` / `oursInviteNeedsClaim`）。
  */
-import { presentation } from '../../../../../packages/design-tokens/presentation.js'
+import { presentation } from '@jingluo/design-tokens/presentation'
 import type { ComponentRef, ReactNode } from 'react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'

@@ -1,7 +1,7 @@
 import { useFocusEffect, useRouter } from 'expo-router'
 import { useCallback, type ReactNode } from 'react'
 import { BackHandler } from 'react-native'
-import { SettingsDialogShell } from '../../../../../packages/ui-native/src/settings/SettingsDialogShell.js'
+import { SettingsDialogShell } from '@jingluo/ui-native/settings'
 import { translateUntrusted } from '../../../../../src/i18n/index.js'
 import { useRouteAction } from './useRouteAction.js'
 import { useScreenInsets } from '../../shell/screenInsets.js'

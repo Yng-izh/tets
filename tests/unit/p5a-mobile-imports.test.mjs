@@ -6,8 +6,8 @@
 // 换错一个说明符（少了 `/index.ts`、写成 `@jingluo/core` 而少了子路径）不会让门禁变红（门禁只看
 // 「相对路径有没有逃出包根」，改坏了的包名照样「不逃出」），只会在真机/打包时才炸。所以这里补三条
 // 断言，把「批量替换的结果」钉住：
-//   [1] apps/mobile 里**指向 packages/ 的相对 import** 只能是冻结的 10 条「目标包没声明该子路径」
-//       的历史遗留（外加白名单为空：不允许按模式放行，多一条就红）；
+//   [1] apps/mobile 里**指向 packages/ 的相对 import** 归零。Phase 6 补齐包 exports 之后，冻结清单
+//       已经是空表（不是按模式放行的白名单：多一条就红，遗留下一次又出现会被这条直接抓住）；
 //   [2] 更硬的零断言：这 10 条的目标子路径，在其包的 `exports` 表里**确实没有**——
 //       也就是说「凡是包已经声明的子路径，apps/mobile 一律已改成包名」，真有漏改的立刻红；
 //   [3] `DEBT_BASELINE['MONO-CROSS-PKG-REL']` 必须等于门禁 `scan()` 的实测命中数
@@ -60,22 +60,10 @@ const mobileRelativeImports = () => {
  * package.json）的相对 import。这两类都只能改 `packages/**` 才能收口 —— 不在本切片的写域里，
  * 所以逐条登记、只减不增（**不是**按模式放行的白名单：多一条就红）。
  */
-const BLOCKED = [
-  // ui-native 的 `exports` 只开放 ./theme、./theme/useTokens、./components、./chat、./icons、./testIDs：
-  // SettingsDialogShell / update / themePreference 三个子路径都没声明（补 exports 属 ui-native 那一刀）。
-  ['apps/mobile/app/(main)/settings.tsx', 'packages/ui-native/src/settings/SettingsDialogShell.js', 'ui-native 未声明 ./settings'],
-  ['apps/mobile/src/presentation/settings/SettingsPageFrame.tsx', 'packages/ui-native/src/settings/SettingsDialogShell.js', 'ui-native 未声明 ./settings'],
-  ['apps/mobile/src/presentation/settings/SettingsScreen.tsx', 'packages/ui-native/src/settings/SettingsDialogShell.js', 'ui-native 未声明 ./settings'],
-  ['apps/mobile/src/presentation/settings/SettingsScreen.tsx', 'packages/ui-native/src/update/index.js', 'ui-native 未声明 ./update'],
-  ['apps/mobile/src/shell/ForcedUpdateDialog.tsx', 'packages/ui-native/src/update/UpdateDialog.js', 'ui-native 未声明 ./update/UpdateDialog'],
-  ['apps/mobile/src/presentation/settings/settingsStore.ts', 'packages/ui-native/src/theme/themePreference.js', 'ui-native 未声明 ./theme/themePreference'],
-  // design-tokens 整包还没有 package.json（源码在 packages/design-tokens/*.ts，不是 src/），
-  // 没有包名可走 —— 与 packages/ui-native 自己那 5 条 `../../../design-tokens/*.js` 是同一次收口。
-  ['apps/mobile/src/presentation/accounts/PasswordField.tsx', 'packages/design-tokens/presentation.js', 'design-tokens 没有 package.json'],
-  ['apps/mobile/src/presentation/models/ModelsScreen.tsx', 'packages/design-tokens/presentation.js', 'design-tokens 没有 package.json'],
-  ['apps/mobile/src/presentation/settings/SettingsScreen.tsx', 'packages/design-tokens/presentation.js', 'design-tokens 没有 package.json'],
-  ['apps/mobile/src/presentation/wallet/WalletScreen.tsx', 'packages/design-tokens/presentation.js', 'design-tokens 没有 package.json'],
-]
+// Phase 6 起这张表是**空的**：原本冻结的 10 条 —— ui-native 的 ./settings（3）、./update（2）、
+// ./theme/themePreference（1），以及整包没有 package.json 的 design-tokens（4）—— 已在 Phase 6
+// 补齐 exports / 建包时全部改成包名。表留着空跑，闸门仍在（多一条即红）。
+const BLOCKED = []
 
 /** 包 exports 表里声明的子路径 → 目标文件（`./files` → `./src/files.ts`），没有 package.json 返回空表。 */
 const declaredExports = () => {
@@ -92,7 +80,7 @@ const declaredExports = () => {
   return table
 }
 
-test('[1] apps/mobile 指向 packages/ 的相对 import 只剩冻结的 10 条（白名单为空，多一条即红）', () => {
+test('[1] apps/mobile 指向 packages/ 的相对 import 归零（白名单为空，多一条即红）', () => {
   const intoPackages = mobileRelativeImports().filter((r) => r.target.startsWith('packages/'))
   const actual = intoPackages.map((r) => `${r.file}\u0000${r.target}`).sort()
   const expected = BLOCKED.map(([file, target]) => `${file}\u0000${target}`).sort()
@@ -102,7 +90,7 @@ test('[1] apps/mobile 指向 packages/ 的相对 import 只剩冻结的 10 条�
     'apps/mobile 里指向 packages/ 的相对 import 与冻结清单不一致：多出来的说明符说明目标已被包导出、应改包名；' +
       '少了的请同步收紧 BLOCKED（只减不增）',
   )
-  assert.equal(intoPackages.length, 10, '冻结清单条数必须与实测一致')
+  assert.equal(intoPackages.length, 0, '冻结清单条数必须与实测一致（Phase 6 起应为 0）')
 })
 
 test('[2] 零断言：凡是包 exports 已声明的子路径，apps/mobile 一律不再用相对 import', () => {

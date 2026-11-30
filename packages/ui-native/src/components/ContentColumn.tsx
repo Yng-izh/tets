@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { View, type StyleProp, type ViewStyle } from 'react-native'
-import { presentation } from '../../../design-tokens/presentation.js'
+import { presentation } from '@jingluo/design-tokens/presentation'
 import { useTokens } from '../theme/useTokens.js'
 
 /** Reusable neutral card, with theme and spacing controlled centrally. */

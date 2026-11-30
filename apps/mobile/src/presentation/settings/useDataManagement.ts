@@ -6,15 +6,20 @@
  *
  * 为什么按钮现在才「点得动」：之前那一页的四颗按钮是硬编码 `disabled`，
  * 而 `features.history` / `features.sessions` 早就装配在容器里了 —— 缺的只是这一段。
+ *
+ * 平台能力一律经 `@jingluo/infrastructure/filesystem/native`（`readUriBytes` / `writeCacheBytes`）：
+ * 屏幕不认识 `expo-file-system` —— 门禁 `MONO-PLATFORM-ISOLATION` 只允许平台库出现在
+ * `packages/infrastructure/src/filesystem/native.ts`。
  */
 import * as DocumentPicker from 'expo-document-picker'
-import * as FileSystem from 'expo-file-system/legacy'
 import * as Sharing from 'expo-sharing'
 import { useCallback, useMemo, useState } from 'react'
 import { Alert } from 'react-native'
 
+import { readUriBytes, writeCacheBytes } from '@jingluo/infrastructure/filesystem/native'
+
 import { useShellRuntime } from '../../shell/providers.js'
-import { base64ToBytes, bytesToBase64, unzipArchive, zipArchive } from './archiveZip.js'
+import { unzipArchive, zipArchive } from './archiveZip.js'
 import type { DataManagementPorts, ImportMode } from './dataManagementRuntime.js'
 import {
   describeArchiveError,
@@ -136,8 +141,7 @@ export const useDataManagement = (): DataManagementApi => {
         if (asset === undefined) {
           return
         }
-        const base64 = await FileSystem.readAsStringAsync(asset.uri, { encoding: FileSystem.EncodingType.Base64 })
-        const bytes = base64ToBytes(base64)
+        const bytes = await readUriBytes(asset.uri)
         pickMode((mode) => {
           void doImport(bytes, mode)
         })
@@ -192,10 +196,7 @@ export const useDataManagement = (): DataManagementApi => {
         }
         const zipBytes = await zipArchive(outcome.entries)
         const name = exportFileName(new Date())
-        const uri = `${FileSystem.cacheDirectory ?? ''}${name}`
-        await FileSystem.writeAsStringAsync(uri, bytesToBase64(zipBytes), {
-          encoding: FileSystem.EncodingType.Base64,
-        })
+        const uri = await writeCacheBytes(name, zipBytes)
         const available = await Sharing.isAvailableAsync()
         if (available) {
           await Sharing.shareAsync(uri, { mimeType: 'application/zip', dialogTitle: '导出历史对话' })

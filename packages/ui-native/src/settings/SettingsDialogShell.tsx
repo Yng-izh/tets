@@ -3,7 +3,7 @@
  * Historical exported constants are retained for compatibility, not used as absolute coordinates.
  */
 import { useLayoutEffect, useRef, type ReactNode } from 'react'
-import { presentation, presentationColors, sheetTopGap } from '../../../design-tokens/presentation.js'
+import { presentation, presentationColors, sheetTopGap } from '@jingluo/design-tokens/presentation'
 import { Animated, Easing, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native'
 
 import { useReducedMotion } from 'react-native-reanimated'

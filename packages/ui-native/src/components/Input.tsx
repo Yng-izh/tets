@@ -31,7 +31,7 @@
  * 不是通用单行输入的高度。此前这里把它当通用 `minHeight` 用，钱包 / 模型页那种单行输入凭空高 16px。
  * 现在 `card` 才取 60，`field` 取 `tokens.control.height.m`（36）。**单行输入不许再用 60。**
  */
-import { presentation } from '../../../design-tokens/presentation.js'
+import { presentation } from '@jingluo/design-tokens/presentation'
 
 import { useState } from 'react'
 import { StyleSheet, TextInput, useWindowDimensions } from 'react-native'

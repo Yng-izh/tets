@@ -62,6 +62,8 @@ export const resolveTypescript = (specifier, parentURL) => {
 
 /**
  * `@jingluo/<pkg>[/<sub>]` → `packages/<pkg>/src/<sub|index>.ts`（返回 null = 不归这条规则管）。
+ * Phase 6 例外：`@jingluo/design-tokens/*` 的源码在**包根**（`packages/design-tokens/<sub>.ts`，没有 src/ 层），
+ * 所以候选路径多试一遍包根；`@jingluo/ui-native/settings` 的入口是 `.tsx` 且文件名 ≠ 子路径名，逐条登记在下面。
  *
  * 为什么需要（Phase 2 起）：仓库**没有 workspace 链接**（不许 install），所以 `@jingluo/*` 这种
  * 裸包名只在 tsc 的 `paths` 下能解析；运行期（`node --test` 直接 import `packages/**` 里的实现）
@@ -83,10 +85,14 @@ export const resolveWorkspacePackage = (specifier) => {
   const candidates = [
     path.join(ROOT, 'packages', pkg, 'src', `${relative}.ts`),
     path.join(ROOT, 'packages', pkg, 'src', relative, 'index.ts'),
+    // ③ design-tokens：源码在包根，没有 src/ 层（见该包 package.json 的 exports）。其余包这条落空即跳过。
+    path.join(ROOT, 'packages', pkg, `${relative}.ts`),
   ]
   // ③ exports 表里子路径名 ≠ 目录/文件名的少数例外，只能逐条登记（与 tsconfig paths 同一份清单）。
   const irregular = {
     'infrastructure/backup/private-dir': `packages/infrastructure/src/backup/private-dir-adapter.ts`,
+    // Phase 6：ui-native 的 `./settings` 入口是 SettingsDialogShell.tsx —— 目录名 ≠ 文件名，且是 .tsx。
+    'ui-native/settings': `packages/ui-native/src/settings/SettingsDialogShell.tsx`,
   }[pkg + '/' + relative]
   if (irregular !== undefined) candidates.push(path.join(ROOT, irregular))
   for (const target of candidates) {

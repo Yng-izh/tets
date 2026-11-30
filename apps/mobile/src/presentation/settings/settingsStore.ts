@@ -27,7 +27,7 @@
  */
 import { create } from 'zustand'
 
-import { setThemePreference } from '../../../../../packages/ui-native/src/theme/themePreference.js'
+import { setThemePreference } from '@jingluo/ui-native/theme/themePreference'
 
 import type { SettingsEvent, SettingsState, ThemePreference } from './settingsViewModel.js'
 import { createSettingsState, reduceSettings } from './settingsViewModel.js'

@@ -12,8 +12,12 @@
  * ## 本文件的处置口径（两条，没有第三条）
  *
  * 1. **能接真实现的接真实现**：`lifecycle` 接 RN `AppState`（`createNativeLifecyclePort`）。
- * 2. **接不了的就是「明确不可用」**：其余四个端口的 `capability()` 自报 `blocked/not-implemented`，
+ * 2. **接不了的就是「明确不可用」**：其余三个端口的 `capability()` 自报 `blocked/not-implemented`，
  *    每个方法抛 `CapabilityError`。**绝不**返回 `{ ok: true }` / 空串 / 假 id / 空数组。
+ * 3. **只接了一半的端口，按能力拆开报**（Phase 6 / W11-04）：`clipboardAudio` 的**复制**接了
+ *    真实现（`expo-clipboard` 的 `setStringAsync`），**提示音**仍没实现 —— `capability()` 里
+ *    copy=`available`、audio=`blocked/not-implemented`，各自带各自的原因码。合成一句「都不可用」
+ *    会把真能用的复制也标成停用；合成一句「都可用」是 Phase 5 要堵的假成功。
  *
  * 替身文件（`src/infrastructure/platform/*PortFake.ts`）**没有删**：合同测试仍在用它们。
  * 生产入口只是不再引用 —— 这就是本切片与「删测试代码」的分界。
@@ -34,6 +38,7 @@
  */
 import {
   CapabilityError,
+  capabilityAvailable,
   capabilityBlocked,
   type Capability,
 } from '../../../../../src/infrastructure/platform/capability.js'
@@ -67,25 +72,150 @@ const blockPort = (port: string, capability: Capability): never => {
   throw new CapabilityError(port, capability)
 }
 
-/* ── 1. clipboardAudio：不可用（没装 expo-clipboard，RN 0.88 已移除 core Clipboard）── */
+/* ── 1. clipboardAudio：复制接真实现（expo-clipboard），提示音仍不可用 ────────────── */
 
-const CLIPBOARD_DETAIL =
-  '本机没有系统剪贴板实现（工程未装 expo-clipboard，RN 0.88 的 core 里 Clipboard 已移除）：复制会明确报错，不假装已复制'
+const CLIPBOARD_DETAIL = '这一步没拿到剪贴板模块：复制会明确报错，不假装已复制'
 
 const AUDIO_DETAIL =
-  '本机没有提示音播放实现（同上，未装音频能力）：提示音会明确报错，不假装已播放'
+  '本机没有提示音播放实现（没接音频库、也没有提示音资源）：提示音会明确报错，不假装已播放'
+
+/** 复制能力可用时的一句话说明（`available` 也要交代走的是哪条实现，诊断里才看得出） */
+const CLIPBOARD_AVAILABLE_DETAIL =
+  '系统剪贴板走 expo-clipboard（expo@58.1.0 的 bundledNativeModules 锁定的 ~58.0.4）'
+
+/** 模块第一次加载失败之后，复制能力翻成 blocked 时给的原因 */
+const CLIPBOARD_LOAD_FAILED_DETAIL =
+  '剪贴板原生模块没装上（expo-clipboard 加载失败）：复制会明确报错，不假装已复制'
+
+const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
 /**
- * ClipboardAudioPort 的「不可用」实现。
+ * 剪贴板失败归类：判据不是「抛了什么」，而是「用户能做什么」。
  *
- * 为什么不是真实现：系统剪贴板在 RN 里只剩 `expo-clipboard`（属新增原生依赖，构建机离线且
- * 明确禁止新增）。「直接摸宿主剪贴板」这条路也不成立 —— RN core 自 0.88 起已删除 `Clipboard`。
+ * 为什么在本地归类、不 import `clipboardAudioPort.ts` 的 `classifyClipboardFailure`：本文件每多
+ * 一条跨包相对 import，`check-mono-boundaries.mjs` 的 `MONO-CROSS-PKG-REL` 就多一笔（棘轮只减不增，
+ * 基线已压到 209，本文件已挂两条）。而那边的结论本来就是一份 `Capability`，用已经 import 进来的
+ * `capability.js` 词汇原地表达，比再引一层错误类型更省、口径也更一致（`capability.ts` 的三档词汇
+ * 里 `permission-denied` 就是为「剪贴板权限被拒」写的）。
  *
- * 现网兜底（不在本文件里，也不依赖本端口）：`ChatWorkbench.copyMessageText` 与
- * `SettingsScreen.copySocialHandle` 都走 RN `Share` 面板（面板里带「复制」）。
+ * 代价说清楚：这里抛的是 `CapabilityError`，不是 `ClipboardAudioError` 的 `kind` 字段 ——
+ * 本 app 里没有按 `kind` 分支的调用点（`chatScreenWiring.copyText` 只看成功/失败），
+ * 而真正拿 `kind` 做区分的是 Web 侧（`clipboardAudioPortWeb.ts`），那份实现没动。
+ */
+const clipboardFailureOf = (error: unknown): Capability => {
+  const name = (error as { name?: unknown } | null)?.name
+  if (name === 'NotAllowedError' || name === 'SecurityError') {
+    return capabilityBlocked('permission-denied', `系统拒绝了剪贴板写入：${messageOf(error)}`)
+  }
+  return capabilityBlocked('not-implemented', `剪贴板写入失败：${messageOf(error)}`)
+}
+
+/** expo-clipboard 的最小面：只声明本端口真正调用的两个方法，别的一概不放进来 */
+export type SystemClipboard = {
+  readonly setStringAsync: (text: string) => Promise<boolean>
+  readonly getStringAsync?: () => Promise<string>
+}
+
+/** 剪贴板模块的取用方式：默认动态 `import('expo-clipboard')`；用例注入替身（`tests/unit/p6d-clipboard.test.mjs`） */
+export type ClipboardModuleLoader = () => Promise<SystemClipboard>
+
+/**
+ * 默认取用方式：**动态** `import('expo-clipboard')`。
  *
- * 谁补：Phase 6 / W11-04 原生适配器 —— 加 `expo-clipboard` 后在这里换成一个真实现，
- * 同时把 `chatScreenWiring.copyText` 的失败分支接到界面文案（现在 `app/index.tsx` 会 `.catch` 掉）。
+ * 为什么不是文件头的静态 import：`tests/unit/p5b-prod-no-fake.test.mjs` 用裸 `node` 加载本文件
+ * 核对四个 unavailable 端口的合同，而 expo 系原生模块的 JS 入口在裸 node 里一加载就炸
+ * （`expo/build/Expo.fx` 不存在，实测）。静态 import 会把「生产文件」与「没装原生模块的测试进程」
+ * 焊死；动态 import 把解析推迟到第一次真调用，两条运行时各走各的。
+ *
+ * 顺带收窄：只把端口用得到的两个方法交出去，整个 expo 命名空间不外泄到上层。
+ */
+export const loadExpoClipboardModule: ClipboardModuleLoader = async () => {
+  const module = await import('expo-clipboard')
+  return {
+    setStringAsync: (text) => module.setStringAsync(text),
+    getStringAsync: () => module.getStringAsync(),
+  }
+}
+
+/**
+ * ClipboardAudioPort 的生产实现（Phase 6 / W11-04）：复制接 `expo-clipboard`，提示音仍 blocked。
+ *
+ * 为什么两个能力分开报：它们的技术前提不一样。剪贴板只差一个 JS 能直接调的 bundled 原生模块
+ * （`expo-clipboard@~58.0.4`，按 `expo@58.1.0` 的 bundledNativeModules 装）；提示音既没有音频库、
+ * 也没有提示音资源，是真的没实现。合成「都不可用」→ 界面会把 `chatScreenWiring.copyText` 这个
+ * **真调用点**错标成停用；合成「都可用」→ 点了没声音还显示已播放，正是 Phase 5 的假成功。
+ *
+ * 失败语义：写成功才 resolve，失败抛 `CapabilityError`（绝不是回 boolean、更不是静默 resolve）。
+ * `setStringAsync` 回 `false`（Web 端「没写成」）同样**当失败抛** —— 端口合同里没有 boolean 这条路，
+ * 回 false 让界面自己猜正是假成功的入口。归类见 {@link clipboardFailureOf}。
+ *
+ * 能力报告跟着事实走：模块没加载过 → `available`（版本由 package.json 锁定）；第一次加载失败就翻成
+ * `blocked/missing-bridge` 并记住原因，之后的 `writeText` / `readText` 一律 `CapabilityError`。
+ */
+export const createProductionClipboardAudioPort = (
+  options: { readonly loadClipboard?: ClipboardModuleLoader } = {}
+): PlatformPorts['clipboardAudio'] => {
+  const loadClipboard = options.loadClipboard ?? loadExpoClipboardModule
+  let clipboardCapability: Capability = capabilityAvailable(CLIPBOARD_AVAILABLE_DETAIL)
+
+  const resolveClipboard = async (): Promise<SystemClipboard> => {
+    try {
+      return await loadClipboard()
+    } catch (error) {
+      clipboardCapability = capabilityBlocked('missing-bridge', CLIPBOARD_LOAD_FAILED_DETAIL)
+      throw new CapabilityError(UNAVAILABLE_PORT_NAMES.clipboardAudio, clipboardCapability)
+    }
+  }
+
+  return {
+    capability: () => ({ clipboard: clipboardCapability, audio: blockedCapability(AUDIO_DETAIL) }),
+
+    async writeText(text: string) {
+      if (clipboardCapability.status === 'blocked') {
+        return blockPort(UNAVAILABLE_PORT_NAMES.clipboardAudio, clipboardCapability)
+      }
+      const clipboard = await resolveClipboard()
+      try {
+        const written = await clipboard.setStringAsync(text)
+        if (written === false) {
+          throw new Error('setStringAsync resolved false（系统没写成）')
+        }
+      } catch (error) {
+        throw new CapabilityError(UNAVAILABLE_PORT_NAMES.clipboardAudio, clipboardFailureOf(error))
+      }
+    },
+
+    async readText() {
+      if (clipboardCapability.status === 'blocked') {
+        return blockPort(UNAVAILABLE_PORT_NAMES.clipboardAudio, clipboardCapability)
+      }
+      const clipboard = await resolveClipboard()
+      if (clipboard.getStringAsync === undefined) {
+        throw new CapabilityError(
+          UNAVAILABLE_PORT_NAMES.clipboardAudio,
+          blockedCapability('这台宿主的适配层没有接剪贴板读取（只接了写入）')
+        )
+      }
+      try {
+        return await clipboard.getStringAsync()
+      } catch (error) {
+        throw new CapabilityError(UNAVAILABLE_PORT_NAMES.clipboardAudio, clipboardFailureOf(error))
+      }
+    },
+
+    async playCue() {
+      return blockPort(UNAVAILABLE_PORT_NAMES.clipboardAudio, blockedCapability(AUDIO_DETAIL))
+    },
+  }
+}
+
+/**
+ * 「整端口不可用」的复制 + 音频实现 —— **保留**，但生产装配已经不用它。
+ *
+ * 保留理由与 `*PortFake.ts` 同一套：`tests/unit/p5b-prod-no-fake.test.mjs` 拿它作样品核对
+ * 「unavailable 端口一个方法都不许返回成功」这条合同（每个方法抛 `CapabilityError`、每个能力
+ * 自报 `blocked/not-implemented`）。它是合同的**样品**，不是生产路径 —— 生产路径见上面的
+ * {@link createProductionClipboardAudioPort}（复制 available、音频 blocked）。
  */
 export const createUnavailableClipboardAudioPort = (): PlatformPorts['clipboardAudio'] => ({
   capability: () => ({
@@ -223,10 +353,41 @@ export const createProductionLifecyclePort = (
  */
 export const createProductionPlatformPorts = (input: {
   readonly appState: AppStateHandle | null
+  /** 剪贴板模块的取用方式；省略时动态 `import('expo-clipboard')`（用例注入替身，见 p6d） */
+  readonly loadClipboard?: ClipboardModuleLoader
 }): PlatformPorts => ({
   lifecycle: createProductionLifecyclePort(input.appState),
-  clipboardAudio: createUnavailableClipboardAudioPort(),
+  clipboardAudio: createProductionClipboardAudioPort(
+    input.loadClipboard === undefined ? {} : { loadClipboard: input.loadClipboard }
+  ),
   checkout: createUnavailableCheckoutPort(),
   deviceIdentity: createUnavailableDeviceIdentityPort(),
   appUpdate: createUnavailableAppUpdatePort(),
 })
+
+/* ── 6. 复制动作的失败反馈：不许再 `.catch(() => undefined)` ──────────────────────────── */
+
+/**
+ * 一次复制动作的失败口径：**失败必须变成一次可见提示**。
+ *
+ * 为什么这条单独抽出来、而不是留在 `app/index.tsx` 里：Phase 6 之前的写法是
+ * `rich.copyText(payload).catch(() => undefined)` —— 用户点复制、端口抛错，界面**一点反应都没有**，
+ * 看上去就像成功了（`10-recovery-safety.md §5.8` 的静默失败）。这段判定要能被 `node --test` 钉住，
+ * 而 `app/index.tsx` 是 RN 组件、裸 node 拉不起来；所以把「失败 → 通知一次」放在这里，界面只负责
+ * 传 `setState` 与现成文案（`translateUntrusted('copyFailed')`），不新造一套 UI。
+ *
+ * 返回 `true` = 复制真的成功；`false` = 已把失败交给 `notify`（调用方不必再判）。
+ */
+export const copyTextWithFeedback = async (
+  copy: () => Promise<void>,
+  notify: (message: string) => void,
+  failureMessage: string
+): Promise<boolean> => {
+  try {
+    await copy()
+    return true
+  } catch {
+    notify(failureMessage)
+    return false
+  }
+}
