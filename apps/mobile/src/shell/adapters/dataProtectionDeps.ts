@@ -1565,8 +1565,15 @@ export const createMobileDataProtectionDeps = (
           state: 'committed',
           valid: set.complete,
           invalidReasons: set.complete ? [] : set.problems,
-          // 有索引就报真实会话数；没有（旧备份 / 索引写失败）退回清单条目数 —— 不猜。
-          sessions: counted === undefined ? set.documents : counted.sessions,
+          // 有索引就报真实会话数；没有索引（自动备份路径不写索引 / 旧备份 / 索引写失败）时，
+          // 按清单里的文档 id 剔除内部文档后再数 —— 直接拿条目数会把「1 个会话 + 4 个内部文档」报成 5。
+          // 连文档 id 都没有（极旧清单）才退回条目数。
+          sessions:
+            counted !== undefined
+              ? counted.sessions
+              : set.documentIds === undefined
+                ? set.documents
+                : set.documentIds.filter((id) => !isInternalSnapshotDoc(id)).length,
           files: counted === undefined ? set.attachments : counted.files,
           missing: set.complete ? 0 : set.problems.length,
           bytes: set.bytes,

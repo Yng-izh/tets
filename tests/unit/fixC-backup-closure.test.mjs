@@ -617,3 +617,90 @@ test('P0-05：批量导入正常提交后对象真的落库，且暂存区被清
   const journalPath = [...files.map.keys()].find((path) => path.endsWith('.journal.json'))
   assert.equal(JSON.parse(textOf(files.map.get(journalPath))).state, 'committed')
 })
+
+// ───────────────────────────────────────────────────────── 设备验收偏差 2：恢复点会话数口径 / 导出不留孤儿
+
+const portableForBackupTests = await loadTsModule('apps/mobile/src/presentation/data-protection/portableArchive.ts')
+
+const backupDirFiles = (files) => [...files.map.keys()].filter((path) => path.startsWith('backups')).sort()
+const setIdsOnDisk = (files) =>
+  [...new Set([...files.map.keys()].filter((p) => /\/b-\d+\.manifest\.json$/.test(p)).map((p) => /(b-\d+)\.manifest\.json$/.exec(p)[1]))].sort()
+
+test('P1-COUNT：自动备份路径（1 会话 + 4 个内部文档、不写计数索引）的恢复点也报 1 个会话，不是 5', async () => {
+  const workspace = workspaceOf()
+  await workspace.store.saveSession(sessionOf('s-1'))
+  // 与 productionAssembly.buildScheduledBackupInput 同形：会话文档 + meta / drafts / settings / memories 四个内部文档。
+  const created = await workspace.wiring.adapter.createBackupSet({
+    documents: [
+      { id: 's-1', body: JSON.stringify(sessionOf('s-1')) },
+      { id: '__jl_snapshot_meta', body: '{}' },
+      { id: '__jl_drafts', body: '{"drafts":[]}' },
+      { id: '__jl_settings', body: '{"settings":{}}' },
+      { id: '__jl_memories', body: '{"memories":[]}' },
+    ],
+  })
+  assert.equal(created.ok, true, created.ok ? '' : created.detail)
+
+  const listed = await workspace.wiring.adapter.listBackupSets()
+  assert.equal(listed.sets.find((set) => set.id === created.id).documents, 5, '前置：清单条目数确实是 5（旧口径会把它当会话数）')
+
+  const row = (await workspace.wiring.catalog.list()).find((item) => item.id === created.id)
+  assert.equal(row.sessions, 1, '真实会话数 = 1（内部文档不算会话）')
+  assert.equal(row.valid, true)
+})
+
+test('P1-COUNT：计数索引丢了（索引写失败 / 被清）也按文档 id 剔除内部文档，真实会话数不变', async () => {
+  const workspace = workspaceOf()
+  await workspace.store.saveSession(sessionOf('s-1'))
+  await workspace.store.saveSession(sessionOf('s-2'))
+  const row = await restorePointOf(workspace.wiring)
+  assert.equal(row.sessions, 2, '前置：有索引时就是 2')
+  for (const path of [...workspace.files.map.keys()]) {
+    if (path.startsWith('backups.index/')) workspace.files.map.delete(path)
+  }
+  assert.ok(![...workspace.files.map.keys()].some((p) => p.startsWith('backups.index/')), '前置：索引确实没了')
+  const again = (await workspace.wiring.catalog.list()).find((item) => item.id === row.id)
+  assert.equal(again.sessions, 2, '没有索引时仍是 2（旧口径会报 条目数 = 2 + 内部文档）')
+})
+
+test('P1-EXPORT：导出 N 次不往备份目录写任何东西：文件集合与导出前逐项相同，且每个备份集都有清单', async () => {
+  const workspace = workspaceOf()
+  await workspace.store.saveSession(sessionOf('s-1'))
+  await restorePointOf(workspace.wiring)
+  const before = backupDirFiles(workspace.files)
+  const idsBefore = setIdsOnDisk(workspace.files)
+  assert.ok(before.length > 0 && idsBefore.length === 1, '前置：备份目录里有且只有一个备份集')
+
+  let delivered = 0
+  const ports = {
+    history: {
+      export: async () => ({
+        entries: [{ path: 'manifest.json', bytes: utf8('{}') }],
+        stats: { sessions: 1, messages: 2, attachments: 0, originals: 0 },
+        warnings: [],
+      }),
+    },
+    crypto: cryptoPort,
+    pack: async (entries) => entries[0].bytes,
+    unpack: async () => [],
+    sha256: async (bytes) => sha256Hex(bytes),
+    newSalt: () => new Uint8Array(16).fill(3),
+    existing: async () => ({ sessionIds: [], attachments: [] }),
+    now: () => 1_700_000_000_000,
+    deliver: async (bytes, fileName) => {
+      delivered += 1
+      // 生产：写应用缓存 + 系统分享面板；这里只写缓存，且**不在** backups 下。
+      await workspace.files.writeBytes(`cache/${fileName}`, bytes)
+      return { ok: true, uri: `file:///cache/${fileName}` }
+    },
+  }
+  for (let round = 1; round <= 3; round += 1) {
+    const result = await portableForBackupTests.exportPortableArchive({ ports, passphrase: 'abcd1234' })
+    assert.equal(result.ok, true, result.ok ? '' : result.failure.title)
+    assert.deepEqual(backupDirFiles(workspace.files), before, `第 ${round} 次导出后备份目录必须原样不变`)
+  }
+  assert.equal(delivered, 3)
+  assert.deepEqual(setIdsOnDisk(workspace.files), idsBefore)
+  const listed = await workspace.wiring.adapter.listBackupSets()
+  assert.deepEqual(listed.sets.map((set) => set.id).sort(), idsBefore, '磁盘上的备份集 = 适配器列出的备份集')
+})

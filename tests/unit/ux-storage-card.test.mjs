@@ -474,3 +474,60 @@ test('WIRED | assembleFullMobileEnvironment 暴露 ports.storageSummary；启动
   assert.equal(summary.dedupeSavedBytes, 0)
   assert.deepEqual(await port.clearTempCache().then((r) => typeof r.freedBytes), 'number')
 })
+
+// ═════════════════════════ 孤儿备份归档（设备验收偏差 2）
+//
+// 「孤儿」= `backups/**` 下有 `b-<ms>.zip` / `b-<ms>.attachments.zip`，同目录却没有 `b-<ms>.manifest.json`
+// （清单最后提交：没有清单就永远不会成为恢复点）。回收条件：无清单 + 超过宽限期没动过。
+// 「不在计数索引（backups.index）里」**不是**孤儿：清单在、归档在的备份集是有效恢复点，只是显示计数缺一行。
+
+test('ORPHAN-RECLAIM | 无清单且超宽限期的归档被回收；有清单的备份集（含不在计数索引里的）一个字节都不动', async () => {
+  const h = await setup()
+  const stale = T0 - 60 * MIN
+  const older = await h.makeBackup(T0 - 2 * 24 * 60 * MIN, 100)
+  const latest = await h.makeBackup(T0 - 24 * 60 * MIN, 120)
+  // 计数索引里只有 older：latest 是「有清单但不在索引」的有效备份集（设备上 b-…538204 的形态）
+  h.port.put('backups.index/k.json', utf8(JSON.stringify({ schema: 1, scopeId: 'x', sets: { [older]: { sessions: 1 } } })))
+  // 孤儿：只有归档没有清单（平铺目录与账号分区目录各一份），都超过宽限期
+  h.port.put('backups/b-111.zip', blob(310, 1))
+  h.port.put('backups/b-111.attachments.zip', blob(90, 2))
+  h.port.put(`backups/${SCOPE}/b-222.zip`, blob(410, 3))
+  for (const path of ['backups/b-111.zip', 'backups/b-111.attachments.zip', `backups/${SCOPE}/b-222.zip`]) {
+    h.port.mtimes.set(path, stale)
+  }
+  // 刚写的（一分钟前）：可能正是正在提交的那一份，清单还没落地 ⇒ 不能碰
+  h.port.put('backups/b-333.zip', blob(77, 4))
+  h.port.mtimes.set('backups/b-333.zip', T0 - MIN)
+  // 清单损坏（被适配器拒绝）但清单文件在：不是孤儿，原样保留给人排查
+  h.port.put('backups/b-444.zip', blob(66, 5))
+  h.port.put('backups/b-444.manifest.json', utf8('not json'))
+  for (const path of ['backups/b-444.zip', 'backups/b-444.manifest.json']) h.port.mtimes.set(path, stale)
+  const validBefore = [...backupPaths(older), ...backupPaths(latest)].map((p) => [p, h.port.files.get(p)])
+
+  const result = await h.makePort().clearTempCache()
+
+  assert.equal(result.freedBytes, 310 + 90 + 410, 'freedBytes = 三个孤儿归档的实际字节，不多不少')
+  for (const path of ['backups/b-111.zip', 'backups/b-111.attachments.zip', `backups/${SCOPE}/b-222.zip`]) {
+    assert.ok(!h.port.files.has(path), `孤儿归档应回收 ${path}`)
+  }
+  for (const path of ['backups/b-333.zip', 'backups/b-444.zip', 'backups/b-444.manifest.json', 'backups.index/k.json']) {
+    assert.ok(h.port.files.has(path), `不该动 ${path}（宽限期内 / 清单文件在 / 计数索引）`)
+  }
+  for (const [path, bytes] of validBefore) {
+    assert.deepEqual(h.port.files.get(path), bytes, `索引内外的有效备份集都原样保留 ${path}`)
+  }
+  const listed = await h.adapter.listBackupSets()
+  assert.deepEqual(listed.sets.map((set) => set.id).sort(), [older, latest].sort(), '最新有效恢复点仍可列出')
+  assert.deepEqual(await h.makePort().clearTempCache(), { freedBytes: 0 }, '幂等：再清一次没有新东西')
+})
+
+test('ORPHAN-RECLAIM | 没有 stat 能力（拿不到 mtime）时孤儿归档一律按「可能在用」保留', async () => {
+  const h = await setup()
+  await h.makeBackup(T0 - 24 * 60 * MIN, 100)
+  h.port.put('backups/b-555.zip', blob(50, 1))
+  h.port.mtimes.set('backups/b-555.zip', T0 - 60 * MIN)
+  const noStat = { ...h.port, stat: undefined }
+  const result = await h.makePort({ durableFiles: noStat }).clearTempCache()
+  assert.equal(result.freedBytes, 0)
+  assert.ok(h.port.files.has('backups/b-555.zip'))
+})

@@ -30,7 +30,12 @@ import {
 } from '../../src/presentation/data-protection/protectionRuntime.js'
 import type { DataVolumeReading } from '../../src/presentation/data-protection/protectionRuntime.js'
 import { runBackupWithFeedback, spaceInputOf } from '../../src/presentation/data-protection/backupFeedback.js'
-import { buildDiagnosticsReport, KEY_SLOT_PROBING_TEXT } from '../../src/presentation/data-protection/diagnosticsReport.js'
+import {
+  buildDiagnosticsReport,
+  diagnosticsCardRows,
+  diagnosticsPointLine,
+  KEY_SLOT_PROBING_TEXT,
+} from '../../src/presentation/data-protection/diagnosticsReport.js'
 import type { EncryptionState } from '../../src/presentation/data-protection/protectionStatusCard.js'
 import { buildUserProtectionCard } from '../../src/presentation/data-protection/protectionStatusCard.js'
 import type { StorageReading } from '../../src/presentation/data-protection/storageCardView.js'
@@ -444,17 +449,10 @@ export default function DataProtectionRoute(): ReactNode {
 
   const onCopyDiagnostics = useCallback(() => {
     const report = buildDiagnosticsReport(Date.now(), {
-      cardRows: bundle.card.rows.map((row) => ({
-        label: t(row.labelKey),
-        value: row.valueText ?? (typeof row.valueMs === 'number' ? String(row.valueMs) : row.valueKey ?? '—'),
-        detail: row.detailText,
-      })),
+      cardRows: diagnosticsCardRows(bundle.card.rows, t),
       keySlot,
       space: bundle.space,
-      points: bundle.points.items.map(
-        (item) =>
-          `#${String(item.generation)} ${item.operationText} sessions=${String(item.sessions)} objects=${String(item.objects)} valid=${String(item.valid)}`,
-      ),
+      points: bundle.points.items.map((item) => diagnosticsPointLine(item)),
       storage:
         storageReading.phase === 'ready'
           ? [`used=${String(storageReading.summary.usedBytes)}`, `dedupeSaved=${String(storageReading.summary.dedupeSavedBytes)}`]

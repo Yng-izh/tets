@@ -332,6 +332,12 @@ export type BackupSetSummary = {
   /** 这份备份是不是密文（明文老备份为 false）。UI 据此显示「未加密」，不静默混同。 */
   readonly encrypted: boolean
   readonly documents: number
+  /**
+   * 清单里每个文档对象的 id（与 documents 条数一致）。
+   * 为什么要带出来：上层会往同一份备份里写自己的内部文档（meta / 草稿 / 设置 …），
+   * 只有 id 才能把「会话」和「内部文档」分开数；只给条数就会把 1 个会话报成 5 个。
+   */
+  readonly documentIds?: readonly string[]
   readonly attachments: number
   readonly bytes: number
   /**
@@ -1167,6 +1173,7 @@ export const createPrivateDirBackupAdapter = (deps: BackupAdapterDeps): PrivateD
         manifestPath: path,
         encrypted: manifest.encrypted,
         documents: manifest.counts.documents,
+        documentIds: manifest.documents.map((doc) => doc.id),
         attachments: manifest.counts.attachments,
         bytes,
         complete: problems.length === 0,

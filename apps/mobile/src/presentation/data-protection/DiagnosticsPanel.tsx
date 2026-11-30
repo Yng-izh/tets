@@ -13,8 +13,9 @@ import { AppText, Button, itemTestId, pickTokens, useTokens, testId } from '@jin
 
 import { formatByteSize } from '../../../../../src/utils/formatBytes.js'
 import type { BackupSpaceView, OperationSpaceView } from './backupSpace.js'
+import { cardRowDetailText, cardRowValueText, formatDiagnosticsTimestamp } from './diagnosticsReport.js'
 import { isOperationSpaceView } from './backupSpace.js'
-import type { ProtectionCardRow, ProtectionCardView } from './protectionStatusCard.js'
+import type { ProtectionCardView } from './protectionStatusCard.js'
 import type { RecoveryPointListView } from './recoveryPointsView.js'
 import type { RestoreResultView, RestoreStepView } from './restoreFlow.js'
 import { COPY } from './userMessages.js'
@@ -111,20 +112,7 @@ const spaceBudgetLines = (space: BackupSpaceView): readonly { id: string; text: 
   }))
 }
 
-/** 毫秒时间戳 → 设备本地时区 `YYYY-MM-DD HH:mm`；缺失 / 非法给 `—`。 */
-const formatTimestamp = (ms: number | null): string => {
-  if (ms === null || !Number.isFinite(ms) || ms < 0) {
-    return '—'
-  }
-  const date = new Date(ms)
-  if (Number.isNaN(date.getTime())) {
-    return '—'
-  }
-  const pad = (value: number): string => String(value).padStart(2, '0')
-  return `${String(date.getFullYear())}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(
-    date.getMinutes(),
-  )}`
-}
+const formatTimestamp = formatDiagnosticsTimestamp
 
 const fillResultText = (text: string, view: RestoreResultView): string =>
   text
@@ -132,32 +120,6 @@ const fillResultText = (text: string, view: RestoreResultView): string =>
     .replace(/\{files\}/g, String(view.files ?? 0))
     .replace(/\{missing\}/g, String(view.missing ?? 0))
     .replace(/\{reason\}/g, view.detailText ?? '')
-
-const fillPlaceholders = (text: string, params: Readonly<Record<string, string>> | null | undefined): string => {
-  if (params === null || params === undefined) {
-    return text
-  }
-  return Object.entries(params).reduce((acc, [name, value]) => acc.split(`{${name}}`).join(value), text)
-}
-
-const rowValueText = (row: ProtectionCardRow, t: (key: string) => string): string => {
-  if (row.valueText !== null) {
-    return row.valueText
-  }
-  if (typeof row.valueMs === 'number') {
-    return formatTimestamp(row.valueMs)
-  }
-  return row.valueKey === null ? '—' : fillPlaceholders(t(row.valueKey), row.params)
-}
-
-const rowDetailText = (row: ProtectionCardRow, t: (key: string) => string): string | null => {
-  if (row.detailText !== null) {
-    return row.detailText
-  }
-  return row.detailKey === null || row.detailKey === undefined
-    ? null
-    : fillPlaceholders(t(row.detailKey), row.params)
-}
 
 export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
   const { card, space, points, restore, t } = props
@@ -238,8 +200,8 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
       <View testID={testId('dataProtection', 'uxStatusRows')} style={[styles.section, section]}>
         <AppText variant="bodyStrong">{t('protection.card.title')}</AppText>
         {card.rows.map((row) => {
-          const value = rowValueText(row, t)
-          const detail = rowDetailText(row, t)
+          const value = cardRowValueText(row, t)
+          const detail = cardRowDetailText(row, t)
           return (
             <View key={row.id} style={styles.rowBlock}>
               <View style={styles.row}>

@@ -16,6 +16,9 @@
  *     · `rebuildable-cache` —— `cache/**`（可重建缓存目录）；
  *     · `temp-file`        —— `staging|objects|backups` 下的 `*.tmp` / `*.tmp-*`，且「超过宽限期没动过」
  *                              「不被任何 `file_objects.storage_path` 引用」才算无依赖（否则带 refs ⇒ 计划里保留）；
+ *     · `temp-file`（孤儿归档）—— `backups/**` 下 `b-<ms>.zip` / `b-<ms>.attachments.zip`，**同目录没有** `b-<ms>.manifest.json`
+ *                              （清单是最后一个提交的文件：没有清单 = 进程在提交前被杀 / 清单被撤回，这份归档永远不会成为恢复点），
+ *                              且同样要「超过宽限期没动过」才算孤儿（正在写的那一份清单还没落地，不能碰）；
  *     · `old-backup`       —— 已校验完整的备份集，经 `planRetention` 判超额，最新一份完整备份（最后有效恢复点）永远受保护。
  *   不列出、因此永不触碰：会话/消息（SQLite）、`objects/**` 里的原件、`restore-staging/**`（迁移/恢复 journal）、
  *   `backups.index/**`、不完整或被拒的备份集。
@@ -38,6 +41,8 @@ export const TEMP_SCAN_ROOTS = ['staging', 'objects', 'backups'] as const
 export const DEFAULT_TEMP_GRACE_MS = 10 * 60 * 1000
 
 const TEMP_NAME = /\.tmp(-[^/]*)?$/
+/** 备份集的归档文件名：主归档 `b-<ms>.zip` / 附件归档 `b-<ms>.attachments.zip`（清单 `b-<ms>.manifest.json` 最后提交）。 */
+const BACKUP_ARCHIVE_NAME = /^(b-\d+)(\.attachments)?\.zip$/
 
 export type StorageSummaryErrorKind = 'capability-blocked' | 'unreadable' | 'clear-failed'
 
@@ -249,14 +254,33 @@ export const createMobileStorageSummaryDeps = (input: StorageSummaryDepsInput): 
     return total
   }
 
-  const isRemovableTemp = (path: string): boolean =>
-    TEMP_NAME.test(baseName(path)) && TEMP_SCAN_ROOTS.some((root) => underRoot(path, root))
+  /**
+   * 孤儿归档：`backups/**` 下有 `b-<ms>[.attachments].zip`、同目录却没有对应 `b-<ms>.manifest.json`。
+   * 判定只看「清单文件在不在」（不看 listBackupSets：清单损坏被拒的备份集，清单文件仍在 ⇒ 不是孤儿，原样保留）。
+   * 返回的是**路径集合**，执行删除前再按同一集合复核一遍。
+   */
+  const findOrphanArchives = async (): Promise<ReadonlySet<string>> => {
+    const all = await listUnder('backups')
+    const present = new Set(all)
+    const orphans = new Set<string>()
+    for (const path of all) {
+      const match = BACKUP_ARCHIVE_NAME.exec(baseName(path))
+      if (match === null) continue
+      const dir = path.slice(0, path.length - baseName(path).length)
+      if (!present.has(`${dir}${match[1]}.manifest.json`)) orphans.add(path)
+    }
+    return orphans
+  }
+
+  const isRemovableTemp = (path: string, orphans: ReadonlySet<string> = new Set()): boolean =>
+    (TEMP_NAME.test(baseName(path)) && TEMP_SCAN_ROOTS.some((root) => underRoot(path, root))) || orphans.has(path)
   const isRemovableCache = (path: string): boolean => path.startsWith(`${REBUILDABLE_CACHE_DIR}/`)
 
   const clearOnce = async (): Promise<{ freedBytes: number }> => {
     const candidates: ReclaimCandidate[] = []
     const protectedStoragePaths = await referencedStoragePaths()
     const nowMs = input.now()
+    const orphanArchives = await findOrphanArchives()
 
     // a) 可重建缓存
     for (const path of await listUnder(REBUILDABLE_CACHE_DIR)) {
@@ -268,7 +292,7 @@ export const createMobileStorageSummaryDeps = (input: StorageSummaryDepsInput): 
     // b) 临时文件：无依赖才进「可清」，否则带 refs 让计划保留
     for (const root of TEMP_SCAN_ROOTS) {
       for (const path of await listUnder(root)) {
-        if (!isRemovableTemp(path)) continue
+        if (!isRemovableTemp(path, orphanArchives)) continue
         const found = await statFile(path)
         if (found === null) continue
         const stale = found.mtimeMs !== null && nowMs - found.mtimeMs >= graceMs
@@ -315,7 +339,7 @@ export const createMobileStorageSummaryDeps = (input: StorageSummaryDepsInput): 
         continue
       }
       const allowed =
-        (category === 'rebuildable-cache' && isRemovableCache(id)) || (category === 'temp-file' && isRemovableTemp(id))
+        (category === 'rebuildable-cache' && isRemovableCache(id)) || (category === 'temp-file' && isRemovableTemp(id, orphanArchives))
       if (!allowed) {
         failures.push(`${id}: 不在可清理范围内，已拒绝`)
         continue

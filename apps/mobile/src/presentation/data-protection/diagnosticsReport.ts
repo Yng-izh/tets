@@ -28,6 +28,86 @@ export interface DiagnosticsReportInput {
 
 const pad2 = (value: number): string => String(value).padStart(2, '0')
 
+/** 毫秒时间戳 → 设备本地时区 `YYYY-MM-DD HH:mm`；缺失 / 非法给 `—`。折叠区与诊断文本共用这一份。 */
+export const formatDiagnosticsTimestamp = (ms: number | null): string => {
+  if (ms === null || !Number.isFinite(ms) || ms < 0) {
+    return '—'
+  }
+  const date = new Date(ms)
+  if (Number.isNaN(date.getTime())) {
+    return '—'
+  }
+  return `${String(date.getFullYear())}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(
+    date.getMinutes(),
+  )}`
+}
+
+/** 文案里的 `{name}` 占位符：`t()` 不接参数，只能在渲染侧 / 拼装侧填。 */
+export const fillPlaceholders = (text: string, params: Readonly<Record<string, string>> | null | undefined): string => {
+  if (params === null || params === undefined) {
+    return text
+  }
+  return Object.entries(params).reduce((acc, [name, value]) => acc.split(`{${name}}`).join(value), text)
+}
+
+/** 保护状态卡一行的最小形状（`ProtectionCardRow` 的子集，避免本文件反向依赖卡片模块）。 */
+export interface DiagnosticsCardRowSource {
+  readonly labelKey: string
+  readonly valueKey: string | null
+  readonly params?: Readonly<Record<string, string>> | null
+  readonly valueText: string | null
+  readonly valueMs?: number | null
+  readonly detailText: string | null
+  readonly detailKey?: string | null
+}
+
+/** 一行的值：已格式化文本 → 时间戳 → i18n key（翻译并填占位符）；都没有给 `—`。永远不返回裸 key。 */
+export const cardRowValueText = (row: DiagnosticsCardRowSource, t: (key: string) => string): string => {
+  if (row.valueText !== null) {
+    return row.valueText
+  }
+  if (typeof row.valueMs === 'number') {
+    return formatDiagnosticsTimestamp(row.valueMs)
+  }
+  return row.valueKey === null ? '—' : fillPlaceholders(t(row.valueKey), row.params)
+}
+
+export const cardRowDetailText = (row: DiagnosticsCardRowSource, t: (key: string) => string): string | null => {
+  if (row.detailText !== null) {
+    return row.detailText
+  }
+  return row.detailKey === null || row.detailKey === undefined ? null : fillPlaceholders(t(row.detailKey), row.params)
+}
+
+/**
+ * 诊断文本里的「保护状态」行：人话 + 保留工程原值。
+ * 时间戳行追加「（原始值 <毫秒>）」，方便对照日志与磁盘上的 `b-<毫秒>` 文件名。
+ */
+export const diagnosticsCardRows = (
+  rows: readonly DiagnosticsCardRowSource[],
+  t: (key: string) => string,
+): DiagnosticsReportInput['cardRows'] =>
+  rows.map((row) => {
+    const value = cardRowValueText(row, t)
+    return {
+      label: t(row.labelKey),
+      value: typeof row.valueMs === 'number' && row.valueText === null ? `${value}（原始值 ${String(row.valueMs)}）` : value,
+      detail: cardRowDetailText(row, t),
+    }
+  })
+
+/** 诊断文本里的一行恢复点：代数 / 操作 / 时间（带原始毫秒）/ 真实会话数 / 对象数 / 是否有效。 */
+export const diagnosticsPointLine = (item: {
+  readonly generation: number
+  readonly operationText: string
+  readonly createdAtMs: number
+  readonly sessions: number
+  readonly objects: number
+  readonly valid: boolean
+}): string =>
+  `#${String(item.generation)} ${item.operationText} ${formatDiagnosticsTimestamp(item.createdAtMs)}（${String(item.createdAtMs)}） ` +
+  `sessions=${String(item.sessions)} objects=${String(item.objects)} valid=${String(item.valid)}`
+
 export const buildDiagnosticsReport = (generatedAtMs: number, input: DiagnosticsReportInput): string => {
   const at = new Date(generatedAtMs)
   const stamp = Number.isNaN(at.getTime())
