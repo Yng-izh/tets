@@ -7,3 +7,4 @@
  */
 export * from './privateDirBackupAdapter.js'
 export * from '../../../packages/infrastructure/src/backup/crypto.js'
+export * from '../../../packages/infrastructure/src/backup/key-store.js'

@@ -18,9 +18,14 @@
  *   2. **nonce 只来自 CSPRNG。** `crypto.getRandomValues(12 字节)`，一个 nonce 只配一把密钥用一次。
  *      禁止 `Math.random`（与 MONO-CORE-PURE 同类纪律：随机数来源必须密码学安全且不可预测，
  *      否则 GCM 的 nonce 复用会直接摧毁认证性 —— 两次加密的 keystream 相同，明文可被异或还原）。
- *   3. **不可用时 fail-closed。** Chrome 83 有 `crypto.subtle`，WebView 79 没有。
+ *   3. **不可用时 fail-closed，而且要先**证明**可用。** Chrome 83 有 `crypto.subtle`，WebView 79 没有。
  *      缺 `subtle` 就抛 {@link BackupCryptoError} `unavailable`，**绝不静默降级成明文** ——
  *      降级成明文等于把用户的会话正文裸存进私有目录，比不加密更糟：用户以为它是加密的。
+ *      但「`subtle` 这个属性存在」和「AES-GCM / PBKDF2 真能算出正确结果」是两件事：
+ *      iOS WKWebView、Android WebView、JSC/Hermes 的各种 polyfill 都出现过「有对象、无实现」
+ *      或「实现有缺陷」的坑。所以 {@link probeBackupCryptoCapability} 做一次**真实的**
+ *      encrypt→decrypt 往返自检（外加一个「篡改必须被拒」的认证性检查），
+ *      任一环不成立就整机判定不可用，所有加密入口一律抛 `unavailable`。
  *
  * KDF 参数版本登记（§4.5「记录算法与参数版本」）：
  *
@@ -30,8 +35,14 @@
  *   拿到该版本的口径与上下限，再按记录里的 `iterations` 派生。因此「调参」只改表里的默认值，
  *   历史备份仍然按它自己记下的迭代次数解开（这也是「旧密钥轮换 / 旧算法读取」的落地方式）。
  *
- * 本文件不碰 IO、不读时钟、不 import 任何平台库：宿主能力（WebCrypto）在**调用时**从
- * `globalThis.crypto` 取，取不到就 fail-closed。
+ * 容器头（落盘形态，见文件末尾）现在记 `containerVersion` / `keyVersion` / `kdfVersion` / `createdAt`
+ * 四项，解密时逐项校验：未知版本一律 `unsupported-version`，不猜、不夹、不回退默认值。
+ * v1 头（28 字节，无 `createdAt`）与 v2 头（36 字节）**都能读** —— 已经写出去的备份必须继续解不开
+ * 之外的唯一选择就是继续解开。
+ *
+ * 本文件不碰 IO、不 import 任何平台库：宿主能力（WebCrypto）在**调用时**从
+ * `globalThis.crypto` 取，取不到就 fail-closed。时钟由 {@link BackupCryptoOptions.now} 注入
+ * （缺省 `Date.now`，只用于容器头的 `createdAt`；注入是为了让单测的容器字节可复现）。
  */
 
 // ───────────────────────────────────────────────────────── 错误
@@ -142,6 +153,10 @@ export type BackupEncryptResult = {
   readonly keyVersion: number
   /** 本次所用的 KDF 参数（含版本）—— 原样写进 manifest 头。 */
   readonly kdf: BackupKdfParams
+  /** 落盘容器版本（写进容器头 byte 4，并进 AAD）。 */
+  readonly containerVersion: number
+  /** 容器头的创建时间（ms since epoch，进 AAD）。v1 口径不写它。 */
+  readonly createdAt?: number
 }
 
 /** `decrypt` 的入参：既能来自 {@link parseBackupCipherText}，也能由调用方手工拼。 */
@@ -151,6 +166,10 @@ export type BackupDecryptInput = {
   readonly algo: string
   readonly keyVersion: number
   readonly kdf: BackupKdfParams
+  /** 容器版本；缺省按 `createdAt` 是否存在推断（都没有 ⇒ 历史 v1 口径）。 */
+  readonly containerVersion?: number
+  /** v2 头里的创建时间；解密时校验（形状 + AAD 绑定）。 */
+  readonly createdAt?: number
 }
 
 /**
@@ -216,6 +235,248 @@ const randomBytes = (length: number): Uint8Array => {
  */
 const asBufferSource = (bytes: Uint8Array): BufferSource => bytes as unknown as BufferSource
 
+// ───────────────────────────────────────────────────────── 能力探测（真实自检，不是存在性）
+
+/**
+ * 能力缺失的具体原因。**分类上报**是刻意的：
+ * 用户看到的文案（「本机不支持加密备份」）之外，还要能区分「宿主太旧」「CSPRNG 缺失」
+ * 「只有半个 WebCrypto」这几种现场，否则真机上一律 `undefined is not a function` 查不出来。
+ */
+export type BackupCryptoCapabilityReason =
+  /** 宿主没有 `crypto.subtle`（WebView 79 / 旧 Android WebView / 无 polyfill 的 Hermes） */
+  | 'no-subtle'
+  /** 宿主没有 `crypto.getRandomValues`：连 nonce 都造不出来，谈不上加密 */
+  | 'no-getrandomvalues'
+  /** `subtle` 有但 AES-256-GCM 算不出来（importKey/encrypt/decrypt 抛错或长度不对） */
+  | 'aes-gcm-unavailable'
+  /** `subtle` 有但 PBKDF2-HMAC-SHA256 派生不出来 */
+  | 'pbkdf2-unavailable'
+  /** 自检跑完了但**结果不对**：往返不一致 / 密文等于明文 / 篡改没被拒 —— 实现有缺陷 */
+  | 'selftest-mismatch'
+
+export type BackupCryptoCapability = {
+  readonly available: boolean
+  readonly algorithm: typeof BACKUP_CIPHER_ALGO
+  readonly kdf: typeof BACKUP_KDF
+  /** 只在 `available:false` 时出现。 */
+  readonly reason?: BackupCryptoCapabilityReason
+  /** 人能读懂的一句话（进日志 / 诊断页；不含任何密钥材料）。 */
+  readonly detail?: string
+  /** 自检用的 PBKDF2 迭代次数（只证明「跑得动」，不是生产参数）。 */
+  readonly probeIterations?: number
+}
+
+/** 自检用的迭代次数：只验证 PBKDF2 路径可用，故意远低于生产默认值（600k）。 */
+const PROBE_ITERATIONS = 10_000
+/** 自检盐：固定值。自检产物用完即弃，不落盘、不进备份。 */
+const PROBE_SALT = Uint8Array.from({ length: 16 }, (_, index) => (index * 31 + 7) & 0xff)
+const PROBE_PLAINTEXT = new TextEncoder().encode('jingluo.backup.crypto.selftest.v1')
+/** GCM tag 字节数（128 bit = 16 字节），自检用来判断「密文里到底有没有 tag」。 */
+const PROBE_TAG_BYTES = GCM_TAG_BITS / 8
+
+const describeError = (error: unknown): string =>
+  error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+
+const bytesEqual = (a: Uint8Array, b: Uint8Array): boolean =>
+  a.length === b.length && a.every((value, index) => value === b[index])
+
+const unavailable = (
+  reason: BackupCryptoCapabilityReason,
+  detail: string,
+  probeIterations: number,
+): BackupCryptoCapability => ({
+  available: false,
+  algorithm: BACKUP_CIPHER_ALGO,
+  kdf: BACKUP_KDF,
+  reason,
+  detail,
+  probeIterations,
+})
+
+/**
+ * **真实**探测本机是否真的能做加密备份。返回 `{ available, algorithm, reason?, detail? }`。
+ *
+ * 为什么不能只看属性存在：`crypto.subtle` 存在但 `deriveKey` 抛 `NotSupportedError`
+ * 的壳是有的（部分 Android WebView 与 polyfill 组合）；`getRandomValues` 被降级成
+ * 确定性实现的也有（老 polyfill）。这些情况下「存在性检查」会全部通过，然后把用户的会话
+ * 正文用一把可预测的密钥加密 —— 比明文更危险。所以这里做四件事：
+ *
+ *   1. `globalThis.crypto.getRandomValues` 必须存在且**两次返回不同字节**（CSPRNG 真的在跑）；
+ *   2. PBKDF2-HMAC-SHA256 派生 AES-256 密钥必须成功（`pbkdf2-unavailable`）；
+ *   3. AES-256-GCM 用派生出的密钥做一次 encrypt→decrypt，明文必须逐字节还原
+ *      （`aes-gcm-unavailable` / `selftest-mismatch`），且密文不等于明文、长度含 tag；
+ *   4. 改 1 个 bit 之后必须解密**失败** —— 认证性（AEAD 的 A）真的生效。
+ *
+ * 全过才 `available:true`。任何一步不成立都整机判定不可用：调用方（`encrypt` / `decrypt`）
+ * 会一律抛 `BackupCryptoError('unavailable')`，**不降级、不静默明文**。
+ *
+ * 结果默认缓存（见 {@link refreshBackupCryptoCapability}）：自检要跑一次 PBKDF2，
+ * 不能放在每次加密里。启动时想重探（例如用户开了某个 polyfill、或壳版本变了）就调 refresh。
+ */
+export const probeBackupCryptoCapability = async (
+  options: { readonly iterations?: number } = {},
+): Promise<BackupCryptoCapability> => {
+  const iterations = options.iterations ?? PROBE_ITERATIONS
+  const host = (globalThis as { crypto?: Partial<Crypto> }).crypto
+  if (host === undefined || typeof host.getRandomValues !== 'function') {
+    return unavailable(
+      'no-getrandomvalues',
+      '宿主没有 crypto.getRandomValues：无法生成 nonce / 盐，加密备份不可用（拒绝降级为明文）',
+      iterations,
+    )
+  }
+  const subtle = host.subtle
+  if (
+    subtle === undefined ||
+    typeof subtle.importKey !== 'function' ||
+    typeof subtle.deriveKey !== 'function' ||
+    typeof subtle.encrypt !== 'function' ||
+    typeof subtle.decrypt !== 'function'
+  ) {
+    return unavailable(
+      'no-subtle',
+      '宿主没有 WebCrypto subtle（WebView 79 及更旧的壳）：加密备份在此设备上不可用（拒绝降级为明文）',
+      iterations,
+    )
+  }
+
+  // ① CSPRNG：两次取样必须不同（防「确定性 getRandomValues」的 polyfill）。
+  let nonce: Uint8Array
+  let nonceAgain: Uint8Array
+  try {
+    nonce = randomBytes(BACKUP_NONCE_BYTES)
+    nonceAgain = randomBytes(BACKUP_NONCE_BYTES)
+  } catch (error) {
+    return unavailable('no-getrandomvalues', `crypto.getRandomValues 抛错：${describeError(error)}`, iterations)
+  }
+  if (bytesEqual(nonce, nonceAgain)) {
+    return unavailable(
+      'selftest-mismatch',
+      'crypto.getRandomValues 连续两次返回相同字节：宿主 CSPRNG 不可信（nonce 复用会摧毁 GCM 认证性）',
+      iterations,
+    )
+  }
+
+  // ② PBKDF2：真的派生一把 AES-256 密钥（不是 typeof 检查）。
+  const aad = new TextEncoder().encode('jingluo.backup.crypto.selftest.aad')
+  const gcm = (iv: Uint8Array): AesGcmParams => ({
+    name: 'AES-GCM',
+    iv: asBufferSource(iv),
+    additionalData: asBufferSource(aad),
+    tagLength: GCM_TAG_BITS,
+  })
+  let key: CryptoKey
+  try {
+    const material = new TextEncoder().encode('selftest-passphrase')
+    const baseKey = await subtle.importKey('raw', asBufferSource(material), 'PBKDF2', false, ['deriveKey'])
+    key = await subtle.deriveKey(
+      { name: 'PBKDF2', salt: asBufferSource(PROBE_SALT), iterations, hash: 'SHA-256' },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    )
+  } catch (error) {
+    return unavailable('pbkdf2-unavailable', `PBKDF2-HMAC-SHA256 自检失败：${describeError(error)}`, iterations)
+  }
+
+  // ③ AES-256-GCM 往返（真的算一遍）。
+  let sealed: Uint8Array
+  try {
+    sealed = new Uint8Array(await subtle.encrypt(gcm(nonce), key, asBufferSource(PROBE_PLAINTEXT)))
+  } catch (error) {
+    return unavailable('aes-gcm-unavailable', `AES-256-GCM 加密自检失败：${describeError(error)}`, iterations)
+  }
+  if (
+    sealed.length !== PROBE_PLAINTEXT.length + PROBE_TAG_BYTES ||
+    bytesEqual(sealed.subarray(0, PROBE_PLAINTEXT.length), PROBE_PLAINTEXT)
+  ) {
+    return unavailable(
+      'selftest-mismatch',
+      `AES-256-GCM 自检产出的密文形状不对（长度 ${sealed.length}，期望 ${PROBE_PLAINTEXT.length + PROBE_TAG_BYTES}）：` +
+        '不是「加密后带 tag 的密文」，拒绝把它当成加密结果',
+      iterations,
+    )
+  }
+  let opened: Uint8Array
+  try {
+    opened = new Uint8Array(await subtle.decrypt(gcm(nonce), key, asBufferSource(sealed)))
+  } catch (error) {
+    return unavailable('aes-gcm-unavailable', `AES-256-GCM 解密自检失败：${describeError(error)}`, iterations)
+  }
+  if (!bytesEqual(opened, PROBE_PLAINTEXT)) {
+    return unavailable(
+      'selftest-mismatch',
+      'AES-256-GCM 往返明文不一致：宿主的加解密实现有缺陷，拒绝用它保存用户数据',
+      iterations,
+    )
+  }
+
+  // ④ 认证性必须真的生效：篡改 1 个 bit ⇒ 必须解密失败。
+  const tampered = sealed.slice()
+  tampered[tampered.length - 1] ^= 0x01
+  let tamperRejected = false
+  try {
+    await subtle.decrypt(gcm(nonce), key, asBufferSource(tampered))
+  } catch {
+    tamperRejected = true
+  }
+  if (!tamperRejected) {
+    return unavailable(
+      'selftest-mismatch',
+      'AES-256-GCM 没有拒绝被篡改的密文：宿主缺认证性（等价于无认证加密），拒绝使用',
+      iterations,
+    )
+  }
+
+  return {
+    available: true,
+    algorithm: BACKUP_CIPHER_ALGO,
+    kdf: BACKUP_KDF,
+    probeIterations: iterations,
+  }
+}
+
+/** 自检结果的进程内缓存（`null` = 还没探过）。 */
+let cachedCapability: BackupCryptoCapability | null = null
+
+/** 读缓存（诊断页/装配层想在启动时同步看一眼；没探过返回 `null`，**不**临时造一个乐观值）。 */
+export const readCachedBackupCryptoCapability = (): BackupCryptoCapability | null => cachedCapability
+
+/**
+ * **重新探测并覆盖缓存**。启动时（装配完成后、第一次加密前）应调它：
+ * 壳升级 / polyfill 注入 / 权限变化之后，上一次的结论不一定还成立。
+ */
+export const refreshBackupCryptoCapability = async (
+  options: { readonly iterations?: number } = {},
+): Promise<BackupCryptoCapability> => {
+  cachedCapability = await probeBackupCryptoCapability(options)
+  return cachedCapability
+}
+
+/** 清空缓存（下一次加密入口会重新自检）。等价于「忘了之前的结论」。 */
+export const resetBackupCryptoCapabilityCache = (): void => {
+  cachedCapability = null
+}
+
+/**
+ * 所有加密入口的统一门：缓存为空就自检，`available:false` 就抛 `unavailable`。
+ *
+ * 注意这里**不会**因为「自检失败」去做任何补救（不换算法、不换参数、不退回明文）——
+ * 自检失败说明这台机器上「加密」这件事本身不可信，唯一正确的动作是失败关闭并让 UI 告诉用户。
+ */
+const requireCapability = async (): Promise<BackupCryptoCapability> => {
+  const probe = cachedCapability ?? (await refreshBackupCryptoCapability())
+  if (!probe.available) {
+    throw new BackupCryptoError(
+      'unavailable',
+      `本机不支持加密备份（${probe.reason ?? 'selftest-mismatch'}）：${probe.detail ?? '自检未通过'}；` +
+        '拒绝降级为明文，也拒绝用不可信的 WebCrypto 结果',
+    )
+  }
+  return probe
+}
+
 // ───────────────────────────────────────────────────────── 入参校验
 
 const invalid = (detail: string): never => {
@@ -234,6 +495,13 @@ const assertKeyRef = (keyRef: BackupKeyRef): BackupKeyRef => {
   }
   if (!(keyRef.salt instanceof Uint8Array) || keyRef.salt.length < 8) {
     return invalid('keyRef.salt 必须是至少 8 字节的 Uint8Array（PBKDF2 盐不可复用、不可为空）')
+  }
+  if (keyRef.kdfVersion !== undefined) {
+    // 密钥引用自己声明了 KDF 版本就必须在登记表里：**不猜**、不回退默认版本。
+    if (!Number.isSafeInteger(keyRef.kdfVersion) || keyRef.kdfVersion < 0) {
+      return invalid(`keyRef.kdfVersion 必须是非负安全整数：${String(keyRef.kdfVersion)}`)
+    }
+    resolveBackupKdfParams(keyRef.kdfVersion)
   }
   return keyRef
 }
@@ -261,13 +529,29 @@ const assertNonce = (nonce: Uint8Array): Uint8Array => {
 }
 
 /**
- * AAD：把「算法 + 密钥版本 + KDF 版本」绑进 GCM 的附加认证数据。
+ * AAD：把「算法 + 密钥版本 + KDF 版本（v2 起再加容器版本与 createdAt）」绑进 GCM 的附加认证数据。
  *
- * 作用：把 A 代备份的密文搬到 B 代、或把旧密钥版本的文件挂到新版本名下，都会在认证处失败。
- * AAD 必须能在解密时**原样重建**，所以这里只放双方都有的公开字段，不放 salt / 时间戳。
+ * 作用：把 A 代备份的密文搬到 B 代、把旧密钥版本的文件挂到新版本名下、给容器头换个创建时间，
+ * 都会在认证处失败。AAD 必须能在解密时**原样重建**，所以只放双方都有的公开字段，不放 salt。
+ *
+ * **v1 的 AAD 字符串永不改**（`'aes-256-gcm|kv=<n>|kdf=<n>'`）：已经写出去的备份是按它认证的，
+ * 改一个字老备份就永久打不开。v2 加了 `cv=` 与 `created=`，与 v1 无法互相伪装。
  */
-const aadOf = (kdfVersion: number, keyVersion: number): Uint8Array =>
-  new TextEncoder().encode(`${BACKUP_CIPHER_ALGO}|kv=${keyVersion}|kdf=${kdfVersion}`)
+const aadOf = (input: {
+  readonly containerVersion: number
+  readonly kdfVersion: number
+  readonly keyVersion: number
+  readonly createdAt?: number
+}): Uint8Array => {
+  const kv = `kv=${input.keyVersion}`
+  const kdf = `kdf=${input.kdfVersion}`
+  if (input.containerVersion < 2) {
+    return new TextEncoder().encode(`${BACKUP_CIPHER_ALGO}|${kv}|${kdf}`)
+  }
+  return new TextEncoder().encode(
+    `${BACKUP_CIPHER_ALGO}|cv=${input.containerVersion}|${kv}|${kdf}|created=${String(input.createdAt)}`,
+  )
+}
 
 // ───────────────────────────────────────────────────────── 端口实现
 
@@ -279,6 +563,34 @@ export type BackupCryptoOptions = {
    * 生产装配不要传这个字段 —— 它存在只是为了单测能在几十毫秒内跑完 PBKDF2。
    */
   readonly iterations?: number
+  /**
+   * 容器头的 `createdAt` 时钟。缺省 `Date.now`。生产不要传；单测注入固定值才能钉住容器字节。
+   * 本文件不自己读时钟的理由没变：时间只作为**容器头的元数据**，不参与密钥派生。
+   */
+  readonly now?: () => number
+  /**
+   * 写入用容器版本，缺省 {@link BACKUP_CIPHER_CONTAINER_VERSION}（2）。
+   * **只给向后兼容用例用**：传 1 会写 v1 头（无 createdAt、AAD 用 v1 口径），
+   * 生产装配不要传 —— 新备份必须带 createdAt，否则「容器头逐项校验」这一项就落了空。
+   */
+  readonly containerVersion?: 1 | 2
+}
+
+/** 容器头里的 createdAt 必须是「能当时间用的安全整数」（不猜、不截断、不用 NaN 顶上）。 */
+const assertCreatedAt = (createdAt: unknown): number => {
+  const max = 8.64e15
+  if (typeof createdAt !== 'number' || !Number.isSafeInteger(createdAt) || createdAt < 0 || createdAt > max) {
+    throw new BackupCryptoError('invalid-input', `容器头 createdAt 不是合法时间戳：${String(createdAt)}`)
+  }
+  return createdAt
+}
+
+/** 只认登记过写入口径的容器版本；未登记的直接抛（不按「最新的那个」猜）。 */
+const assertContainerVersion = (version: unknown): number => {
+  if (version === 1 || version === 2) {
+    return version
+  }
+  throw new BackupCryptoError('unsupported-version', `未登记的容器版本：${String(version)}（不猜口径）`)
 }
 
 /**
@@ -292,6 +604,8 @@ export const createBackupCrypto = (options: BackupCryptoOptions = {}): BackupCry
   const registered = resolveBackupKdfParams(kdfVersion)
   const iterations = assertIterations(options.iterations ?? registered.iterations, registered)
   const kdf: BackupKdfParams = Object.freeze({ kdf: BACKUP_KDF, iterations, version: kdfVersion })
+  const containerVersion = assertContainerVersion(options.containerVersion ?? BACKUP_CIPHER_CONTAINER_VERSION)
+  const now = options.now ?? (() => Date.now())
 
   const deriveAesKey = async (
     subtle: SubtleCrypto,
@@ -319,7 +633,10 @@ export const createBackupCrypto = (options: BackupCryptoOptions = {}): BackupCry
       return invalid('plainBytes 必须是 Uint8Array')
     }
     const key = assertKeyRef(keyRef)
+    // 先做廉价的存在性检查（宿主连 subtle 都没有时立刻失败），再做真实自检（缓存）。
     const subtle = requireSubtle()
+    await requireCapability()
+    const createdAt = containerVersion >= 2 ? assertCreatedAt(now()) : undefined
     // 每次加密一个新 nonce：**唯一的随机性来源**，不缓存、不计数器、不可预测。
     const nonce = randomBytes(BACKUP_NONCE_BYTES)
     const aes = await deriveAesKey(subtle, key, kdf, 'encrypt')
@@ -328,14 +645,16 @@ export const createBackupCrypto = (options: BackupCryptoOptions = {}): BackupCry
         {
           name: 'AES-GCM',
           iv: asBufferSource(nonce),
-          additionalData: asBufferSource(aadOf(kdf.version, key.keyVersion)),
+          additionalData: asBufferSource(
+            aadOf({ containerVersion, kdfVersion: kdf.version, keyVersion: key.keyVersion, createdAt }),
+          ),
           tagLength: GCM_TAG_BITS,
         },
         aes,
         asBufferSource(plainBytes),
       ),
     )
-    return { cipherBytes, nonce, algo: BACKUP_CIPHER_ALGO, keyVersion: key.keyVersion, kdf }
+    return { cipherBytes, nonce, algo: BACKUP_CIPHER_ALGO, keyVersion: key.keyVersion, kdf, containerVersion, createdAt }
   }
 
   const decrypt = async (cipher: BackupDecryptInput, keyRef: BackupKeyRef): Promise<Uint8Array> => {
@@ -346,6 +665,9 @@ export const createBackupCrypto = (options: BackupCryptoOptions = {}): BackupCry
       throw new BackupCryptoError('unsupported-version', `不支持的加密算法 ${String(cipher.algo)}`)
     }
     const key = assertKeyRef(keyRef)
+    if (!Number.isSafeInteger(cipher.keyVersion) || cipher.keyVersion < 0) {
+      return invalid(`密文头 keyVersion 不合法：${String(cipher.keyVersion)}`)
+    }
     if (cipher.keyVersion !== key.keyVersion) {
       // 错密钥版本与错口令共用同一类错误与文案：不做密钥预言机。
       throw new BackupCryptoError('auth-failed', '解密失败：密钥版本不符或口令错误')
@@ -354,19 +676,37 @@ export const createBackupCrypto = (options: BackupCryptoOptions = {}): BackupCry
       return invalid('cipherBytes 必须是非空 Uint8Array')
     }
     const nonce = assertNonce(cipher.nonce)
+    // 容器版本：显式给了就按它校验；没给就按「有没有 createdAt」推断（都没有 ⇒ 历史 v1 口径）。
+    const resolvedContainerVersion = assertContainerVersion(
+      cipher.containerVersion ?? (cipher.createdAt === undefined ? 1 : BACKUP_CIPHER_CONTAINER_VERSION),
+    )
+    // createdAt 只有在 v2 口径里才有意义；有就必须合法（它进 AAD，篡改会在认证处失败）。
+    const createdAt =
+      cipher.createdAt === undefined ? undefined : assertCreatedAt(cipher.createdAt)
+    if (resolvedContainerVersion >= 2 && createdAt === undefined) {
+      return invalid(`容器版本 ${resolvedContainerVersion} 必须带 createdAt（缺了就是头被削过）`)
+    }
     // 按**记录在密文头里的版本**选 KDF 参数；未知版本抛 unsupported-version（不猜、不夹）。
     const registered = resolveBackupKdfParams(cipher.kdf?.version ?? Number.NaN)
     const iterations = assertIterations(cipher.kdf.iterations, registered)
     const params: BackupKdfParams = { kdf: BACKUP_KDF, iterations, version: registered.version }
 
     const subtle = requireSubtle()
+    await requireCapability()
     const aes = await deriveAesKey(subtle, key, params, 'decrypt')
     try {
       const plain = await subtle.decrypt(
         {
           name: 'AES-GCM',
           iv: asBufferSource(nonce),
-          additionalData: asBufferSource(aadOf(params.version, key.keyVersion)),
+          additionalData: asBufferSource(
+            aadOf({
+              containerVersion: resolvedContainerVersion,
+              kdfVersion: params.version,
+              keyVersion: key.keyVersion,
+              createdAt,
+            }),
+          ),
           tagLength: GCM_TAG_BITS,
         },
         aes,
@@ -385,7 +725,10 @@ export const createBackupCrypto = (options: BackupCryptoOptions = {}): BackupCry
 // ───────────────────────────────────────────────────────── 密文容器（落盘形态）
 
 /**
- * 文件里存的不是「裸密文」，而是一个自描述容器：
+ * 文件里存的不是「裸密文」，而是一个自描述容器。**两代头都能读**：v1 是已经写出去的备份，
+ * 只能继续解开（改了它 = 历史备份永久打不开）；v2 起多记一个 `createdAt`，供「容器头逐项校验」。
+ *
+ * v1 头（28 字节，历久不变）：
  *
  * ```
  * 偏移  长度  内容
@@ -400,15 +743,33 @@ export const createBackupCrypto = (options: BackupCryptoOptions = {}): BackupCry
  * 28    ..    AES-256-GCM 密文（末 16 字节是 tag）
  * ```
  *
+ * v2 头（36 字节，当前写入口径）：v1 的 16..28 之前插进一个 float64 的 `createdAt`
+ *
+ * ```
+ * 0  4  'JBK1'   4  1  容器版本=2   5  1  算法码   6  4  keyVersion
+ * 10 2  KDF 版本  12 4  迭代次数      16 8  createdAt（float64 BE，ms since epoch）
+ * 24 12 nonce     36 .. 密文（末 16 字节是 tag）
+ * ```
+ *
  * 为什么 nonce 要进容器：解密方拿到的只有文件字节，nonce 必须随之走；它被 GCM tag 覆盖
  * （tag 依赖 IV 派生的 J0），改 nonce 等于认证失败，所以不需要额外的完整性保护。
- * `algo` / `keyVersion` / `kdf.version` 进 AAD，因此「换算法码」「换版本号」同样过不了认证。
+ * `algo` / `keyVersion` / `kdf.version`（v2 起再加 `containerVersion` / `createdAt`）进 AAD，
+ * 因此「换算法码」「换版本号」「改创建时间」同样过不了认证。
+ *
+ * 解密侧对头的处理一律「逐项校验、未知即拒」：容器版本、算法码、keyVersion、KDF 版本、
+ * 迭代次数、createdAt 六项各自有独立判定，**没有一个走「取默认值」的兜底**。
  */
 const CONTAINER_MAGIC = [0x4a, 0x42, 0x4b, 0x31] as const // 'JBK1'
-export const BACKUP_CIPHER_CONTAINER_VERSION = 1
+/** 当前写入口径。读到 1 仍然能解（历史备份），读到 3+ 一律 unsupported-version。 */
+export const BACKUP_CIPHER_CONTAINER_VERSION = 2
 const ALGO_CODE: Readonly<Record<string, number>> = Object.freeze({ [BACKUP_CIPHER_ALGO]: 1 })
 const ALGO_BY_CODE: Readonly<Record<number, string>> = Object.freeze({ 1: BACKUP_CIPHER_ALGO })
-const CONTAINER_HEADER_BYTES = 28
+/** 各代容器的头长与 nonce 偏移：只登记已实现的版本，没登记的版本不猜布局。 */
+const CONTAINER_LAYOUT: Readonly<Record<number, { readonly headerBytes: number; readonly nonceOffset: number }>> =
+  Object.freeze({
+    1: Object.freeze({ headerBytes: 28, nonceOffset: 16 }),
+    2: Object.freeze({ headerBytes: 36, nonceOffset: 24 }),
+  })
 /** GCM tag 16 字节：短于这个长度的「密文」必然是被截断的。 */
 const GCM_TAG_BYTES = 16
 
@@ -418,23 +779,36 @@ export const isBackupCipherContainer = (bytes: Uint8Array): boolean =>
   bytes.length >= CONTAINER_MAGIC.length &&
   CONTAINER_MAGIC.every((code, index) => bytes[index] === code)
 
-/** `encrypt` 的产出 → 落盘字节。 */
+/**
+ * `encrypt` 的产出 → 落盘字节。
+ *
+ * 容器版本取自产出本身（`encrypt` 知道自己是按哪一代口径算的 AAD）；手工拼出来的产出没有
+ * `createdAt` ⇒ 按 v1 头写（与 v1 的 AAD 一致），这是给向后兼容用例留的口子，不是生产路径。
+ */
 export const serializeBackupCipherText = (cipher: BackupEncryptResult): Uint8Array => {
   const algoCode = ALGO_CODE[cipher.algo]
   if (algoCode === undefined) {
     throw new BackupCryptoError('unsupported-version', `未知算法 ${String(cipher.algo)}，无法写容器头`)
   }
+  const containerVersion = assertContainerVersion(
+    cipher.containerVersion ?? (cipher.createdAt === undefined ? 1 : BACKUP_CIPHER_CONTAINER_VERSION),
+  )
+  const layout = CONTAINER_LAYOUT[containerVersion]
+  const createdAt = containerVersion >= 2 ? assertCreatedAt(cipher.createdAt) : undefined
   const nonce = assertNonce(cipher.nonce)
-  const out = new Uint8Array(CONTAINER_HEADER_BYTES + cipher.cipherBytes.length)
+  const out = new Uint8Array(layout.headerBytes + cipher.cipherBytes.length)
   out.set(CONTAINER_MAGIC, 0)
   const view = new DataView(out.buffer)
-  view.setUint8(4, BACKUP_CIPHER_CONTAINER_VERSION)
+  view.setUint8(4, containerVersion)
   view.setUint8(5, algoCode)
   view.setUint32(6, cipher.keyVersion)
   view.setUint16(10, cipher.kdf.version)
   view.setUint32(12, cipher.kdf.iterations)
-  out.set(nonce, 16)
-  out.set(cipher.cipherBytes, CONTAINER_HEADER_BYTES)
+  if (createdAt !== undefined) {
+    view.setFloat64(16, createdAt)
+  }
+  out.set(nonce, layout.nonceOffset)
+  out.set(cipher.cipherBytes, layout.headerBytes)
   return out
 }
 
@@ -446,28 +820,36 @@ export const parseBackupCipherText = (bytes: Uint8Array): BackupDecryptInput => 
   if (!isBackupCipherContainer(bytes)) {
     return invalid('不是 JBK 密文容器（明文历史格式请走向后兼容分支）')
   }
-  if (bytes.length < CONTAINER_HEADER_BYTES + GCM_TAG_BYTES) {
+  if (bytes.length < CONTAINER_MAGIC.length + 1) {
     return invalid(`密文容器被截断：${bytes.length} 字节`)
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  const containerVersion = view.getUint8(4)
-  if (containerVersion !== BACKUP_CIPHER_CONTAINER_VERSION) {
-    throw new BackupCryptoError('unsupported-version', `未知容器版本 ${containerVersion}`)
+  // ① 容器版本：只认登记过布局的 1 / 2；其它一律拒（包括「比我知道的更新」——不猜）。
+  const containerVersion = assertContainerVersion(view.getUint8(4))
+  const layout = CONTAINER_LAYOUT[containerVersion]
+  if (bytes.length < layout.headerBytes + GCM_TAG_BYTES) {
+    return invalid(`密文容器被截断：${bytes.length} 字节（v${containerVersion} 头需 ${layout.headerBytes} 字节）`)
   }
+  // ② 算法码。
   const algo = ALGO_BY_CODE[view.getUint8(5)]
   if (algo === undefined) {
     throw new BackupCryptoError('unsupported-version', `未知算法码 ${view.getUint8(5)}`)
   }
+  // ③ keyVersion / ④ KDF 版本 / ⑤ 迭代次数：逐项校验，不取默认值。
   const keyVersion = view.getUint32(6)
   const kdfVersion = view.getUint16(10)
   const registered = resolveBackupKdfParams(kdfVersion)
   // 迭代次数必须落在该版本的登记区间内：低于下限就是把暴力破解成本人为调低，一律不认。
   const iterations = assertIterations(view.getUint32(12), registered)
+  // ⑥ createdAt（v2 起）：必须是个能当时间用的整数，且它进了 AAD（改它 = 认证失败）。
+  const createdAt = containerVersion >= 2 ? assertCreatedAt(view.getFloat64(16)) : undefined
   return {
-    cipherBytes: bytes.slice(CONTAINER_HEADER_BYTES),
-    nonce: bytes.slice(16, 16 + BACKUP_NONCE_BYTES),
+    cipherBytes: bytes.slice(layout.headerBytes),
+    nonce: bytes.slice(layout.nonceOffset, layout.nonceOffset + BACKUP_NONCE_BYTES),
     algo,
     keyVersion,
+    containerVersion,
+    createdAt,
     kdf: { kdf: BACKUP_KDF, iterations, version: registered.version },
   }
 }

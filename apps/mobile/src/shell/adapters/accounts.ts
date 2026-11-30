@@ -22,6 +22,7 @@ import {
   createCancelScope,
   type AccountCachePort,
   type AccountIdentity,
+  type CancelScope,
   type AccountsDeps,
   type SessionStorePort,
   type StoredSession,
@@ -29,6 +30,16 @@ import {
 } from '../../../../../src/features/accounts/index.js'
 import type { NetworkPort } from '../../../../../src/services/net/port.js'
 import type { SecureStorePort } from '@jingluo/contracts/security'
+import {
+  AccountScopeError,
+  GUEST_SCOPE_ID,
+  assertScopeMatch,
+  createAccountScopeGuard,
+  normalizeScopeId,
+  type AccountSwitchHooks,
+  type AccountSwitchResult,
+  type ScopeStorageView,
+} from '../accountScopeGuard.js'
 
 /** token 三件事的窄接口（谁实现谁负责存哪；本层不假设存储介质）。 */
 export type MobileTokenSource = {
@@ -187,6 +198,26 @@ export const createMobileAccountSessionStore = (
   }
 }
 
+/**
+ * P0-06：装配层能交给本适配器的 scope 句柄与视图（暂存区根 / 快照索引 / 恢复点目录 / 内容寻址仓的 scope 根）。
+ *
+ * 给了 ⇒ 每次切号都走 `accountScopeGuard` 的四步**并校验**新 scope 的视图（`requireVerification`）；
+ * 没给 ⇒ 只做本层真正拥有的两步（取消在途任务 + 清内存态），并在 `lastScopeSwitch()` 里如实记
+ * `verified: false` —— 不冒充「隔离已校验」。
+ */
+export type MobileAccountScopeStorage = {
+  close(scopeId: string): void
+  open(scopeId: string): void
+  inspect(scopeId: string): ScopeStorageView
+}
+
+/** 一次 scope 切换的记录：取消了几个在途任务、有没有真的校验过视图、失败落在哪一步。 */
+export type AccountScopeSwitchRecord = {
+  readonly atMs: number
+  readonly reason: 'login' | 'restore' | 'logout' | 'session-lost'
+  readonly result: AccountSwitchResult
+}
+
 export type MobileAccountsDepsInput = {
   readonly network: NetworkPort
   readonly secureStore: SecureStorePort
@@ -197,6 +228,8 @@ export type MobileAccountsDepsInput = {
   readonly nowMs?: () => number
   readonly readDeviceId?: () => string | null
   readonly onSessionLost?: () => void
+  /** P0-06：scope 句柄/视图端口（不给就不校验，见 {@link MobileAccountScopeStorage}）。 */
+  readonly scopeStorage?: MobileAccountScopeStorage
 }
 
 export const createMobileAccountsDeps = (
@@ -205,11 +238,102 @@ export const createMobileAccountsDeps = (
   readonly gateway: ConsumeAuthGateway
   readonly readAccessToken: () => string | null
   readonly readAccountId: () => string
+  /** 当前活动 scope（P0-06：与 `readAccountId` 同源；没有会话时是游客作用域，不是某个具体账号）。 */
+  readonly readScopeId: () => string
+  /** 最近一次 scope 切换的记录（诊断 / 测试用）。 */
+  readonly lastScopeSwitch: () => AccountScopeSwitchRecord | null
 } => {
   const store = input.store ?? createMobileAccountSessionStore(input.secureStore)
   const cache = input.cache ?? createAccountCache()
   let latestAccessToken: string | null = null
-  let latestAccountId = 'default'
+  /**
+   * P0-06：当前活动 scope 的**唯一真源**。`null` = 没有会话 ⇒ 游客作用域（{@link GUEST_SCOPE_ID}）。
+   *
+   * 旧写法 `let latestAccountId = 'default'` 有两个真实失效：
+   *   1. 「没有会话」和「账号 id 恰好是 default」不可区分，而 `dropSession` 又**不清**它 ——
+   *      注销后活动 scope 仍然停在上一个账号上，于是下一个人登录前写下的备份/附件会落进
+   *      **上一个账号**的分区（P0-06 的核心串味路径）；
+   *   2. 任何「判不出来」的情形都会静默折成 `default`，而 `default` 是一个真实可写的 scope。
+   * 现在：判不出来 = `null` = 游客；写入路径拿不到可判定账号 id 直接拒绝（见 `writeSession`）。
+   */
+  let latestAccountId: string | null = null
+  let lastSwitch: AccountScopeSwitchRecord | null = null
+  /** 切号时现场的内存态快照：清内存态之后若校验失败，回滚要用它（恢复不了就如实报 incomplete）。 */
+  let memoryBackup: { readonly token: string | null; readonly session: StoredSession | null } | null = null
+
+  /** 在途任务（刷新 token 等）的取消域：切号 / 注销时**先取消**，别让旧 scope 的写入跑到底。 */
+  const inFlight = new Set<CancelScope>()
+  const beginInFlight = (): CancelScope => {
+    const scope = createCancelScope()
+    inFlight.add(scope)
+    return scope
+  }
+  const endInFlight = (scope: CancelScope): void => {
+    inFlight.delete(scope)
+  }
+  const cancelInFlight = (): number => {
+    let cancelled = 0
+    for (const scope of [...inFlight]) {
+      if (!scope.cancelled) {
+        scope.cancel()
+        cancelled += 1
+      }
+    }
+    inFlight.clear()
+    return cancelled
+  }
+
+  const scopeHooks: AccountSwitchHooks = {
+    // 1. 取消在途任务（本层真正拥有的那一步）
+    cancelInFlight: () => cancelInFlight(),
+    // 2a/2b：句柄由装配层注入；没注入就没有句柄可关（如实为空，不假装关过）
+    ...(input.scopeStorage === undefined
+      ? {}
+      : {
+          closeScopeHandles: (scopeId: string): void => input.scopeStorage?.close(scopeId),
+          openScopeHandles: (scopeId: string): void => input.scopeStorage?.open(scopeId),
+          inspectScope: (scopeId: string): ScopeStorageView => {
+            const storage = input.scopeStorage
+            if (storage === undefined) {
+              throw new Error('scope storage disappeared mid-switch')
+            }
+            return storage.inspect(scopeId)
+          },
+        }),
+    // 3. 清理内存态：令牌 / 会话 / 上一个账号的派生缓存（缓存里还有「共享条目」，所以要 clearAll）
+    clearMemoryState: (): void => {
+      memoryBackup = { token: latestAccessToken, session: latestSession }
+      latestAccessToken = null
+      latestSession = null
+      void cache.clearAll()
+    },
+    restoreMemoryState: (): void => {
+      if (memoryBackup === null) {
+        throw new Error('no memory snapshot to roll back to')
+      }
+      latestAccessToken = memoryBackup.token
+      latestSession = memoryBackup.session
+    },
+  }
+
+  const scopeGuard = createAccountScopeGuard(scopeHooks, GUEST_SCOPE_ID)
+  const currentScope = (): string => normalizeScopeId(latestAccountId) ?? GUEST_SCOPE_ID
+
+  /**
+   * P0-06：活动 scope 的**唯一切换点**（登录 / 恢复会话 / 注销 / 会话失效都走这里）。
+   * 顺序严格按 `accountScopeGuard`：取消在途任务 → 关/开 scope 句柄 → 清内存态 → 校验新 scope 视图。
+   * 任一步失败 ⇒ 切换不生效（`latestAccountId` 不变），失败明细留在返回的记录里。
+   */
+  const applyScope = (next: string | null, reason: AccountScopeSwitchRecord['reason']): AccountScopeSwitchRecord => {
+    const target = normalizeScopeId(next) ?? GUEST_SCOPE_ID
+    const result = scopeGuard.switchTo(target, input.scopeStorage === undefined ? {} : { requireVerification: true })
+    if (result.ok) {
+      latestAccountId = normalizeScopeId(next)
+    }
+    const record: AccountScopeSwitchRecord = { atMs: (input.nowMs ?? Date.now)(), reason, result }
+    lastSwitch = record
+    return record
+  }
 
   /** 当前内存里的会话（身份 + token 槽）：刷新要用它的 refresh token，恢复 / 登录 / 写回都经过 wrappedStore 更新它。 */
   let latestSession: StoredSession | null = null
@@ -221,24 +345,56 @@ export const createMobileAccountsDeps = (
     readSession: async (accountId) => {
       const session = await store.readSession(accountId)
       if (session !== null) {
+        // P0-06：读回来的会话必须就是请求的那个账号。存储键位串了 / 存档被改过时若照样采纳，
+        // 设备的活动 scope 就被悄悄换成了另一个人 —— 之后所有写入都会串味。不一致即拒绝。
+        assertScopeMatch(accountId, session.identity.accountId, `readSession(${accountId})`)
+        const record = applyScope(session.identity.accountId, 'restore')
+        if (!record.result.ok) {
+          throw new AccountScopeError(
+            record.result.code,
+            `readSession(${accountId}) blocked by account scope guard: ${record.result.detail}`,
+          )
+        }
         latestAccessToken = session.token.accessToken
-        latestAccountId = session.identity.accountId
         latestSession = session
       }
       return session
     },
     writeSession: async (session) => {
-      latestAccessToken = session.token.accessToken
-      latestAccountId = session.identity.accountId
-      latestSession = session
+      const accountId = normalizeScopeId(session.identity.accountId)
+      if (accountId === null) {
+        // P0-06：拿不到可判定的账号 id ⇒ 没有归属，拒绝落盘（不许「先写进游客区再说」）。
+        throw new AccountScopeError('scope-unknown', 'writeSession: session identity has no usable accountId')
+      }
+      // 先落盘再切 scope：写失败就什么都不变（不留「scope 已经换了、会话没存下」的半态）。
       await store.writeSession(session)
+      const record = applyScope(accountId, 'login')
+      if (!record.result.ok) {
+        // 切不过去就把刚写下的会话撤掉：这是「整次登录不生效」，不是「登录了但用起来串味」。
+        await store.dropSession(accountId).catch(() => undefined)
+        throw new AccountScopeError(
+          record.result.code,
+          `writeSession(${accountId}) blocked by account scope guard: ${record.result.detail}`,
+        )
+      }
+      latestAccessToken = session.token.accessToken
+      latestSession = session
     },
     dropSession: async (accountId) => {
-      latestAccessToken = null
+      const dropped = normalizeScopeId(accountId)
+      await store.dropSession(accountId)
       if (latestSession !== null && latestSession.identity.accountId === accountId) {
         latestSession = null
       }
-      await store.dropSession(accountId)
+      if (dropped !== null && dropped === latestAccountId) {
+        // P0-06：注销必须把活动 scope 收回游客区。会话已经从存储里删掉了，所以即使守卫在
+        // 句柄/校验上失败，身份也不许停在这个已注销账号上（否则「注销后写进上一个账号的分区」）。
+        const record = applyScope(null, 'logout')
+        if (!record.result.ok) {
+          latestAccountId = null
+        }
+        latestAccessToken = null
+      }
     },
     readModelKey: (accountId) => store.readModelKey(accountId),
     writeModelKey: (accountId, key) => store.writeModelKey(accountId, key),
@@ -260,11 +416,14 @@ export const createMobileAccountsDeps = (
         return null
       }
       let outcome
+      const cancelScope = beginInFlight()
       try {
-        outcome = await gateway.refresh(current.token.refreshToken, createCancelScope())
+        outcome = await gateway.refresh(current.token.refreshToken, cancelScope)
       } catch {
         lastRefreshTransient = true
         return null
+      } finally {
+        endInFlight(cancelScope)
       }
       if (outcome.kind === 'cancelled') {
         lastRefreshTransient = true
@@ -295,6 +454,12 @@ export const createMobileAccountsDeps = (
         return
       }
       latestAccessToken = null
+      // P0-06：会话真失效 ⇒ 活动 scope 立刻收回游客区；失败也至少不许留在失效账号上。
+      const record = applyScope(null, 'session-lost')
+      if (!record.result.ok) {
+        latestAccountId = null
+      }
+      latestSession = null
       input.onSessionLost?.()
     },
   }
@@ -316,6 +481,9 @@ export const createMobileAccountsDeps = (
     store: wrappedStore,
     cache,
     readAccessToken: () => tokens.readAccessToken(),
-    readAccountId: () => latestAccountId,
+    // 没有会话 ⇒ 游客作用域（`default` 是历史值，见 accountScopeGuard 的 GUEST_SCOPE_ID）。
+    readAccountId: () => currentScope(),
+    readScopeId: () => currentScope(),
+    lastScopeSwitch: () => lastSwitch,
   }
 }

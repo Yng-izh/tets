@@ -11,7 +11,11 @@
  *     一律由参数注入，因此裸 Node 单测用 `createMemorySqliteDriver()` + 内存端口即可 100% 跑通。
  */
 import type { UpdateInstallerPort } from '../../../../../src/features/updates/index.js'
-import type { SqliteDriverPort } from '@jingluo/infrastructure/storage/sqlite'
+import {
+  createRevisionStore,
+  type RevisionStore,
+  type SqliteDriverPort,
+} from '@jingluo/infrastructure/storage/sqlite'
 import type { SourceSnapshot } from '../../../../../src/services/chat/storage/migration/launch.js'
 import type {
   Checksum,
@@ -30,8 +34,21 @@ import type { SecureStorePort } from '@jingluo/contracts/security'
 import type { CapabilityReport, MobilePlatform, PlatformPorts, RootEnvironment } from '../composeRoot.js'
 import type { FeaturePorts } from '../featurePorts.js'
 import { sha256Hex } from '@jingluo/infrastructure/crypto/sha256'
-import { createBackupCrypto } from '@jingluo/infrastructure/backup/crypto'
+import {
+  DEFAULT_BACKUP_KDF_VERSION,
+  createBackupCrypto,
+  refreshBackupCryptoCapability,
+  type BackupCryptoCapability,
+} from '@jingluo/infrastructure/backup/crypto'
+import {
+  BACKUP_KEY_RECORD_SCHEMA,
+  BACKUP_KEY_RECORD_VERSION,
+  createBackupKeyStore,
+  keyRefOfRecord,
+  stringifyBackupKeyRecord,
+} from '@jingluo/infrastructure/backup/key-store'
 import { createContentAddressedStore } from '@jingluo/infrastructure/filesystem/content-store'
+import { DEFAULT_BACKUP_DIR } from '@jingluo/infrastructure/backup/private-dir'
 import {
   assembleMobilePorts,
   createPortRegistry,
@@ -53,12 +70,17 @@ import { createMobileChatDeps } from './chatDeps.js'
 import { chatRequestPreferences } from './chatRequestPreferences.js'
 import {
   createMobileDataProtectionDeps,
+  scopeKeyOf,
   type BackupKeyRef,
   type MobileSnapshotSources,
   type SnapshotRevisionPort,
 } from './dataProtectionDeps.js'
 import { createMobileFeedbackDeps } from './feedbackDeps.js'
-import { createMobileHistoryDeps } from './historyDeps.js'
+import {
+  createMobileHistoryDeps,
+  settlePendingImport as settlePendingImportAtBoot,
+  type ImportSettlement,
+} from './historyDeps.js'
 import { createMobileMemoryDeps } from './memoryDeps.js'
 import { createMobileMessagesDeps } from './messagesDeps.js'
 import { createMobileModelsDeps } from './modelsDeps.js'
@@ -419,6 +441,14 @@ const utf8ToBytes = (text: string): Uint8Array => new TextEncoder().encode(text)
  * 为什么必须是同一个对象：`file_objects` 行里记的是「仓内路径 + 作用域摘要」。两个入口各自绑一次，
  * 同一个附件就会被写进两个作用域，读回时找不到（修复前那个 `NO-FALLBACK` 报错就是这条）。
  *
+ * 为什么 `scopeId` 是**取值器**而不是字符串（P0-06 串味）：装配发生在 boot，那时活动 scope 必然
+ * 还是游客；把 `accounts.readAccountId()` 在装配时求值成字符串，等于把「游客作用域」**冻结**进
+ * 两个仓储 —— 用户登录 / 切号之后，内容寻址仓仍按旧的 `scopeHash` 分树，于是同一个附件在不同
+ * 账号下会命中同一份对象（跨账号去重命中）。所以这里存的是读取函数，`scopeId` 用 getter
+ * **每次取用时现读**：仓的 `putObject` / `getObjectBytes` / `verifyObject` 都是在调用时读
+ * `binding.scopeId`，因此两侧拿到的永远是「这一刻的活动 scope」，且是同一个来源
+ * （同一个 `accounts.readAccountId()`），不会再出现一侧新建仓、一侧旧 scope 的半迁移。
+ *
  * 为什么可能返回 `undefined`：仓的 `putObject` 要求 `DurableFilePort`（`writeAtomic` / `stat`），
  * 而装配入参只有 `FilePort`。拿非原子端口硬凑一个仓，等于「假装落盘」—— 所以没注入
  * `durableFiles` 时**两个仓储一起走兼容窗口内的老路径**（原件仍进 `file_objects.bytes`），
@@ -426,9 +456,9 @@ const utf8ToBytes = (text: string): Uint8Array => new TextEncoder().encode(text)
  */
 type MobileObjectBinding = NonNullable<NonNullable<MobileAttachmentDepsInput['options']>['objects']>
 
-const createMobileObjectBinding = (
+export const createMobileObjectBinding = (
   input: Pick<FullMobileHostInput, 'durableFiles'>,
-  deps: { readonly hash: HashFn; readonly now: () => number; readonly scopeId: string },
+  deps: { readonly hash: HashFn; readonly now: () => number; readonly readScopeId: () => string },
 ): MobileObjectBinding | undefined => {
   const files = input.durableFiles
   if (files === undefined) {
@@ -436,7 +466,10 @@ const createMobileObjectBinding = (
   }
   return {
     store: createContentAddressedStore({ files, now: deps.now, hash: deps.hash }),
-    scopeId: deps.scopeId,
+    // 刻意用 getter：值在**每次取用**时求值（不是装配时求值），见上面的注释。
+    get scopeId(): string {
+      return deps.readScopeId()
+    },
   }
 }
 
@@ -494,110 +527,324 @@ const randomHex = (byteLength: number, purpose: string): string => {
 }
 
 /**
- * 备份加密的密钥来源：**SecureStore**（本仓现有的密钥管理介质）。
+ * 备份加密的**密钥来源 + 启动自检**（P0-04）。
  *
  * 三条口径：
- *   · **只存引用**：口令与盐以引用形式落 SecureStore，派生出来的 KEK 不落盘、不进日志；
- *   · **读不到就建、建不成就不装配**：首次运行生成一把（口令 32B + 盐 16B，均来自宿主 CSPRNG）
- *     并写回，之后每次只读；SecureStore 读写任何一步失败都原样上抛 —— 装配失败关闭，
- *     **绝不退回明文**；
- *   · **读到损坏不重建**：JSON 坏 / 字段不合法一律抛。重建会让已经写出去的备份永久打不开，
- *     那比「这次备份失败」严重得多。
+ *   · **只存引用**：口令与盐以引用形式落 SecureStore（`jingluo.backup.keyRef.v1`），派生出来的
+ *     KEK 不落盘、不进日志；
+ *   · **密钥经 `createBackupKeyStore` 读**（`packages/infrastructure/src/backup/key-store.ts`）：
+ *     记录带三个版本轴（记录格式 / 密钥轮换 / KDF 参数）。读坏、版本不认识、读不出来 —— 一律
+ *     **失败关闭并给真实原因**，绝不「读不到就重建一把」（重建会让已经写出去的备份永久打不开）；
+ *   · **能力先自检**（{@link refreshBackupCryptoCapability}）：启动时重探一次宿主是否真能做
+ *     PBKDF2 + AES-256-GCM（是跑一遍往返 + 篡改必须被拒，不是 typeof 检查）。不可用 ⇒
+ *     装配失败关闭，**绝不降级为明文备份**。
+ *
+ * 兼容：旧版本写的是**无版本头**的 `{ keyVersion, passphrase, saltHex }`。那不是「损坏」，而是上一代
+ * 格式 —— 它的口令与盐都还能用，所以按**同一份材料**补上版本字段后回写（KEK 不变，已经写出去的
+ * 备份照样能打开）。只有「材料本身不合法 / 带 schema 却读不出 / JSON 都解不开」才失败关闭。
  *
  * 已知边界（写在代码里，不只写在报告里）：这把密钥是本机生成的；SecureStore 被清掉
  * （换机 / 重装 / 用户清数据）之后**旧备份无法在本机解开**，跨设备恢复需要用户口令（UI 尚未接入）。
  */
-export const loadOrCreateBackupKeyRef = async (secureStore: SecureStorePort): Promise<BackupKeyRef> => {
-  const stored = await secureStore.get(BACKUP_KEY_REF_STORE_KEY)
-  if (typeof stored === 'string' && stored.trim() !== '') {
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(stored)
-    } catch (error) {
-      throw new Error(
-        `备份密钥引用已损坏（SecureStore: ${BACKUP_KEY_REF_STORE_KEY}）：${reasonOf(error)}；` +
-          '拒绝重新生成（那会让已有备份永久打不开），也不会退回明文',
-      )
-    }
-    const record = parsed as { keyVersion?: unknown; passphrase?: unknown; saltHex?: unknown }
-    const salt = typeof record.saltHex === 'string' ? fromHex(record.saltHex) : null
-    const keyVersion = record.keyVersion
-    const passphrase = record.passphrase
-    if (
-      typeof keyVersion !== 'number' ||
-      !Number.isSafeInteger(keyVersion) ||
-      keyVersion < 0 ||
-      typeof passphrase !== 'string' ||
-      passphrase === '' ||
-      salt === null ||
-      salt.length < 8
-    ) {
-      throw new Error(
-        `备份密钥引用字段不合法（SecureStore: ${BACKUP_KEY_REF_STORE_KEY}）：` +
-          'keyVersion / passphrase / saltHex 缺一或格式不对，拒绝猜',
-      )
-    }
-    return { keyVersion, passphrase, salt }
+export type BackupKeyResolveDeps = {
+  readonly secureStore: SecureStorePort
+  /** 时钟（首次生成 / 迁移时写 `createdAt`）。缺省 `Date.now`。 */
+  readonly now?: () => number
+  /**
+   * 已解析好的密钥引用（调用方注入）：**仍然要过能力闸门**，只是不读 SecureStore。
+   * 给「特殊装机 / 用例显式给密钥」留口，避免出现「绕开闸门」的第二条装配路。
+   */
+  readonly injected?: BackupKeyRef
+}
+
+const readOrProvisionBackupKeyRef = async (deps: BackupKeyResolveDeps): Promise<BackupKeyRef> => {
+  const now = deps.now ?? Date.now
+  const keyStore = createBackupKeyStore({
+    read: () => deps.secureStore.get(BACKUP_KEY_REF_STORE_KEY),
+    write: (value) => deps.secureStore.set(BACKUP_KEY_REF_STORE_KEY, value),
+    now,
+  })
+  const stored = await keyStore.load()
+  if (stored.ok) {
+    // 记录合法 ⇒ 按它自己的 `keyVersion` / `kdfVersion` 取引用（不按当前代码的默认值猜）。
+    return keyRefOfRecord(stored.record)
   }
-  const passphrase = randomHex(BACKUP_KEY_PASSPHRASE_BYTES, '口令')
-  const saltHex = randomHex(BACKUP_KEY_SALT_BYTES, '盐')
-  await secureStore.set(
-    BACKUP_KEY_REF_STORE_KEY,
-    JSON.stringify({ keyVersion: BACKUP_KEY_REF_VERSION, passphrase, saltHex }),
+  if (stored.issue.code === 'missing') {
+    // 只有「存储真的为空」才允许首次生成（`provisionFirstRun` 语义：这不是 ensure）。
+    const passphrase = randomHex(BACKUP_KEY_PASSPHRASE_BYTES, '口令')
+    const saltHex = randomHex(BACKUP_KEY_SALT_BYTES, '盐')
+    const salt = fromHex(saltHex)
+    if (salt === null) {
+      throw new Error('备份密钥盐编码失败（内部错误）：拒绝带着坏盐继续装配')
+    }
+    const provisioned = await keyStore.provisionFirstRun({
+      passphrase,
+      salt,
+      keyVersion: BACKUP_KEY_REF_VERSION,
+      kdfVersion: DEFAULT_BACKUP_KDF_VERSION,
+    })
+    if (!provisioned.ok) {
+      throw new Error(
+        `备份密钥首次生成失败（${provisioned.issue.code}）：${provisioned.issue.detail} —— ${provisioned.issue.remedy}`,
+      )
+    }
+    return keyRefOfRecord(provisioned.record)
+  }
+  const migrated = await migrateLegacyBackupKeyRecord(deps)
+  if (migrated !== null) {
+    return migrated
+  }
+  throw new Error(
+    `备份密钥不可用（${stored.issue.code}）：${stored.issue.detail} —— ${stored.issue.remedy}`,
   )
-  const salt = fromHex(saltHex)
-  if (salt === null) {
-    throw new Error('备份密钥盐编码失败（内部错误）：拒绝带着坏盐继续装配')
-  }
-  return { keyVersion: BACKUP_KEY_REF_VERSION, passphrase, salt }
 }
 
 /**
- * 一致性读的 revision（P0-03）：两半拼起来。
+ * 上一代（无版本头）密钥记录的迁移：**只补版本字段，不换口令、不换盐**。
  *
- *   · `PRAGMA data_version` —— 真 SQLite 上反映**别的连接**的提交（进程外写入）。
- *     内存替身 / 老宿主没有这条 PRAGMA ⇒ 如实记 `no-pragma`，**不编一个数字顶上**；
- *   · 各表的「最新时间戳」—— 补上同一连接内的写入（本机改标题、写草稿都落在这里）。
- *
- * 为什么不用 `MAX()` / `COUNT(*)`：仓内 SQL 引擎（`packages/infrastructure/src/storage/sqlite/sql`）
- * **没有聚合函数**（`COUNT(*)` 连参数都解析不了），`ORDER BY <ts> DESC LIMIT 1` 是等价的写法。
- * 已知边界：采集期间「只删不加」的写入不会改变最新时间戳 ⇒ 这一档靠 `data_version`（真机）覆盖，
- * 替身上测不到。要更强的一致性记号得由底座给端口（见报告）。
+ * 所以它既不是重建也不是轮换 —— 同一份材料派生同一个 KEK，已经写出去的备份照样能打开。
+ * 材料不合法就返回 `null`（交给调用方失败关闭），绝不「顺手生成一把新的」。
+ * 写出去之前过一遍 `stringifyBackupKeyRecord`：读取侧与写入侧用同一套校验，坏记录不许落地。
  */
-const SNAPSHOT_REVISION_POINTS: readonly (readonly [string, string])[] = [
-  ['sessions', 'updated_at'],
-  ['messages', 'created_at'],
-  ['drafts', 'updated_at'],
-  ['settings', 'updated_at'],
-  ['app_assets', 'updated_at'],
-  ['session_memory', 'updated_at'],
-]
-
-const readSnapshotRevision = async (driver: SqliteDriverPort): Promise<string> => {
-  const parts: string[] = []
-  let dataVersion = 'no-pragma'
+const migrateLegacyBackupKeyRecord = async (deps: BackupKeyResolveDeps): Promise<BackupKeyRef | null> => {
+  const raw = await deps.secureStore.get(BACKUP_KEY_REF_STORE_KEY)
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    return null
+  }
+  let parsed: unknown
   try {
-    const rows = await (await driver.prepare('PRAGMA data_version')).all([])
-    const first = Object.values((rows[0] ?? {}) as Record<string, unknown>)[0]
-    if (typeof first === 'number' && Number.isFinite(first)) {
-      dataVersion = String(first)
-    }
+    parsed = JSON.parse(raw)
   } catch {
-    // 宿主 / 内存替身没有这条 PRAGMA：不猜、不编，下面那半仍然有效。
+    // JSON 都解不开 ≠ 旧格式：交给调用方失败关闭。
+    return null
   }
-  parts.push(dataVersion)
-  for (const [table, column] of SNAPSHOT_REVISION_POINTS) {
-    // 不能写别名：仓内解析器只接受裸列名 / `*`（`AS` 会被判成 sql-unsupported），
-    // 读回时按列名取值（真 SQLite 与内存替身都是这个形状）。
-    const rows = await (
-      await driver.prepare(`SELECT ${column} FROM ${table} ORDER BY ${column} DESC LIMIT 1`)
-    ).all([])
-    const row = rows[0] as Record<string, unknown> | undefined
-    const stamp = Number(row?.[column] ?? 0)
-    parts.push(`${table}:${Number.isFinite(stamp) ? stamp : 0}`)
+  if (parsed === null || typeof parsed !== 'object') {
+    return null
   }
-  return parts.join('|')
+  const legacy = parsed as { schema?: unknown; keyVersion?: unknown; passphrase?: unknown; saltHex?: unknown }
+  if (legacy.schema !== undefined) {
+    // 带 schema 说明是新格式（只是读不出来）：不是旧格式，不许迁。
+    return null
+  }
+  const salt = typeof legacy.saltHex === 'string' ? fromHex(legacy.saltHex) : null
+  if (
+    typeof legacy.keyVersion !== 'number' ||
+    !Number.isSafeInteger(legacy.keyVersion) ||
+    legacy.keyVersion < 0 ||
+    typeof legacy.passphrase !== 'string' ||
+    legacy.passphrase === '' ||
+    salt === null ||
+    salt.length < 8
+  ) {
+    return null
+  }
+  const record = {
+    schema: BACKUP_KEY_RECORD_SCHEMA,
+    version: BACKUP_KEY_RECORD_VERSION,
+    keyVersion: legacy.keyVersion,
+    kdfVersion: DEFAULT_BACKUP_KDF_VERSION,
+    passphrase: legacy.passphrase,
+    saltHex: toHex(salt),
+    createdAt: (deps.now ?? Date.now)(),
+  }
+  const serialized = stringifyBackupKeyRecord(record)
+  await deps.secureStore.set(BACKUP_KEY_REF_STORE_KEY, serialized)
+  return keyRefOfRecord(record)
 }
+
+/**
+ * 启动闸门：**先重探加密能力，再读密钥**。任一不成立就抛 —— 装配失败关闭并带真实原因
+ * （调用方因此拒绝进入正常模式，而不是带着「看起来能备份」的假象跑起来）。
+ *
+ * `probe` 只为用例留出口（真机 / 生产一律缺省 = 真实自检）。
+ */
+export const resolveBackupKeyRefAtBoot = async (
+  deps: BackupKeyResolveDeps & { readonly probe?: () => Promise<BackupCryptoCapability> },
+): Promise<BackupKeyRef> => {
+  const capability = await (deps.probe ?? (() => refreshBackupCryptoCapability()))()
+  if (!capability.available) {
+    throw new Error(
+      `备份加密能力自检未通过（${capability.reason ?? 'unknown'}）：${capability.detail ?? '宿主没有给出原因'}。` +
+        '装配失败关闭 —— 这台机器上「加密」这件事本身不可信，拒绝装配（绝不写明文备份，P0-04）',
+    )
+  }
+  if (deps.injected !== undefined) {
+    return deps.injected
+  }
+  return readOrProvisionBackupKeyRef(deps)
+}
+
+/**
+ * @deprecated 旧入口：只读/建密钥、**不做能力探测**。生产装配统一走
+ * {@link resolveBackupKeyRefAtBoot}，否则会留下「能力不可用但装配照过」的洞。
+ */
+export const loadOrCreateBackupKeyRef = (secureStore: SecureStorePort): Promise<BackupKeyRef> =>
+  readOrProvisionBackupKeyRef({ secureStore })
+
+/**
+ * 备份目录的 **scope 分区**（P0-06 串味 / P0-04 备份归属）。
+ *
+ * 修的是什么：备份根目录原来是**一份平铺目录**，`catalog.list()` 把目录里所有清单都列出来 ——
+ * A 账号的恢复点 id 会出现在 B 账号的列表里，`<dir>` 下的文件也没有任何归属信息。
+ *
+ * 现在的规矩（两条都要，缺一不可）：
+ *   · **新写入一律落 `<dir>/<scopeKey>/`**：写路径永远按「这一刻的活动 scope」分区，
+ *     切号之后新备份立刻落到新分区（`scopeKey` 由 `scopeKeyOf` 净化 + 短哈希，不会撞目录）；
+ *   · **读取先查新路径，找不到再回落旧的平铺路径**：升级前写下的备份必须继续可读 ——
+ *     「找不到就报错」等于让既有用户的恢复点凭空消失，比不分区的老毛病更严重。
+ *     回落是否发生，由 {@link createScopedRecoveryCatalog} 在目录结果上标 `legacy: true`。
+ *
+ * 为什么包一层 `FilePort` 而不是改适配器：适配器的 `dir` 是构造时定的字符串，而 scope 是
+ * **调用时**才确定的；包一层「按当前 scope 映射路径」的视图，既不用改 `packages/**`，
+ * 也不会出现「装配时把游客 scope 冻结进目录名」这种和内容寻址仓同源的缺陷。
+ */
+export type ScopedBackupFiles = {
+  /** 交给备份适配器的文件视图：读/写/存在/删除/列举都按当前 scope 分区。 */
+  readonly files: FilePort
+  /** 旧的平铺备份根（= 适配器的 `dir`）。 */
+  readonly legacyDir: string
+  /** 某个 scope 的分区目录（`<dir>/<scopeKey>`）。 */
+  readonly scopedDirOf: (scopeId: string) => string
+  /** 当前活动 scope 的分区目录。 */
+  readonly currentScopedDir: () => string
+}
+
+export const createScopedBackupFiles = (deps: {
+  readonly files: FilePort
+  /** 备份根目录，缺省 {@link DEFAULT_BACKUP_DIR}（与适配器缺省一致）。 */
+  readonly dir?: string
+  readonly readScopeId: () => string
+}): ScopedBackupFiles => {
+  const legacyDir = deps.dir ?? DEFAULT_BACKUP_DIR
+  const prefix = `${legacyDir}/`
+  const scopedDirOf = (scopeId: string): string => `${legacyDir}/${scopeKeyOf(scopeId)}`
+  const currentScopedDir = (): string => scopedDirOf(deps.readScopeId())
+  /** 备份根下面的相对部分；不在备份根下面（暂存区 / journal / 原件仓）一律返回 `null` 原样透传。 */
+  const insideBackupDir = (path: string): string | null =>
+    path.startsWith(prefix) ? path.slice(prefix.length) : null
+  const scopedPathOf = (rest: string): string => `${currentScopedDir()}/${rest}`
+
+  const files: FilePort = {
+    async readBytes(path) {
+      const rest = insideBackupDir(path)
+      if (rest === null) {
+        return deps.files.readBytes(path)
+      }
+      const scoped = scopedPathOf(rest)
+      if (await deps.files.exists(scoped)) {
+        return deps.files.readBytes(scoped)
+      }
+      // 回落旧的平铺路径（升级前写下的备份）。找不到就按原路径抛 not_found，不吞、不编。
+      return deps.files.readBytes(path)
+    },
+    async writeBytes(path, bytes) {
+      const rest = insideBackupDir(path)
+      // 写路径**只**写新分区：回头再写旧平铺目录就等于这份隔离没做。
+      await deps.files.writeBytes(rest === null ? path : scopedPathOf(rest), bytes)
+    },
+    async exists(path) {
+      const rest = insideBackupDir(path)
+      if (rest === null) {
+        return deps.files.exists(path)
+      }
+      return (await deps.files.exists(scopedPathOf(rest))) || deps.files.exists(path)
+    },
+    async remove(path) {
+      const rest = insideBackupDir(path)
+      if (rest === null) {
+        await deps.files.remove(path)
+        return
+      }
+      await deps.files.remove(scopedPathOf(rest))
+      // 旧平铺的那份也删：调用方说的是「删这份备份」，与它当年写在哪无关。
+      if (await deps.files.exists(path)) {
+        await deps.files.remove(path)
+      }
+    },
+    async list(pathPrefix = '') {
+      const listed = await deps.files.list(pathPrefix)
+      const currentKey = scopeKeyOf(deps.readScopeId())
+      const out = new Set<string>()
+      for (const path of listed) {
+        const rest = insideBackupDir(path)
+        if (rest === null) {
+          out.add(path)
+          continue
+        }
+        const slash = rest.indexOf('/')
+        if (slash === -1) {
+          // 备份根下面的平铺文件 = 旧布局写下的那一代：照样列出来（兼容），由目录层标 legacy。
+          out.add(path)
+          continue
+        }
+        const head = rest.slice(0, slash)
+        if (head !== currentKey) {
+          // 别的 scope 的分区：**绝不**列给当前账号（这一条就是「A 的恢复点 id 列给 B」的修复）。
+          continue
+        }
+        // 映射回逻辑扁平路径：适配器只认 `<root>/<name>`，不认多出来的一层 scope 目录。
+        out.add(`${legacyDir}/${rest.slice(slash + 1)}`)
+      }
+      return [...out].sort()
+    },
+  }
+  return { files, legacyDir, scopedDirOf, currentScopedDir }
+}
+
+/** 恢复点目录端口（`FeaturePorts['dataProtection']['catalog']`）。 */
+type RecoveryCatalog = FeaturePorts['dataProtection']['catalog']
+type RecoveryCatalogRow = Awaited<ReturnType<RecoveryCatalog['list']>>[number]
+
+/**
+ * 恢复点目录的 scope 视图：**当前 scope 分区里没有、但旧平铺路径里有**的那一代标 `legacy: true`。
+ *
+ * 为什么要在目录这一层标：`legacy` 是给人和诊断看的（「这一代写在新布局之前」），
+ * 但**不影响有效性** —— 它照样可列、可预览、可恢复（恢复入口自己还会按清单里的 `scopeId`
+ * 再比对一次归属，跨账号一律拒绝）。
+ */
+export const createScopedRecoveryCatalog = (deps: {
+  readonly catalog: RecoveryCatalog
+  readonly files: FilePort
+  readonly dir?: string
+  readonly readScopeId: () => string
+}): RecoveryCatalog => {
+  const legacyDir = deps.dir ?? DEFAULT_BACKUP_DIR
+  return {
+    list: async () => {
+      const rows = await deps.catalog.list()
+      const key = scopeKeyOf(deps.readScopeId())
+      const out: RecoveryCatalogRow[] = []
+      for (const row of rows) {
+        if (await deps.files.exists(`${legacyDir}/${key}/${row.id}.manifest.json`)) {
+          out.push(row)
+          continue
+        }
+        const flat = await deps.files.exists(`${legacyDir}/${row.id}.manifest.json`)
+        const marked: RecoveryCatalogRow & { readonly legacy?: boolean } = flat ? { ...row, legacy: true } : row
+        out.push(marked)
+      }
+      return out
+    },
+    preview: (id: string) => deps.catalog.preview(id),
+  }
+}
+
+/**
+ * 一致性读的 revision（P0-05 复审第 1 条：**判据换掉了**）。
+ *
+ * 旧实现是 `PRAGMA data_version` + 六张表的 `ORDER BY <ts> DESC LIMIT 1`。它有三处结构性漏判，
+ * 详见 `packages/infrastructure/src/storage/revision.ts` 的文件头：
+ *   · 同连接内的写入**不改** `data_version`（本机所有写入都走同一个连接）；
+ *   · 删掉非最新行 / 原地改非时间戳列**不改**最新时间戳；
+ *   · 点位只列了六张表 —— `message_blocks` / `message_attachments` / `attachment_meta` /
+ *     `file_objects` / `attachment_texts` 这些附件相关表一条都没在判据里。
+ *
+ * 现在只用一件事：**所有核心写入共用的单调 revision**。装配层交给各 feature 的驱动是
+ * `revision.driver`（包装过的），凡经它下发的 INSERT / UPDATE / DELETE（含事务内）都先在
+ * 同一连接 / 同一事务里把 `revision` 表 +1；采集前读一次、采集后读一次，不等就重采，
+ * 重采到上限仍不等 ⇒ `stale` 失败关闭（重采与失败关闭的策略由 dataProtectionDeps 负责，
+ * 这里只负责把判据换掉）。
+ */
 
 
 export type FullMobileHostInput = {
@@ -648,6 +895,12 @@ export type FullMobileHostInput = {
    */
   readonly onSessionLost?: () => void
   readonly translate?: (key: string) => string
+  /**
+   * 单调 revision 存储（P0-05 复审）。缺省时本函数自己建一个（`createRevisionStore`）。
+   * 装配入口 `assembleFullMobileEnvironment` 会自己先建好再传进来 —— 保证全进程**只有一个**
+   * 包装驱动，设置预热 / 会话仓储 / 附件仓储走的是同一个计数器。
+   */
+  readonly revision?: RevisionStore
   readonly installer?: UpdateInstallerPort
   readonly capabilities?: Partial<CapabilityReport>
 }
@@ -669,6 +922,13 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
   }>
   /** 托管 Key 读口（内置 / 自有来源只认账号的托管 Key） */
   readonly readModelApiKey: () => Promise<string | null>
+  /**
+   * 启动闸门（P0-05 复审第 2 条）：**在开放任何业务写入之前**结清上次停在 `applying` 的导入事务。
+   * 结清失败就抛错 —— 调用方必须因此拒绝进入正常模式（不静默继续）。
+   */
+  readonly settlePendingImport: () => Promise<ImportSettlement>
+  /** 单调 revision 存储（装配入口用它替换 `data_version + 时间戳` 那套判据）。 */
+  readonly revision: RevisionStore
 } => {
   const clock: Clock = input.clock ?? { now: () => Date.now() }
   let seq = 0
@@ -685,6 +945,16 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
   const storage = input.storage ?? createMemoryStorage()
   const nowMs = () => clock.now()
 
+  /**
+   * P0-05 复审第 1 条：单调 revision。`driver` 是**包装后**的驱动 —— 经它下发的每条
+   * INSERT / UPDATE / DELETE 都会先在同一连接 / 同一事务里把 `revision` 表 +1。
+   *
+   * 所以本函数里所有 feature 一律用 `driver`，不得再用原始驱动：
+   * 绕过包装器的写入对 revision 是隐形的（等于回到「判据看不见这次写入」的老毛病）。
+   */
+  const revision = input.revision ?? createRevisionStore({ driver: input.driver })
+  const driver = revision.driver
+
   const accounts = createMobileAccountsDeps({
     network: input.network,
     secureStore: input.secureStore,
@@ -698,13 +968,20 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
    * P0-02：会话仓储与附件仓储**必须绑同一个 `{ store, scopeId }`**（同一份引用，只算一次）。
    * 两侧各自算一次就会出现「同一个附件被写到两个作用域」，读回时找不到 → `NO-FALLBACK`。
    */
+  /**
+   * 活动 scope 的**唯一来源**（P0-06）：内容寻址仓的绑定、备份目录分区、恢复点目录、保护层
+   * 全都走这一个函数，且都是**每次取用时现读** —— 装配发生在 boot（那时必然是游客），
+   * 任何在装配时求值成字符串的地方，都会在登录 / 切号后继续用旧 scope（串味）。
+   */
+  const readScopeId = (): string => accounts.readAccountId()
+
   const objects = createMobileObjectBinding(input, {
     hash: hashBytes,
     now: nowMs,
-    scopeId: accounts.readAccountId(),
+    readScopeId,
   })
 
-  const sessionStore = createMobileSessionStore(input.driver, {
+  const sessionStore = createMobileSessionStore(driver, {
     hasher: hashBytes,
     now: nowMs,
     ...(objects === undefined ? {} : { objects }),
@@ -720,14 +997,14 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
   }
 
   const attachments = createMobileAttachmentDeps({
-    driver: input.driver,
+    driver: driver,
     hash: hashBytes,
     // 与 `createMobileSessionStore` 同一份 `objects`（同一仓 + 同一 scopeId），见上。
     options: { now: nowMs, hasher: hashBytes, ...(objects === undefined ? {} : { objects }) },
   })
 
   const settings = createMobileSettingsDeps({
-    driver: input.driver,
+    driver: driver,
     now: nowMs,
   })
 
@@ -735,7 +1012,7 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     network: input.network,
     secureStore: input.secureStore,
     baseUrl: input.baseUrl,
-    driver: input.driver,
+    driver: driver,
     now: nowMs,
   })
 
@@ -748,14 +1025,14 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
   const memory = createMobileMemoryDeps({
     executor: {
       exec: async (sql, params) => {
-        const stmt = await input.driver.prepare(sql)
+        const stmt = await driver.prepare(sql)
         await stmt.run((params ?? []) as readonly (string | number | Uint8Array | null)[])
       },
       query: async <T,>(sql: string, params?: readonly unknown[]) => {
-        const stmt = await input.driver.prepare(sql)
+        const stmt = await driver.prepare(sql)
         return (await stmt.all((params ?? []) as readonly (string | number | Uint8Array | null)[])) as unknown as readonly T[]
       },
-      transaction: <T,>(work: () => Promise<T>) => input.driver.transaction(() => work()),
+      transaction: <T,>(work: () => Promise<T>) => driver.transaction(() => work()),
     },
     sessionStore,
     clock: { nowMs },
@@ -764,7 +1041,7 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
   })
 
   const wallet = createMobileWalletDeps({
-    driver: input.driver,
+    driver: driver,
     network: input.network,
     baseUrl: input.baseUrl,
     clock: { nowMs },
@@ -773,7 +1050,7 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
   })
 
   const purchases = createMobilePurchasesDeps({
-    driver: input.driver,
+    driver: driver,
     network: input.network,
     baseUrl: input.baseUrl,
     clock: { nowMs },
@@ -877,7 +1154,7 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
 
   /** 读真表：空表 ⇒ 空集合（是「读过且没有」），不是「没读过」。 */
   const queryRows = async (sql: string): Promise<readonly Record<string, unknown>[]> => {
-    const stmt = await input.driver.prepare(sql)
+    const stmt = await driver.prepare(sql)
     return (await stmt.all([])) as unknown as readonly Record<string, unknown>[]
   }
 
@@ -886,7 +1163,7 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     sql: string,
     params: readonly (string | number | Uint8Array | null)[],
   ): Promise<void> => {
-    const stmt = await input.driver.prepare(sql)
+    const stmt = await driver.prepare(sql)
     await stmt.run(params)
   }
 
@@ -992,11 +1269,22 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     },
   }
 
-  /** 一致性读的 revision 端口（P0-03）：采集前记、采集后比，变了就重采，不稳就报 stale。 */
-  const revisionPort: SnapshotRevisionPort = { read: () => readSnapshotRevision(input.driver) }
+  /**
+   * 一致性读的 revision 端口（P0-05 复审）：采集前记、采集后比，变了就重采，不稳就报 stale。
+   * 读的是**单调 revision**（所有核心写入共用的那一个），不是旧的 data_version + 时间戳。
+   */
+  const revisionPort: SnapshotRevisionPort = { read: () => revision.read() }
+
+  /**
+   * 备份目录的 scope 分区视图（P0-06）：适配器只认一个 `dir` 字符串，但这层可以按**调用时**
+   * 的活动 scope 把 `<dir>/<name>` 映射成 `<dir>/<scopeKey>/<name>`，读的时候再回落旧的平铺路径。
+   * 暂存区 / journal / 原件仓都不在 `<dir>/` 下面，原样透传。
+   */
+  const backupFiles = createScopedBackupFiles({ files: input.files, readScopeId })
 
   const dataProtectionWiring = createMobileDataProtectionDeps({
-    files: input.files,
+    files: backupFiles.files,
+    dir: backupFiles.legacyDir,
     sessionStore,
     sha256Hex: hashBytes,
     crypto: createBackupCrypto(),
@@ -1023,8 +1311,8 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
         return ids
       },
     },
-    // 账号 scope：游客 → 正式用户由账号层给值；备份与恢复都按它比对归属。
-    scopeId: () => accounts.readAccountId(),
+    // 账号 scope：游客 → 正式用户由账号层给值；备份与恢复都按它比对归属（每次调用时现读）。
+    scopeId: readScopeId,
     revision: revisionPort,
     snapshot: snapshotSources,
     restoreSections,
@@ -1037,7 +1325,7 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     hash: hashBytes,
     // 暂存区 / journal 的载体与归属：没有 durable 暂存区就没有「断点续作」与「真回滚」。
     files: input.files,
-    scopeId: () => accounts.readAccountId(),
+    scopeId: readScopeId,
     snapshotBeforeImport: async () => {
       await dataProtectionWiring.guard(async () => {})
       return { verified: true }
@@ -1084,13 +1372,20 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     },
   }
 
+  /** 目录端口：在当前 scope 分区里没有、只在旧平铺路径里的那一代标 `legacy: true`。 */
+  const dataProtectionCatalog = createScopedRecoveryCatalog({
+    catalog: dataProtectionWiring.catalog,
+    files: input.files,
+    readScopeId,
+  })
+
   const features: FeaturePorts = {
     accounts,
     announcements,
     attachments,
     chat,
     dataProtection: {
-      catalog: dataProtectionWiring.catalog,
+      catalog: dataProtectionCatalog,
       guard: dataProtectionWiring.guard,
       restore: dataProtectionWiring.restore,
       status: dataProtectionWiring.status,
@@ -1113,12 +1408,27 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     wallet,
   }
 
+  /**
+   * 启动闸门（P0-05 复审第 2 条）：结清上一个进程停在 `applying` 的导入事务。
+   * 依赖与上面 `createMobileHistoryDeps` 完全同一份（同一个暂存区 / 同一个 scope 口径）。
+   */
+  const settlePendingImportForBoot = (): Promise<ImportSettlement> =>
+    settlePendingImportAtBoot({
+      sessionStore,
+      attachmentPorts: attachments.port,
+      files: input.files,
+      scopeId: readScopeId,
+      now: nowMs,
+    })
+
   return {
     features,
     clock,
     ids,
     checksum,
     snapshot,
+    settlePendingImport: settlePendingImportForBoot,
+    revision,
     // 端点 / Key 解析口一并交出去：会话自动标题要在同一份来源口径下再发一次很小的请求
     resolveModelEndpoint,
     readModelApiKey,
@@ -1157,17 +1467,43 @@ export const assembleFullMobileEnvironment = async (
   input: FullMobileHostInput,
 ): Promise<RootEnvironment> => {
   const registry = input.registry ?? createPortRegistry()
+  /**
+   * P0-05 复审第 1 条：revision 存储必须在**任何读写之前**建好（建表幂等），
+   * 并且全进程只有一个包装驱动 —— 下面的设置预热、装配出来的各 feature 都用它。
+   */
+  const revision = createRevisionStore({ driver: input.driver })
+  await revision.ensure()
+  const driver = revision.driver
   // 公告已读账 + 门禁账：没注入 storage 就用 `settings` 表做持久层（启动预读，运行期同步读写）。
   // 之前这里缺省是纯内存 ⇒ 冷启动已读状态重置、同一公告反复弹 5 秒强制阅读。
   const storage =
     input.storage ??
-    (await createWriteThroughStorage(createSqlSettingsStore(input.driver, () => Date.now()), [
+    (await createWriteThroughStorage(createSqlSettingsStore(driver, () => Date.now()), [
       ANNOUNCEMENT_READ_KEY,
       GATE_BOOK_STORAGE_KEY,
     ]))
-  // 备份加密密钥（P0-04）：SecureStore 里没有就生成一把并写回；读写任何一步失败都抛（失败关闭）。
-  const backupKeyRef = input.backupKeyRef ?? (await loadOrCreateBackupKeyRef(input.secureStore))
-  const built = assembleFullFeaturePorts({ ...input, storage, backupKeyRef })
+  /**
+   * 备份加密闸门（P0-04）：启动时**先重探一次能力**（`refreshBackupCryptoCapability`），
+   * 再经 `createBackupKeyStore` 读密钥记录（首次运行才生成一把并写回）。
+   * 能力不可用 / 密钥记录损坏 / 读不出来 —— 一律抛 ⇒ 装配失败关闭并带真实原因，
+   * 绝不「退化成明文备份」，也不「读坏就重建一把」（重建会让已有备份永久打不开）。
+   */
+  const backupKeyRef = await resolveBackupKeyRefAtBoot({
+    secureStore: input.secureStore,
+    ...(input.backupKeyRef === undefined ? {} : { injected: input.backupKeyRef }),
+  })
+  const built = assembleFullFeaturePorts({ ...input, storage, backupKeyRef, revision })
+  /**
+   * P0-05 复审第 2 条：**在开放任何业务写入之前**结清上次停在 `applying` 的导入事务。
+   *
+   * 为什么卡在这里：装配函数已经把全部端口造好（会写主库的口都在里面），但它们此刻还没
+   * 交给任何人；再晚一步（交给 UI 之后）就退化成复审批评的「先让用户在半截数据上写，再补偿」。
+   * 结清失败 ⇒ 这里抛 ⇒ 装配失败 ⇒ 启动流程拒绝进入正常模式（不静默继续）。
+   *
+   * 边界：这一步之前唯一发生过的写入是 announcement 已读账的预热（`settings` 表），
+   * 它不参与导入 journal，也不在导入激活的目标集合里。
+   */
+  await built.settlePendingImport()
   const nowMs = () => built.clock.now()
 
   /**
@@ -1181,7 +1517,7 @@ export const assembleFullMobileEnvironment = async (
     readApiKey: built.readModelApiKey,
   })
 
-  const sqliteSlot = input.sqliteSlot ?? createDefaultSqliteSlotPorts(input.driver, nowMs)
+  const sqliteSlot = input.sqliteSlot ?? createDefaultSqliteSlotPorts(driver, nowMs)
 
   /**
    * P0-06 消费点：旧库端口「是谁给的」决定这一版能不能建空库。
@@ -1256,7 +1592,7 @@ export const assembleFullMobileEnvironment = async (
     // 读失败返回 null，设置页照旧显示「读不到」—— 不拿目标版本冒充当前版本。
     ports: {
       ...ports,
-      readDatabaseVersion: () => readSqliteUserVersion(input.driver),
+      readDatabaseVersion: () => readSqliteUserVersion(driver),
       generateSessionTitle,
     },
     ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),

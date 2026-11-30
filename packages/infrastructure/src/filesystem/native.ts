@@ -26,6 +26,18 @@
  * 依赖注入：`expo-file-system` 的模块与分享端口都从构造参数进来，单测注入替身即可；
  * `expo-file-system` 的 import **只在本文件出现一处**。
  *
+ * **R2 P0-01 补齐：原子发布五件套（`DurableFilePort`）**
+ * 本端口现在自己实现 `writeAtomic / renameAtomic / copyStream / stat / availableDiskBytes`。
+ * 在此之前它只有整份读写，`resolveBootDurableFiles()` 据此判 blocked ⇒ 内容寻址仓不激活、
+ * 原件继续进 `file_objects.bytes`（兼容窗口内的老 BLOB 路径）。四条硬口径：
+ *   · `writeAtomic`：写 `<target>.tmp-<n>` → flush → **原生 move（overwrite）** → 回读重算 sha256
+ *     与长度。失败只删临时文件，**目标原文件保持原样**（发布之后若回读不符，删掉目标并抛
+ *     `corrupt`：宁可「不存在」，也不留一个「存在但内容不对」的对象被主库永久引用）；
+ *   · `renameAtomic`：只走原生 move。跨设备（EXDEV）一律 `unavailable`，**不静默退化成复制**
+ *     （复制 + 删源不是原子动作：中途失败会留下两份或零份，而调用方已经拿到成功回执）；
+ *   · `copyStream`：按 `DEFAULT_COPY_CHUNK_BYTES` 分块，边写边累计 sha256，峰值内存 = 一个块；
+ *   · `stat` 缺失返回 `null`（不抛错）；`availableDiskBytes` 读不到返回 `null`（**绝不编数字**）。
+ *
  * SDK 58 的两处运行期形态（照文档抄的签名曾把这两条写错，真机上直接炸，见 W11-03 回归）：
  *   · `Paths.document` / `Paths.cache` 是 **`Directory` 实例**，字符串在 `.uri` 上 → 统一走 `toUri`；
  *   · `File.bytes()` 返回 **`Promise<Uint8Array>`**（同步版是 `bytesSync()`）→ 调用处必须 `await`。
@@ -40,7 +52,11 @@ import {
   classifyFileFault,
   normalizeLogicalPath,
 } from '@jingluo/contracts/files'
-import type { FilePort } from '@jingluo/contracts/files'
+import type { DurableFilePort, DurableWriteReceipt } from '@jingluo/contracts/files'
+
+// 摘要真源：`crypto/sha256` 的纯 TS 实现（单次 + 增量共用一份轮函数）。
+// 这里**不再手写一份** SHA-256：内容寻址里的摘要就是用户数据的身份，两份实现漂开没人抓得住。
+import { createSha256Stream, sha256Hex } from '../crypto/sha256.js'
 
 /** 默认单块字节数：256KiB（峰值内存约为它的两倍：读缓冲 + 写缓冲） */
 export const DEFAULT_COPY_CHUNK_BYTES = 256 * 1024
@@ -72,6 +88,21 @@ export type NativeFileEntry = {
   write(content: string | Uint8Array): void | Promise<void>
   open(): NativeFileHandle
   delete(): void
+  /**
+   * 原生改名 / 移动（`rename(2)` 语义）。SDK 52+ 返回 `Promise<void>`，老实现是同步。
+   *
+   * `options.overwrite` 默认 `false`：目标已存在时原生实现抛 `DestinationAlreadyExists` ——
+   * `writeAtomic` 的「覆盖发布」必须显式传 `true`，否则第二次发布永远失败。
+   * 没有这个方法 = 宿主给不了原子改名 ⇒ 端口抛 `unavailable`，绝不退化成「删目标再复制」。
+   */
+  move?(
+    destination: NativeFileEntry,
+    options?: { readonly overwrite?: boolean }
+  ): void | Promise<void>
+  /** 最后修改时间（毫秒）。老宿主 / 只读介质上可能是 null 或不存在 → 即「读不到」 */
+  readonly modificationTime?: number | null
+  /** 同 `modificationTime`（SDK 58 起的新名字）；两者取先有值的那一个 */
+  readonly lastModified?: number | null
 }
 
 /**
@@ -169,8 +200,14 @@ export type ArchiveExportResult = CopyResult & {
   uri: string
 }
 
-/** 文件端口的原生实现：`FilePort` + 归档流式三件套 */
-export type NativeArchiveFilePort = FilePort & {
+/**
+ * 文件端口的原生实现：`DurableFilePort`（`FilePort` + 原子发布五件套）+ 归档流式三件套。
+ *
+ * `DurableFilePort` 不是外面包的一层，而是本端口自己实现的五个方法：
+ *   `writeAtomic` / `renameAtomic` / `copyStream` / `stat` / `availableDiskBytes`。
+ * 有了它们，`resolveBootDurableFiles()` 才敢把这个实例判成可用、内容寻址仓才会被注入。
+ */
+export type NativeArchiveFilePort = DurableFilePort & {
   copyStreamed(
     sourceUri: string,
     targetPath: string,
@@ -200,6 +237,13 @@ export class FilePortNoSpaceError extends FilePortError {
   }
 }
 
+/**
+ * 跨设备改名（`rename(2)` 返回 EXDEV）：**只许报错**。
+ *
+ * 为什么不能用「复制 + 删源」兜底：那不是原子动作 —— 复制中途失败是两份、删源失败是零份，
+ * 而调用方拿到成功回执后已经把路径写进主库。`unavailable` 把选择权交回上层，别在这里猜。
+ */
+const CROSS_DEVICE = /(?:EXDEV|cross[- ]device|Invalid cross-device link)/i
 const NO_SPACE = /(?:ENOSPC|no space left|not enough space|insufficient (?:storage|space)|disk is full|disk full)/i
 const DENIED = /(?:EACCES|EPERM|permission denied|not authorized|operation not permitted)/i
 const MISSING = /(?:ENOENT|does not exist|no such file|not found)/i
@@ -211,6 +255,9 @@ const classifyNativeFault = (error: unknown, target: string): FilePortError => {
   }
   const message =
     error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+  if (CROSS_DEVICE.test(message)) {
+    return new FilePortError('unavailable', `cross-device rename is not supported: ${target}`, error)
+  }
   if (NO_SPACE.test(message)) {
     return new FilePortNoSpaceError(target, error)
   }
@@ -344,6 +391,80 @@ export const createNativeFilePort = (
     }
   }
 
+  /** 临时文件序号：进程内单调递增；再拼上时间戳，避免上次崩溃留下的同名残骸被复用 */
+  let tempSeq = 0
+  const tempUriOf = (targetUri: string): string => {
+    tempSeq += 1
+    return `${targetUri}.tmp-${Date.now().toString(36)}-${tempSeq}`
+  }
+
+  /** 尽力删掉一个文件（清理路径专用：清理失败不能掩盖真正的失败原因） */
+  const deleteQuietly = (file: NativeFileEntry): void => {
+    try {
+      if (file.exists) {
+        file.delete()
+      }
+    } catch (error) {
+      void error
+    }
+  }
+
+  /**
+   * 一次原生 move（覆盖式）。这是 `writeAtomic` / `renameAtomic` 唯一的发布动作。
+   *
+   * 宿主没有 `move()` 时抛 `unavailable`：**不提供**「删除目标 + 整份复制」的替代路径 ——
+   * 那正好是原子性被破坏的形态（发布中途断电会留下半个目标文件，而调用方以为已 durable）。
+   * 跨设备的 EXDEV 由 {@link classifyNativeFault} 归到 `unavailable`，同样不降级。
+   */
+  const moveFile = async (
+    mod: NativeFileSystemModule,
+    from: NativeFileEntry,
+    toUri: string
+  ): Promise<void> => {
+    const move = from.move
+    if (typeof move !== 'function') {
+      throw new FilePortError(
+        'unavailable',
+        'host File has no move(): atomic rename is not available on this host'
+      )
+    }
+    await move.call(from, new mod.File(toUri), { overwrite: true })
+  }
+
+  /**
+   * 分块读一个 uri 边累计 sha256 —— 回读校验用。
+   *
+   * 为什么不用 `readBytes`：那会把整个对象再搬进内存一次（200MB 上限下等于峰值翻倍）。
+   * 这里峰值仍是一个块，得到的仍是「磁盘上那份字节的真实摘要」。
+   */
+  const digestOfUri = async (
+    mod: NativeFileSystemModule,
+    uri: string,
+    chunkBytes: number
+  ): Promise<{ byteLength: number; sha256: string }> => {
+    const file = new mod.File(uri)
+    if (!file.exists) {
+      throw new FilePortError('not_found', `no such file: ${uri}`)
+    }
+    const handle = file.open()
+    const hasher = createSha256Stream()
+    let byteLength = 0
+    try {
+      for (;;) {
+        const piece = await handle.readBytes(chunkBytes)
+        const bytes = piece instanceof Uint8Array ? piece : new Uint8Array(0)
+        if (bytes.length === 0) {
+          break
+        }
+        hasher.update(bytes)
+        byteLength += bytes.length
+      }
+    } finally {
+      closeQuietly(handle)
+    }
+    return { byteLength, sha256: hasher.digest() }
+  }
+
   /** 分块拷贝的核心：只在这一处碰句柄，峰值内存 = 一个块 */
   const copyToUri = async (
     sourceUri: string,
@@ -463,6 +584,146 @@ export const createNativeFilePort = (
         collectFrom(root, out)
         return out.sort()
       })
+    },
+
+    /* ── 原子发布五件套（`DurableFilePort`）：内容寻址仓的唯一写入口 ──────────────
+     *
+     * 路径口径与其余 `FilePort` 方法一致：收**逻辑路径**，进端口先 `normalizeLogicalPath`
+     * （穿越 / 绝对路径 → `invalid_path`）。异常一律经 `run()` 归到端口四档 kind。
+     */
+
+    async writeAtomic(targetPath, bytes) {
+      const logical = normalizeLogicalPath(targetPath)
+      // 先拷一份再动：调用方后续就地改写自己的缓冲，不该影响这次发布的字节与摘要
+      const payload = assertBytes(bytes).slice()
+      const expectedSha256 = sha256Hex(payload)
+      return run(logical, async (): Promise<DurableWriteReceipt> => {
+        const mod = requireModule()
+        const targetUri = uriOf(logical)
+        ensureParentUri(mod, targetUri)
+        const temp = new mod.File(tempUriOf(targetUri))
+        try {
+          // ① 临时文件：内容只写到这里。目标路径上此前的文件一个字节都没被碰过。
+          //    `write()` 的 Promise 完成 = 原生侧已把这块字节交出去（宿主不暴露 fsync）。
+          await temp.write(payload)
+          // ② 原子发布：一次原生 move（rename 语义 + overwrite）。
+          //    目标已存在 → 被整体替换，不存在中间态。
+          await moveFile(mod, temp, targetUri)
+        } catch (error) {
+          // 失败保护：只拆临时文件。目标路径要么是原来那份、要么不存在 —— 绝不半写。
+          deleteQuietly(temp)
+          throw error
+        }
+        // ③ 回读校验：磁盘上那份字节真的是刚写的这份吗（长度 + sha256，分块算，不再翻一份内存）。
+        const published = await digestOfUri(mod, targetUri, defaultChunkBytes)
+        if (published.byteLength !== payload.byteLength || published.sha256 !== expectedSha256) {
+          // 目标路径上出现了「长度或内容与写入不符」的文件。宁可让它不存在，也不让上层把它
+          // 当成 durable 原件（仓的发布校验也会先删再抛，这里先删掉是同一个口径）。
+          deleteQuietly(new mod.File(targetUri))
+          throw new FilePortError(
+            'corrupt',
+            `readback verification failed for ${logical}: wrote ${payload.byteLength}B/${expectedSha256}, ` +
+              `disk has ${published.byteLength}B/${published.sha256}`
+          )
+        }
+        return { path: logical, byteLength: published.byteLength, sha256: published.sha256 }
+      })
+    },
+
+    async renameAtomic(fromPath, toPath) {
+      const from = normalizeLogicalPath(fromPath)
+      const to = normalizeLogicalPath(toPath)
+      if (from === to) {
+        return
+      }
+      return run(to, async () => {
+        const mod = requireModule()
+        const source = new mod.File(uriOf(from))
+        if (!source.exists) {
+          throw new FilePortError('not_found', `no such file: ${from}`)
+        }
+        const targetUri = uriOf(to)
+        ensureParentUri(mod, targetUri)
+        // 只有原生 move 这一条路。跨设备（EXDEV）→ `unavailable`，**不**静默退化成复制。
+        await moveFile(mod, source, targetUri)
+      })
+    },
+
+    async copyStream(fromPath, toPath, onProgress) {
+      const from = normalizeLogicalPath(fromPath)
+      const to = normalizeLogicalPath(toPath)
+      return run(from, async (): Promise<{ byteLength: number; sha256: string }> => {
+        const mod = requireModule()
+        const source = new mod.File(uriOf(from))
+        if (!source.exists) {
+          throw new FilePortError('not_found', `no such file: ${from}`)
+        }
+        const totalBytes = source.size
+        const targetUri = uriOf(to)
+        ensureParentUri(mod, targetUri)
+        const target = new mod.File(targetUri)
+        if (target.exists) {
+          // 覆盖写：先删旧文件，否则旧内容的尾巴会留在新文件后面
+          target.delete()
+        }
+        const hasher = createSha256Stream()
+        const input = source.open()
+        const output = target.open()
+        let written = 0
+        try {
+          for (;;) {
+            const piece = await input.readBytes(defaultChunkBytes)
+            const bytes = piece instanceof Uint8Array ? piece : new Uint8Array(0)
+            if (bytes.length === 0) {
+              break
+            }
+            output.offset = written
+            await output.writeBytes(bytes)
+            // 边写边累计：整份原件不进 JS 堆，摘要也不靠事后再读一遍
+            hasher.update(bytes)
+            written += bytes.length
+            if (onProgress !== undefined) {
+              // 单调递增：调用方据此画进度，永远不会看到回退
+              onProgress(written)
+            }
+            if (totalBytes > 0 && written >= totalBytes) {
+              // 源大小已知：到量就停，避免宿主 readBytes 不返回空导致死循环
+              break
+            }
+          }
+        } catch (error) {
+          // 半份副本不许留在目标路径上冒充完整文件
+          deleteQuietly(target)
+          throw error
+        } finally {
+          closeQuietly(input)
+          closeQuietly(output)
+        }
+        return { byteLength: written, sha256: hasher.digest() }
+      })
+    },
+
+    async stat(path) {
+      const logical = normalizeLogicalPath(path)
+      return run(logical, (): { byteLength: number; mtimeMs: number } | null => {
+        const file = fileAt(logical)
+        if (!file.exists) {
+          // 不存在不是错误，是「这里没有东西」：内容寻址仓据此判去重、GC 据此跳过
+          return null
+        }
+        const size = file.size
+        const mtime = file.modificationTime ?? file.lastModified ?? null
+        return {
+          byteLength: typeof size === 'number' && Number.isFinite(size) ? size : 0,
+          // 宿主不提供时间戳时给 0（「不知道」），不编一个看似合理的时间
+          mtimeMs: typeof mtime === 'number' && Number.isFinite(mtime) ? mtime : 0,
+        }
+      })
+    },
+
+    async availableDiskBytes() {
+      // 读不到就是 null：DataProtection 屏据此显示「未知」，绝不编一个数字让用户照着去清空间
+      return readAvailableDiskSpaceBytes(native)
     },
 
     async copyStreamed(sourceUri, targetPath, copyOptions = {}) {

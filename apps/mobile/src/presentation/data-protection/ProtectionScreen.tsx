@@ -11,7 +11,7 @@
  */
 import { ScrollView, StyleSheet, View } from 'react-native'
 
-import { AppText, Button, contentColumnStyle, itemTestId, pickTokens, useTokens, testId } from '@jingluo/ui-native'
+import { AppText, Button, Input, contentColumnStyle, itemTestId, pickTokens, useTokens, testId } from '@jingluo/ui-native'
 
 import { formatByteSize } from '../../../../../src/utils/formatBytes.js'
 import type { BackupSpaceView } from './backupSpace.js'
@@ -34,13 +34,31 @@ export interface ProtectionRestoreView {
   readonly result: RestoreResultView | null
 }
 
+/**
+ * 加密归档面板（L4）的视图。字段全部来自 `portableArchive` / `useProtectionArchive` 的真实状态：
+ * 接线与否、口径、预览、回执都不是屏幕自己编的。
+ */
 export interface ProtectionArchiveView {
   readonly exportHintKey: string
   readonly importHintKey: string
-  /** 六类错误之一（已逐类翻译）；无错误为 null */
-  readonly importError: { readonly titleKey: string; readonly hintKey: string } | null
-  readonly importOkText: string | null
-  readonly importOkKey: string | null
+  /** 真实接线状态：false = 没接上（按钮禁用，并逐条说明缺什么，不摆一个点了必然失败的按钮） */
+  readonly wired: boolean
+  readonly missing: readonly string[]
+  readonly busyText: string | null
+  /** 口令阶段（导出/导入各用一次，口令不落盘）；null = 不在口令阶段 */
+  readonly prompt: {
+    readonly purpose: 'export' | 'import'
+    readonly value: string
+    readonly fileName: string | null
+    readonly error: string | null
+  } | null
+  /** 待确认的导入预览（null = 没有）。文案本身写明「还没有写入任何数据」 */
+  readonly previewText: string | null
+  readonly previewWarnings: readonly string[]
+  /** 导出回执（只记时间 / 文件名 / 范围 / 代次，不承诺「已保管」） */
+  readonly receipt: string | null
+  /** 一类结论 + 一条可执行建议（六类失败逐类给，不折叠成「导入失败」） */
+  readonly notice: { readonly tone: 'ok' | 'error'; readonly text: string; readonly hint: string | null } | null
 }
 
 export interface ProtectionScreenProps {
@@ -56,6 +74,14 @@ export interface ProtectionScreenProps {
   readonly onBackupNow: () => void
   readonly onExport: () => void
   readonly onImport: () => void
+  /** 口令输入 */
+  readonly onArchivePassphraseChange: (text: string) => void
+  /** 提交口令（导出=开始加密；导入=开始校验并生成预览） */
+  readonly onArchivePassphraseSubmit: () => void
+  /** 看过预览后确认导入（未确认绝不写库） */
+  readonly onArchiveConfirmImport: () => void
+  /** 取消口令 / 取消预览 */
+  readonly onArchiveCancel: () => void
   readonly onSelectPoint: (id: string) => void
   readonly onConfirmRestore: () => void
   readonly onCancelRestore: () => void
@@ -322,12 +348,14 @@ export function ProtectionScreen(props: ProtectionScreenProps) {
         </View>
       )}
 
-      {/* B5 导出 / 导入归档（六类错误逐类提示） */}
+      {/* L4 加密归档：导出（口令 → 加密 → 系统分享）/ 导入（选文件 → 口令 → 预览 → 确认 → 事务写库） */}
       <View testID={testId('dataProtection', 'w14Archive')} style={[styles.section, { backgroundColor: tokens.color.bgElevated }]}>
         <Button
           testID={testId('dataProtection', 'w14Export')}
           label={t('protection.archive.export')}
           variant="secondary"
+          disabled={!archive.wired}
+          busy={archive.busyText !== null && archive.prompt?.purpose === 'export'}
           onPress={props.onExport}
         />
         <AppText variant="caption" tone="secondary" selectable>
@@ -337,25 +365,117 @@ export function ProtectionScreen(props: ProtectionScreenProps) {
           testID={testId('dataProtection', 'w14Import')}
           label={t('protection.archive.import')}
           variant="secondary"
+          disabled={!archive.wired}
+          busy={archive.busyText !== null && archive.prompt?.purpose === 'import'}
           onPress={props.onImport}
         />
         <AppText variant="caption" tone="secondary" selectable>
           {t(archive.importHintKey)}
         </AppText>
-        {archive.importError === null ? null : (
+
+        {/* 没接线就说清缺哪几项：用户看到的是「等什么」，不是一句「不支持」 */}
+        {archive.wired ? null : (
           <>
-            <AppText variant="caption" tone="danger" selectable>
-              {t(archive.importError.titleKey)}
-            </AppText>
             <AppText variant="caption" tone="warning" selectable>
-              {t(archive.importError.hintKey)}
+              加密归档入口还没接上，按钮先禁用：
             </AppText>
+            {archive.missing.map((reason) => (
+              <AppText variant="caption" tone="warning" selectable key={reason}>
+                · {reason}
+              </AppText>
+            ))}
           </>
         )}
-        {archive.importOkKey === null ? null : (
-          <AppText variant="caption" tone="ok" selectable>
-            {t(archive.importOkKey).replace('{entries}', archive.importOkText ?? '0')}
+
+        {archive.busyText === null ? null : (
+          <AppText variant="caption" tone="secondary" selectable>
+            {archive.busyText}
           </AppText>
+        )}
+
+        {/* 口令阶段：口令只用于当场加解密，不进任何存储 */}
+        {archive.prompt === null ? null : (
+          <View style={styles.point}>
+            <AppText variant="caption" tone="secondary" selectable>
+              {archive.prompt.purpose === 'export'
+                ? '口令用于加密这份归档，本 App 不保存口令；丢了口令这份归档就打不开。'
+                : `口令用于解密${archive.prompt.fileName === null ? '这个文件' : `「${archive.prompt.fileName}」`}，本 App 不保存口令。`}
+            </AppText>
+            <Input
+              testID={testId('dataProtection', 'w14ArchivePassphrase')}
+              label="归档口令"
+              value={archive.prompt.value}
+              onChangeText={props.onArchivePassphraseChange}
+              placeholder="输入口令"
+              maxLength={1024}
+              {...(archive.prompt.error === null ? {} : { errorText: archive.prompt.error })}
+            />
+            <View style={styles.row}>
+              <Button
+                testID={testId('dataProtection', 'w14ArchivePassphraseSubmit')}
+                label={archive.prompt.purpose === 'export' ? '开始导出' : '开始校验'}
+                variant="primary"
+                onPress={props.onArchivePassphraseSubmit}
+              />
+              <Button
+                testID={testId('dataProtection', 'w14ArchivePassphraseCancel')}
+                label="取消"
+                variant="ghost"
+                onPress={props.onArchiveCancel}
+              />
+            </View>
+          </View>
+        )}
+
+        {/* 导入预览：看过并点确认才写库（这一块出现时，本机还一个字节都没写） */}
+        {archive.previewText === null ? null : (
+          <View style={styles.point}>
+            <AppText variant="caption" tone="warning" selectable>
+              导入预览（还没有写入任何数据）
+            </AppText>
+            <AppText variant="caption" tone="secondary" selectable>
+              {archive.previewText}
+            </AppText>
+            {archive.previewWarnings.map((warning) => (
+              <AppText variant="caption" tone="warning" selectable key={warning}>
+                · {warning}
+              </AppText>
+            ))}
+            <View style={styles.row}>
+              <Button
+                testID={testId('dataProtection', 'w14ArchiveConfirmImport')}
+                label="确认导入"
+                variant="primary"
+                onPress={props.onArchiveConfirmImport}
+              />
+              <Button
+                testID={testId('dataProtection', 'w14ArchiveCancelImport')}
+                label="取消"
+                variant="ghost"
+                onPress={props.onArchiveCancel}
+              />
+            </View>
+          </View>
+        )}
+
+        {/* 导出回执：只说「交给了系统分享面板」，不说「已安全保管」 */}
+        {archive.receipt === null ? null : (
+          <AppText variant="caption" tone="secondary" selectable>
+            {archive.receipt}
+          </AppText>
+        )}
+
+        {archive.notice === null ? null : (
+          <>
+            <AppText variant="caption" tone={archive.notice.tone === 'ok' ? 'ok' : 'danger'} selectable>
+              {archive.notice.text}
+            </AppText>
+            {archive.notice.hint === null ? null : (
+              <AppText variant="caption" tone="warning" selectable>
+                {archive.notice.hint}
+              </AppText>
+            )}
+          </>
         )}
       </View>
     </ScrollView>

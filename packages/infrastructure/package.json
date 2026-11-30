@@ -18,6 +18,7 @@
     "./storage/sqlite": "./src/storage/sqlite/index.ts",
     "./backup/private-dir": "./src/backup/private-dir-adapter.ts",
     "./backup/crypto": "./src/backup/crypto.ts",
+    "./backup/key-store": "./src/backup/key-store.ts",
     "./archive": "./src/archive/index.ts"
   },
   "sideEffects": false,

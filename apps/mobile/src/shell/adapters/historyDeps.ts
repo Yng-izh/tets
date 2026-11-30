@@ -23,9 +23,27 @@
  *   所以这里给的是 journal + 撤销记录 + 幂等（按 id upsert）。真事务需要底座补端口，
  *   已写进报告，不在本层伪造。
  *
- * ── 断点续作 ──────────────────────────────────────────────────────────────────────
- *   `beginTransaction()` 一进来先看 journal：上次停在 `applying` ⇒ 先按撤销记录结清并标
- *   `rolled-back`，再开新事务。重复导入同一批数据不产生重复：会话按 id upsert，
+ * ── 断点续作（P0-05 复审：结清必须早于「开放正常写入」）───────────────────────────
+ *   旧版本只在 `beginTransaction()` 里结清（= 下一次导入时才收拾上一次的半截事务），
+ *   于是从崩溃到「用户再次导入」之间，主库一直带着半导入状态对着用户敞开：这期间任何一次
+ *   正常写入（改标题、发消息、上传附件）都在半截数据上继续叠；补偿本身又是逐项写主库，
+ *   补偿半路再被杀就又多出一层「部分补偿」。**事后补偿补不了这段时间**。
+ *
+ *   所以结清动作被提到两个时点，且是同一份实现（`createImportJournalKit().settle()`）：
+ *     · **启动闸门**：`settlePendingImport()` 由装配层在交出任何写端口之前调用
+ *       （`assembleFullMobileEnvironment` → `built.settlePendingImport()`）；
+ *       结清失败就抛错 ⇒ 装配失败 ⇒ 不进正常模式（不静默继续，也不给半截数据装没事）。
+ *     · **导入入口**：`beginTransaction()` 进来再结清一次（导入可以在任意时刻发生，
+ *       不能只靠启动那一下）。
+ *
+ *   结清语义（回滚而不是前推：前推需要原始导入计划还在，撤销记录是**确定**可用的那一半）：
+ *     · `none` / `committed` / `rolled-back` ⇒ 无事可做（幂等：重复结清是 no-op）；
+ *     · `staged` 及其它未激活状态 ⇒ 主库未动，标 `rolled-back`；
+ *     · `applying` ⇒ 按撤销记录真的撤回（会话前像回写 / 新建的删掉、附件元数据前像回写），
+ *       全部成功才标 `rolled-back` 并删撤销记录；**有任何一项失败就保留 `applying` 并抛错** ——
+ *       标了 `rolled-back` 等于对下一次启动说「已经干净了」，那才是真正的静默放行。
+ *
+ *   重复导入同一批数据不产生重复：会话按 id upsert，撤销记录也是 upsert，
  *   暂存区/journal 路径都带 `scopeKey`（scope 参与路径，账号之间不共用暂存区）。
  */
 import type { AttachmentMeta, AttachmentPorts } from '@jingluo/core/assets'
@@ -178,52 +196,75 @@ type UndoRecord = {
   readonly attachments: readonly UndoAttachment[]
 }
 
-export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeaturePorts['history'] => {
+/** 结清结果（启动闸门与导入入口共用同一份口径；装配层据此写启动日志）。 */
+export type ImportSettlement = {
+  readonly state: 'none' | 'committed' | 'rolled-back'
+  readonly note: string
+}
+
+/**
+ * 结清导入事务所需的依赖：比导入本身少（不要 hash、不要快照守卫、不要 export 端口）。
+ * 单列一份是为了让「启动闸门」不必为了结清去造一整套导入依赖。
+ */
+export type ImportRecoveryInput = {
+  readonly sessionStore: Pick<SessionStorePort, 'saveSession' | 'deleteSession'>
+  readonly attachmentPorts?: Pick<AttachmentPorts, 'readMeta' | 'writeMeta' | 'readOriginal' | 'writeOriginal'>
+  readonly files: FilePort
+  readonly scopeId: string | (() => string)
+  readonly stagingDir?: string
+  readonly now?: () => number
+  readonly rename?: AtomicRenamePort
+}
+
+/**
+ * 导入 journal / 撤销记录的**唯一一份**读写与结清实现（P0-05 复审）。
+ *
+ * 为什么收敛成一份：结清要从两个时点触发（启动闸门、导入入口）。两处各写一遍的话，
+ * 「什么状态算结清干净」「补偿失败要不要标 rolled-back」迟早会漂成两套口径 ——
+ * 而这两个口径的分歧正是「半截数据被当成已回滚」的来源。
+ */
+const createImportJournalKit = (input: ImportRecoveryInput) => {
   const now = input.now ?? Date.now
   const scopeOf = typeof input.scopeId === 'function' ? input.scopeId : () => input.scopeId as string
-  const stagingRoot = input.stagingDir ?? DEFAULT_IMPORT_STAGING_DIR
   const rename = input.rename ?? createFilePortRename(input.files)
-  let txCounter = 0
+  const stagingRoot = input.stagingDir ?? DEFAULT_IMPORT_STAGING_DIR
 
-  const exportPorts: ExportPorts = {
-    readSessions: async (sessionIds) => {
-      const ids =
-        sessionIds !== undefined
-          ? [...sessionIds]
-          : (await input.sessionStore.loadSessionSummaries()).map((summary) => summary.id)
-      const loaded: ArchiveSession[] = []
-      for (const id of ids) {
-        const session = await input.sessionStore.loadSession(id)
-        if (session !== undefined) {
-          loaded.push(sessionToArchiveSession(session))
-        }
-      }
-      return loaded
-    },
-    readOriginal: async (attachmentId) => {
-      if (input.attachmentPorts === undefined) {
-        return undefined
-      }
-      return input.attachmentPorts.readOriginal(attachmentId)
-    },
-    hash: input.hash,
-  }
-
-  /** 建一个「导入事务的暂存区」：journal + 撤销记录 + 对象文件都落在这里（scope 已参与路径）。 */
-  const newJournal = (): StagingJournalPort =>
-    createStagingJournal({
+  /**
+   * journal 路径**每次调用都按当前 scope 重新解析**（不缓存死一个账号的目录）：
+   * 账号在装配之后才登录/切换时，缓存住旧 scope 会让「写 journal」与「结清 journal」
+   * 落在两个不同目录上 —— 那等于没有 journal。同一个 scope 内复用同一个端口。
+   */
+  let cached: { readonly key: string; readonly journal: StagingJournalPort } | null = null
+  const journalOf = (): StagingJournalPort => {
+    const scope = scopeOf()
+    if (cached !== null && cached.key === scope) {
+      return cached.journal
+    }
+    const created = createStagingJournal({
       files: input.files,
       rename,
       root: stagingRoot,
-      scopeId: scopeOf(),
+      scopeId: scope,
       name: 'import',
     })
+    cached = { key: scope, journal: created }
+    return created
+  }
+  const journal: StagingJournalPort = {
+    read: () => journalOf().read(),
+    write: (record) => journalOf().write(record),
+    clear: () => journalOf().clear(),
+    pathOf: (name) => journalOf().pathOf(name),
+    get root(): string {
+      return journalOf().root
+    },
+  }
 
-  const undoPathOf = (journal: StagingJournalPort, txId: string): string => journal.pathOf(`undo/${txId}.json`)
+  const undoPathOf = (txId: string): string => journal.pathOf(`undo/${txId}.json`)
 
-  const readUndo = async (journal: StagingJournalPort, txId: string): Promise<UndoRecord | undefined> => {
+  const readUndo = async (txId: string): Promise<UndoRecord | undefined> => {
     try {
-      const parsed: unknown = JSON.parse(decode(await input.files.readBytes(undoPathOf(journal, txId))))
+      const parsed: unknown = JSON.parse(decode(await input.files.readBytes(undoPathOf(txId))))
       if (typeof parsed === 'object' && parsed !== null && (parsed as UndoRecord).schema === 1) {
         return parsed as UndoRecord
       }
@@ -233,13 +274,13 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
     }
   }
 
-  const writeUndo = async (journal: StagingJournalPort, record: UndoRecord): Promise<void> => {
-    await input.files.writeBytes(undoPathOf(journal, record.txId), encode(JSON.stringify(record)))
+  const writeUndo = async (record: UndoRecord): Promise<void> => {
+    await input.files.writeBytes(undoPathOf(record.txId), encode(JSON.stringify(record)))
   }
 
-  const removeUndo = async (journal: StagingJournalPort, txId: string): Promise<void> => {
+  const removeUndo = async (txId: string): Promise<void> => {
     try {
-      await input.files.remove(undoPathOf(journal, txId))
+      await input.files.remove(undoPathOf(txId))
     } catch {
       // 删不掉就留着（证据，不影响正确性）
     }
@@ -249,6 +290,7 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
    * 按撤销记录**真的撤销已落盘的写入**（P0-05 第 2 条）：
    *   · 会话：有前像 ⇒ 写回前像；本次新建的 ⇒ 删除；
    *   · 附件元数据：有前像 ⇒ 写回前像（`AttachmentPorts` 没有 deleteMeta，见报告）。
+   * 逐项做、逐项收集问题：一项失败不跳过其余项 —— 能撤多少撤多少，剩下的如实报出来。
    */
   const applyUndo = async (record: UndoRecord): Promise<readonly string[]> => {
     const problems: string[] = []
@@ -275,41 +317,112 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
     return problems
   }
 
-  /** 断点续作：上次停在 `applying` ⇒ 先按撤销记录结清（主库不留半截）。 */
-  const settlePrevious = async (journal: StagingJournalPort): Promise<void> => {
+  /** 结清（幂等）：见文件头「断点续作」那一节的状态语义。 */
+  const settle = async (): Promise<ImportSettlement> => {
     const record = await journal.read()
-    if (record === null || record.state === 'committed' || record.state === 'rolled-back') {
-      return
+    if (record === null) {
+      return { state: 'none', note: '没有未完成的导入事务' }
     }
-    if (record.state === 'applying') {
-      const undo = await readUndo(journal, record.txId)
-      if (undo === undefined) {
-        throw new Error(
-          `导入事务 ${record.txId} 停在 applying 但撤销记录缺失：主库可能处于半截状态，拒绝继续导入`,
-        )
-      }
-      const problems = await applyUndo(undo)
+    if (record.state === 'committed') {
+      return { state: 'committed', note: `上次导入（${record.txId}）已提交，无需结清` }
+    }
+    if (record.state === 'rolled-back') {
+      return { state: 'rolled-back', note: `上次导入（${record.txId}）已回滚，无残留` }
+    }
+    if (record.state !== 'applying') {
+      // staged / 其它：激活还没开始，主库一个字节都没动，标回滚即可（不需要撤销记录）。
       await journal.write({
         ...record,
         state: 'rolled-back',
         updatedAt: now(),
-        note:
-          problems.length === 0
-            ? '重启时判定上次导入未提交，已按撤销记录回滚'
-            : `重启时回滚有 ${problems.length} 项失败：${problems.join('; ')}`,
+        note: '上次导入未进入激活阶段，主库未动',
       })
-      await removeUndo(journal, record.txId)
-      if (problems.length > 0) {
-        throw new Error(`上次导入回滚有残留：${problems.join('; ')}`)
-      }
-      return
+      return { state: 'rolled-back', note: `上次导入（${record.txId}）停在 ${record.state}，主库未动，已标回滚` }
     }
-    await journal.write({ ...record, state: 'rolled-back', updatedAt: now(), note: '上次导入未进入激活阶段，主库未动' })
+
+    const undo = await readUndo(record.txId)
+    if (undo === undefined) {
+      // 撤销记录缺失 = 不知道该撤什么。不标 rolled-back（标了就是假装干净），直接拒绝。
+      throw new Error(
+        `导入事务 ${record.txId} 停在 applying 但撤销记录缺失：主库可能处于半截状态，拒绝继续` +
+          '（journal 保持 applying，下次启动/下次导入会再次拒绝）',
+      )
+    }
+    const problems = await applyUndo(undo)
+    if (problems.length > 0) {
+      // 关键：补偿失败**不**写 rolled-back。写了的话下一次结清会读到「已回滚」直接放行，
+      // 用户就在半截数据上继续写 —— 这正是复审指出的「事后补偿不够」的翻版。
+      await journal.write({
+        ...record,
+        state: 'applying',
+        updatedAt: now(),
+        note: `结清有 ${problems.length} 项失败（保留 applying 以便下次重试）：${problems.join('; ')}`,
+      })
+      throw new Error(`上次导入结清有残留：${problems.join('; ')}`)
+    }
+    await journal.write({
+      ...record,
+      state: 'rolled-back',
+      updatedAt: now(),
+      note: '判定上次导入未提交，已按撤销记录回滚',
+    })
+    await removeUndo(record.txId)
+    return { state: 'rolled-back', note: `上次导入（${record.txId}）停在 applying，已按撤销记录回滚` }
   }
 
+  return { journal, readUndo, writeUndo, removeUndo, applyUndo, settle }
+}
+
+/**
+ * 启动闸门（P0-05 复审第 2 条）：**在开放任何业务写入之前**结清上次停在 `applying` 的导入事务。
+ *
+ * 调用时点由装配层负责（`assembleFullMobileEnvironment` 里，交出任一 feature 端口之前）。
+ * 语义是失败关闭：结清不清就抛错，调用方必须拒绝进入正常模式，不许「先让用户用着，后台再说」。
+ */
+export const settlePendingImport = async (input: ImportRecoveryInput): Promise<ImportSettlement> =>
+  createImportJournalKit(input).settle()
+
+export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeaturePorts['history'] => {
+  const now = input.now ?? Date.now
+  const scopeOf = typeof input.scopeId === 'function' ? input.scopeId : () => input.scopeId as string
+  let txCounter = 0
+
+  const exportPorts: ExportPorts = {
+    readSessions: async (sessionIds) => {
+      const ids =
+        sessionIds !== undefined
+          ? [...sessionIds]
+          : (await input.sessionStore.loadSessionSummaries()).map((summary) => summary.id)
+      const loaded: ArchiveSession[] = []
+      for (const id of ids) {
+        const session = await input.sessionStore.loadSession(id)
+        if (session !== undefined) {
+          loaded.push(sessionToArchiveSession(session))
+        }
+      }
+      return loaded
+    },
+    readOriginal: async (attachmentId) => {
+      if (input.attachmentPorts === undefined) {
+        return undefined
+      }
+      return input.attachmentPorts.readOriginal(attachmentId)
+    },
+    hash: input.hash,
+  }
+
+  /**
+   * 导入 journal / 撤销记录的读写与结清**只有一份实现**（`createImportJournalKit`）：
+   * 启动闸门（`settlePendingImport`）与导入入口（`beginTransaction`）用的是同一份语义，
+   * 不允许「启动时按一套判、导入时按另一套判」。
+   */
+  const kit = createImportJournalKit(input)
+  const { writeUndo, removeUndo, applyUndo } = kit
+
   const beginTransaction = async (): Promise<ImportTransaction> => {
-    const journal = newJournal()
-    await settlePrevious(journal)
+    const journal = kit.journal
+    // 导入入口也结清一次：启动闸门只管「开机那一下」，导入可以在任意时刻发生。
+    await kit.settle()
 
     const txId = `i-${now()}-${(txCounter += 1)}`
     const stagedSessions = new Map<string, ArchiveSession>()
@@ -347,7 +460,7 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
         })
       }
       if (undo !== null) {
-        await removeUndo(journal, txId)
+        await removeUndo(txId)
       }
       await removeTree(input.files, stagingBase)
       state = 'rolled-back'
@@ -445,7 +558,7 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
             }),
           ),
         }
-        await writeUndo(journal, undo)
+        await writeUndo(undo)
         await journal.write({
           schema: 1,
           operation: 'import',
@@ -526,7 +639,7 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
         })
         state = 'committed'
         await removeTree(input.files, stagingBase)
-        await removeUndo(journal, txId)
+        await removeUndo(txId)
       } catch (error) {
         // 失败一律回滚（raw error 照常抛出，commitImport 会再调一次 rollback，幂等）
         let rollbackError: unknown

@@ -1,0 +1,567 @@
+/**
+ * P0-06：账号切换后的存储隔离守卫（**纯逻辑**：注入钩子、不碰 IO、不读时钟、零依赖）。
+ *
+ * 为什么需要它：备份、恢复点、暂存区、附件去重仓都落在同一台设备上，而账号可以切换、可以注销。
+ * 只把 scope 传对了还不够 —— 切换本身是一个**多步事务**，中间任何一步失败就会留下
+ * 「A 的句柄还开着 / B 的内存态没清 / 索引还是 A 的」这种半切状态。半切比不切更危险：
+ * 它会让下一次写入落在错误的 scope 上，而且事后无法从数据本身看出它错了。
+ *
+ * 四件事，顺序不可调换（每一步的失败都必须在下一步开始前暴露）：
+ *   1. {@link AccountSwitchHooks.cancelInFlight}      取消在途任务（写备份 / 生成归档 / 刷新 token）
+ *   2. close → open scope 绑定的存储句柄（暂存区、恢复点目录、内容寻址仓的 scope 根）
+ *   3. {@link AccountSwitchHooks.clearMemoryState}    清理内存态（会话、缓存、待写队列）
+ *   4. {@link AccountSwitchHooks.inspectScope}        校验新 scope 的暂存区 / 快照索引 / 恢复点
+ *      **互不可见**（新 scope 的视图里不允许出现任何一条不属于它的条目）
+ *
+ * 失败语义：任一步失败 ⇒ **阻止切换完成**（返回 `ok: false`，不是抛半截）：
+ *   · 还没有改动任何状态时失败 ⇒ `rollback: 'not-needed'`，可直接重试；
+ *   · 句柄/内存/校验失败 ⇒ 先关掉新句柄、重开旧句柄、尽可能恢复内存态，再返回
+ *     `rollback: 'restored'`（重试即可）或 `rollback: 'incomplete'`（必须人工介入，不许重试掩盖）。
+ * 一个例外：**取消在途任务不可逆**（一旦取消就不能复活），所以它就排在最前面 —— 取消成功之后
+ * 即使后面失败、切回原 scope，那批任务也必须由调用方重新起，不存在「取消了一半」的状态。
+ *
+ * 本模块刻意不 import 任何东西：`apps/mobile` 只能按包名引 `packages/*`，而账号切换的时序判定
+ * 属于壳层（谁持有句柄谁负责编排）。逐对象的 scope 判定在
+ * `packages/core/src/data-protection/policy/scopeIsolation.ts`（那边管「这段字节属于谁」，
+ * 这边管「换人的那一刻按什么顺序动」）。
+ */
+
+/** 游客（未登录 / 已注销）的设备作用域。
+ *
+ * 取历史值 `default` 而不是新造一个字符串：它已经有本地数据落在下面，
+ * 换名等于让老游客数据变成孤儿（而且没有任何迁移路径）。新代码请用这个常量，不要再写字面量。 */
+export const GUEST_SCOPE_ID = 'default'
+
+/** 被当作「游客作用域」的取值集合（`guest` 为文档/测试里的别名，读旧存档时也要认）。 */
+export const GUEST_SCOPE_IDS: readonly string[] = Object.freeze([GUEST_SCOPE_ID, 'guest'])
+
+export type AccountScopeCode =
+  /** 判定不了「现在是谁」：空串 / 非字符串 / 缺失 scope。 */
+  | 'scope-unknown'
+  /** 声明的 scope 与当前 scope 不一致：跨账号。 */
+  | 'scope-mismatch'
+  /** 两个 scope 落在同一份存储上（同路径 / 同索引键 / 目录嵌套）：隔离根本没成立。 */
+  | 'scope-shared-storage'
+  /** 新 scope 的视图里出现了别的 scope 的条目（暂存区 / 快照索引 / 恢复点目录）。 */
+  | 'scope-leak'
+  /** 要求校验，但没有注入 scope 视图端口：宁可挡住，也不许「假装校验过」。 */
+  | 'scope-verification-missing'
+  /** 取消在途任务这一步就失败了。 */
+  | 'switch-cancel-failed'
+  /** 关旧句柄 / 开新句柄失败。 */
+  | 'switch-handle-failed'
+  /** 清理内存态失败。 */
+  | 'switch-memory-failed'
+  /** 回滚也没能完成：现场是半切的，必须人工处理。 */
+  | 'switch-partial'
+  /** 游客 → 正式账号默认拒绝（不做隐式迁移）。 */
+  | 'guest-migration-denied'
+  /** 批准了迁移但没有审计出口：可审计性是迁移的前提，缺了就不许迁。 */
+  | 'guest-migration-unaudited'
+
+export class AccountScopeError extends Error {
+  readonly code: AccountScopeCode
+
+  constructor(code: AccountScopeCode, detail: string) {
+    super(`account scope (${code}): ${detail}`)
+    this.name = 'AccountScopeError'
+    this.code = code
+  }
+}
+
+/**
+ * scope 规范化：只有「非空字符串（去空白后）」才算已知。
+ * 返回 `null` = **判定不了** —— 调用方必须据此拒绝，不许回落成某个默认账号。
+ */
+export const normalizeScopeId = (raw: unknown): string | null => {
+  if (typeof raw !== 'string') {
+    return null
+  }
+  const trimmed = raw.trim()
+  return trimmed === '' ? null : trimmed
+}
+
+/** 是否游客作用域。未知 scope 一律 `false`（未知 ≠ 游客：未知必须拒绝，游客是合法身份）。 */
+export const isGuestScope = (raw: unknown): boolean => {
+  const scope = normalizeScopeId(raw)
+  return scope !== null && GUEST_SCOPE_IDS.includes(scope)
+}
+
+/**
+ * 断言 `actual`（现场真实 scope）就是 `expected`（调用方声明的 scope）。
+ * 两侧任一未知 → `scope-unknown`；不相等 → `scope-mismatch`。返回规范化的 scope。
+ */
+export const assertScopeMatch = (expected: unknown, actual: unknown, what = 'scope'): string => {
+  const want = normalizeScopeId(expected)
+  if (want === null) {
+    throw new AccountScopeError('scope-unknown', `${what}: expected scope is unknown; refusing`)
+  }
+  const have = normalizeScopeId(actual)
+  if (have === null) {
+    throw new AccountScopeError('scope-unknown', `${what}: actual scope is unknown; refusing`)
+  }
+  if (want !== have) {
+    throw new AccountScopeError('scope-mismatch', `${what}: data belongs to scope ${have}, active scope is ${want}`)
+  }
+  return have
+}
+
+// ───────────────────────────────────────────────────────── 视图（切换第 4 步的输入）
+
+/** 一条「归属某个 scope」的条目（暂存区文件 / 快照索引项 / 恢复点）。 */
+export type ScopeEntry = {
+  readonly id: string
+  readonly scopeId: string
+}
+
+/**
+ * 某个 scope 眼里的存储视图。由调用方（装配层 / 端口）如实给出：
+ * 这里**不猜**，读到什么就报什么 —— 校验的意义正是「把端口说谎的地方抓出来」。
+ */
+export type ScopeStorageView = {
+  /** 该视图所属的 scope（必须与请求的 scope 一致）。 */
+  readonly scopeId: string
+  /** scope 绑定的暂存区根（必须含 scopeKey，且两个 scope 不能相同/嵌套）。 */
+  readonly stagingRoot: string
+  /** scope 绑定的快照索引标识（文件名或键；同样必须按 scope 分开）。 */
+  readonly snapshotIndexKey: string
+  /** 快照索引里看得见的条目（恢复点回收按它决定删谁）。 */
+  readonly snapshotIndex: readonly ScopeEntry[]
+  /** 恢复点目录（API 侧 `catalog.list()` 的返回）。 */
+  readonly recoveryPoints: readonly ScopeEntry[]
+}
+
+// ───────────────────────────────────────────────────────── 切换
+
+export type SwitchContext = {
+  /** 切换前的 scope（游客/未登录为 `GUEST_SCOPE_ID` 或 `null`）。 */
+  readonly from: string | null
+  /** 切换后的 scope（已规范化，必为已知值）。 */
+  readonly to: string
+}
+
+/**
+ * 切换钩子。**全部同步**：让四步之间不许插入一次 `await`。
+ *
+ * 这不是偷懒：切换是一个临界区，只要有任何一步是异步的，「切了一半」就有了发生窗口，
+ * 而半切状态（A 的句柄开着、scope 已是 B）是最难查的一类串味。
+ * 需要异步等待的关闭动作，调用方必须自己在进入本函数**之前**（或在一个同步的 `close()` 里）
+ * 完成，别把 await 塞进临界区。
+ */
+export type AccountSwitchHooks = {
+  /** 1. 取消在途任务，返回被取消的条数（用于「真的取消了」的断言）。 */
+  cancelInFlight?: (ctx: SwitchContext) => number | void
+  /** 2a. 关掉属于 `scopeId` 的存储句柄（暂存区 / 索引 / 内容寻址仓的 scope 根）。 */
+  closeScopeHandles?: (scopeId: string) => void
+  /** 2b. 打开 `scopeId` 的存储句柄。失败必须抛（不能静默返回「没打开」）。 */
+  openScopeHandles?: (scopeId: string) => void
+  /** 3. 清理内存态（会话、缓存、待写队列）。 */
+  clearMemoryState?: (ctx: SwitchContext) => void
+  /** 回滚时尽量把内存态恢复（做不到就让回滚如实报 `incomplete`）。 */
+  restoreMemoryState?: (ctx: SwitchContext) => void
+  /** 4. 如实读出 `scopeId` 的存储视图（暂存区 / 索引 / 恢复点目录）。 */
+  inspectScope?: (scopeId: string) => ScopeStorageView
+}
+
+export type AccountSwitchOptions = {
+  /**
+   * 要求第 4 步必须真的校验过。
+   * 装配层自己能给 `inspectScope` 时传 `true`（生产应当如此）；给不了就必须如实
+   * 得到 `verified: false`，而不是靠这一层「默认安全」。
+   */
+  readonly requireVerification?: boolean
+}
+
+export type AccountSwitchStep =
+  | 'cancel-in-flight'
+  | 'close-handles'
+  | 'open-handles'
+  | 'clear-memory'
+  | 'verify-isolation'
+
+export type AccountSwitchFailure = {
+  readonly ok: false
+  readonly from: string | null
+  readonly to: string | null
+  readonly code: AccountScopeCode
+  readonly detail: string
+  readonly cancelled: number
+  /** not-needed = 还没动过现场；restored = 已回到切换前；incomplete = 半切，需人工。 */
+  readonly rollback: 'not-needed' | 'restored' | 'incomplete'
+  readonly retryable: boolean
+  readonly steps: readonly AccountSwitchStep[]
+}
+
+export type AccountSwitchSuccess = {
+  readonly ok: true
+  readonly from: string | null
+  readonly to: string
+  readonly cancelled: number
+  /** 第 4 步是否真的跑过（`false` 只代表这层没校验，不代表隔离成立）。 */
+  readonly verified: boolean
+  readonly steps: readonly AccountSwitchStep[]
+}
+
+export type AccountSwitchResult = AccountSwitchSuccess | AccountSwitchFailure
+
+const describe = (error: unknown): string =>
+  error instanceof Error ? error.message : typeof error === 'string' ? error : 'unknown error'
+
+/** 路径 A 是否是 B 的前缀（含相等）—— 用来抓「B 的目录嵌在 A 的目录里」。 */
+const overlapsPath = (a: string, b: string): boolean => {
+  if (a === b) {
+    return true
+  }
+  const norm = (path: string): string => path.replace(/[\\/]+$/, '')
+  const left = norm(a)
+  const right = norm(b)
+  return left.startsWith(`${right}/`) || right.startsWith(`${left}/`)
+}
+
+const entriesOutside = (entries: readonly ScopeEntry[], scopeId: string): readonly string[] =>
+  entries.filter((entry) => normalizeScopeId(entry.scopeId) !== scopeId).map((entry) => `${entry.scopeId}:${entry.id}`)
+
+/**
+ * 第 4 步的判定本体：新 scope 的视图里**不许**出现任何不属于它的东西。
+ * 返回 `null` = 通过；返回 `{ code, detail }` = 拒绝。
+ */
+const judgeView = (
+  next: string,
+  prev: string | null,
+  prevView: ScopeStorageView | null,
+  view: ScopeStorageView,
+): { readonly code: AccountScopeCode; readonly detail: string } | null => {
+  if (normalizeScopeId(view.scopeId) !== next) {
+    return { code: 'scope-mismatch', detail: `scope view reports ${String(view.scopeId)}, expected ${next}` }
+  }
+  if (normalizeScopeId(view.stagingRoot) === null) {
+    return { code: 'scope-shared-storage', detail: 'scope view has no staging root: staging area is unscoped' }
+  }
+  if (normalizeScopeId(view.snapshotIndexKey) === null) {
+    return { code: 'scope-shared-storage', detail: 'scope view has no snapshot index key: index is unscoped' }
+  }
+  if (prev !== null && prev !== next && prevView !== null) {
+    if (overlapsPath(view.stagingRoot, prevView.stagingRoot)) {
+      return {
+        code: 'scope-shared-storage',
+        detail: `staging roots overlap between ${prev} and ${next} (${prevView.stagingRoot} / ${view.stagingRoot})`,
+      }
+    }
+    if (view.snapshotIndexKey === prevView.snapshotIndexKey) {
+      return {
+        code: 'scope-shared-storage',
+        detail: `snapshot index key ${view.snapshotIndexKey} is shared by ${prev} and ${next}`,
+      }
+    }
+  }
+  const leakedIndex = entriesOutside(view.snapshotIndex, next)
+  if (leakedIndex.length > 0) {
+    return { code: 'scope-leak', detail: `snapshot index of ${next} exposes foreign entries: ${leakedIndex.join(', ')}` }
+  }
+  const leakedPoints = entriesOutside(view.recoveryPoints, next)
+  if (leakedPoints.length > 0) {
+    return {
+      code: 'scope-leak',
+      detail: `recovery point catalogue of ${next} exposes foreign entries: ${leakedPoints.join(', ')}`,
+    }
+  }
+  if (prevView !== null) {
+    const backflow = prevView.snapshotIndex.filter((entry) => normalizeScopeId(entry.scopeId) === next)
+    if (backflow.length > 0) {
+      return {
+        code: 'scope-leak',
+        detail: `snapshot index of ${String(prev)} exposes entries of ${next}: ${backflow.map((e) => e.id).join(', ')}`,
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * 账号切换：四步按序执行，任一步失败即**阻止切换完成**。
+ *
+ * 纯函数（不持有状态）：`prev`/`next` 由调用方给，全部副作用都在注入的钩子上。
+ * 需要「记住当前 scope」的场景用 {@link createAccountScopeGuard}。
+ */
+export const onAccountSwitch = (
+  prev: unknown,
+  next: unknown,
+  hooks: AccountSwitchHooks,
+  options: AccountSwitchOptions = {},
+): AccountSwitchResult => {
+  const from = normalizeScopeId(prev)
+  const to = normalizeScopeId(next)
+  const steps: AccountSwitchStep[] = []
+  const empty = (code: AccountScopeCode, detail: string, rollback: AccountSwitchFailure['rollback'], retryable: boolean): AccountSwitchFailure => ({
+    ok: false,
+    from,
+    to,
+    code,
+    detail,
+    cancelled: 0,
+    rollback,
+    retryable,
+    steps: [...steps],
+  })
+
+  // 判定不了新 scope：一个字节都不要动（不是「切到 default」）。
+  if (to === null) {
+    return empty('scope-unknown', 'next scope is unknown (empty / non-string): refusing to switch', 'not-needed', true)
+  }
+  // prev 未知（例如启动时还没读会话）：不算错误，但也不许「假装有旧 scope」——
+  // 没有旧 scope 就没有旧句柄可关，取消在途任务与清理内存态照做（它们与 scope 无关）。
+  const prevScope = from
+
+  // ── 1. 取消在途任务
+  let cancelled = 0
+  try {
+    const outcome = hooks.cancelInFlight?.({ from: prevScope, to })
+    cancelled = typeof outcome === 'number' && Number.isFinite(outcome) ? outcome : 0
+  } catch (error) {
+    return empty('switch-cancel-failed', `cancel in-flight failed: ${describe(error)}`, 'not-needed', true)
+  }
+  steps.push('cancel-in-flight')
+
+  const prevView: ScopeStorageView | null =
+    prevScope === null || prevScope === to || hooks.inspectScope === undefined
+      ? null
+      : hooks.inspectScope(prevScope)
+
+  // 回滚：关掉新句柄 → 重开旧句柄 → 尽量恢复内存态。返回是否真的回到了切换前。
+  const rollback = (cause: { code: AccountScopeCode; detail: string }, opened: boolean): AccountSwitchFailure => {
+    const problems: string[] = []
+    if (opened) {
+      try {
+        hooks.closeScopeHandles?.(to)
+      } catch (error) {
+        problems.push(`close new handles: ${describe(error)}`)
+      }
+    }
+    if (prevScope !== null && prevScope !== to) {
+      try {
+        hooks.openScopeHandles?.(prevScope)
+      } catch (error) {
+        problems.push(`reopen old handles: ${describe(error)}`)
+      }
+    }
+    try {
+      hooks.restoreMemoryState?.({ from: prevScope, to })
+    } catch (error) {
+      problems.push(`restore memory state: ${describe(error)}`)
+    }
+    if (problems.length === 0) {
+      return {
+        ok: false,
+        from: prevScope,
+        to,
+        code: cause.code,
+        detail: `${cause.detail}（已回滚到 ${String(prevScope)}，可重试）`,
+        cancelled,
+        rollback: 'restored',
+        retryable: true,
+        steps: [...steps],
+      }
+    }
+    return {
+      ok: false,
+      from: prevScope,
+      to,
+      code: 'switch-partial',
+      detail: `${cause.detail}；回滚未完成：${problems.join('; ')}`,
+      cancelled,
+      rollback: 'incomplete',
+      retryable: false,
+      steps: [...steps],
+    }
+  }
+
+  // ── 2. 关旧句柄 → 开新句柄
+  const mustReopen = prevScope !== null && prevScope !== to
+  if (mustReopen) {
+    try {
+      hooks.closeScopeHandles?.(prevScope)
+    } catch (error) {
+      return {
+        ok: false,
+        from: prevScope,
+        to,
+        code: 'switch-handle-failed',
+        detail: `close scope handles of ${prevScope} failed: ${describe(error)}`,
+        cancelled,
+        // 旧句柄没关成：现场仍是旧 scope，什么都没变。
+        rollback: 'not-needed',
+        retryable: true,
+        steps: [...steps],
+      }
+    }
+    steps.push('close-handles')
+  }
+
+  try {
+    hooks.openScopeHandles?.(to)
+  } catch (error) {
+    return rollback({ code: 'switch-handle-failed', detail: `open scope handles of ${to} failed: ${describe(error)}` }, false)
+  }
+  steps.push('open-handles')
+
+  // ── 3. 清理内存态
+  try {
+    hooks.clearMemoryState?.({ from: prevScope, to })
+  } catch (error) {
+    return rollback({ code: 'switch-memory-failed', detail: `clear memory state failed: ${describe(error)}` }, true)
+  }
+  steps.push('clear-memory')
+
+  // ── 4. 校验新 scope 的暂存区 / 索引 / 恢复点互不可见
+  if (hooks.inspectScope === undefined) {
+    if (options.requireVerification === true) {
+      return rollback(
+        { code: 'scope-verification-missing', detail: 'requireVerification=true but no inspectScope hook was injected' },
+        true,
+      )
+    }
+    // 没校验能力：如实报 verified=false，不冒充隔离成立。
+    return { ok: true, from: prevScope, to, cancelled, verified: false, steps: [...steps] }
+  }
+
+  let view: ScopeStorageView
+  try {
+    view = hooks.inspectScope(to)
+  } catch (error) {
+    return rollback(
+      { code: 'scope-verification-missing', detail: `inspect scope ${to} failed: ${describe(error)}` },
+      true,
+    )
+  }
+  const verdict = judgeView(to, prevScope, prevView, view)
+  if (verdict !== null) {
+    return rollback(verdict, true)
+  }
+  steps.push('verify-isolation')
+
+  return { ok: true, from: prevScope, to, cancelled, verified: true, steps: [...steps] }
+}
+
+// ───────────────────────────────────────────────────────── 游客 → 正式账号
+
+export type GuestMigrationAudit = {
+  readonly from: string
+  readonly to: string
+  readonly at: number
+  /** 批准迁移的政策/工单引用（空值不许迁移 —— 否则「谁批准的」无从追溯）。 */
+  readonly policyRef: string
+  readonly reason: string
+  /** 已知会被搬走的对象数（未知就如实写 0，不猜）。 */
+  readonly objectCount: number
+}
+
+export type GuestMigrationOptions = {
+  /** 产品侧显式批准（缺省 = 拒绝）。两个字段都必须非空。 */
+  readonly approve?: { readonly policyRef?: unknown; readonly reason?: unknown }
+  /** 审计出口：迁移必须留下可查记录。没给就等于不许迁。 */
+  readonly audit?: (record: GuestMigrationAudit) => void
+  readonly now?: () => number
+  /** 本次迁移涉及的对象数（装配层自己知道就填）。 */
+  readonly objectCount?: number
+}
+
+export type GuestMigrationDenied = {
+  readonly ok: false
+  readonly from: string | null
+  readonly to: string | null
+  readonly code: AccountScopeCode
+  readonly reason: string
+}
+
+export type GuestMigrationApproved = {
+  readonly ok: true
+  readonly from: string
+  readonly to: string
+  readonly explicit: true
+  readonly audit: GuestMigrationAudit
+}
+
+export type GuestMigrationDecision = GuestMigrationApproved | GuestMigrationDenied
+
+/**
+ * 游客 → 正式用户：**默认拒绝**，并给出原因。
+ *
+ * 为什么默认拒绝：游客数据与账号数据是两个 scope。若「登录后自动继承游客数据」，
+ * 那么 (a) 同一台设备上下一个登录的账号会拿到前一个游客的内容，(b) 「这条数据属于谁」
+ * 从此只能靠时间猜测 —— 备份、墓碑、附件引用计数都会跟着错。
+ *
+ * 只有产品**显式批准**（`approve.policyRef` + `approve.reason` 都非空）**且**给了审计出口时才允许，
+ * 且返回的是「显式的、可审计的迁移记录」，不是把两个 scope 悄悄并成一个。
+ */
+export const guestToAccount = (prev: unknown, next: unknown, options: GuestMigrationOptions = {}): GuestMigrationDecision => {
+  const from = normalizeScopeId(prev)
+  const to = normalizeScopeId(next)
+  const deny = (code: AccountScopeCode, reason: string): GuestMigrationDenied => ({ ok: false, from, to, code, reason })
+
+  if (from === null || to === null) {
+    return deny('scope-unknown', '游客/账号任一 scope 未知：无法判定归属，拒绝迁移')
+  }
+  if (to === from || isGuestScope(to)) {
+    return deny('scope-mismatch', `${to} 不是正式账号 scope（或与原 scope 相同）：这不是游客转正式账号`)
+  }
+  if (!isGuestScope(from)) {
+    return deny('scope-mismatch', `${from} 不是游客 scope：账号之间的切换走 onAccountSwitch，不走迁移`)
+  }
+
+  const policyRef = normalizeScopeId(options.approve?.policyRef)
+  const reason = normalizeScopeId(options.approve?.reason)
+  if (policyRef === null || reason === null) {
+    return deny(
+      'guest-migration-denied',
+      '游客数据不随登录迁移（默认拒绝）：迁移会让后续账号继承上一个游客的内容，且归属只能靠时间猜测。' +
+        '如产品批准，必须显式提供 approve.policyRef + approve.reason 与 audit 出口',
+    )
+  }
+  if (options.audit === undefined) {
+    return deny(
+      'guest-migration-unaudited',
+      '批准了游客迁移但没有审计出口（audit）：可审计是迁移的前提，缺了就只能拒绝',
+    )
+  }
+
+  const at = (options.now ?? Date.now)()
+  const objectCount = typeof options.objectCount === 'number' && options.objectCount >= 0 ? options.objectCount : 0
+  const record: GuestMigrationAudit = { from, to, at, policyRef, reason, objectCount }
+  options.audit(record)
+  return { ok: true, from, to, explicit: true, audit: record }
+}
+
+// ───────────────────────────────────────────────────────── 有状态的守卫（装配层用）
+
+export type AccountScopeGuard = {
+  /** 当前活动 scope（`null` = 还没判定过 / 未登录且未指定游客 scope）。 */
+  current(): string | null
+  /** 切到 `next`：内部用上一次的 `current()` 当 `prev`，成功后更新 `current()`。 */
+  switchTo(next: unknown, options?: AccountSwitchOptions): AccountSwitchResult
+  /** 断言现场就是 `expected`：不一致就抛（`AccountScopeError`）。 */
+  assertCurrent(expected: unknown, what?: string): string
+}
+
+/**
+ * 有状态的守卫：只在成功切换后记住新 scope —— 失败（含回滚）时 `current()` 保持旧值，
+ * 「切了一半」从这一层的状态上也读不出来。
+ */
+export const createAccountScopeGuard = (
+  hooks: AccountSwitchHooks,
+  initial: unknown = null,
+): AccountScopeGuard => {
+  let active = normalizeScopeId(initial)
+  return {
+    current: () => active,
+    switchTo(next: unknown, options: AccountSwitchOptions = {}): AccountSwitchResult {
+      const result = onAccountSwitch(active, next, hooks, options)
+      if (result.ok) {
+        active = result.to
+      }
+      return result
+    },
+    assertCurrent(expected: unknown, what = 'scope'): string {
+      return assertScopeMatch(expected, active, what)
+    },
+  }
+}

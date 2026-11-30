@@ -20,3 +20,10 @@
  *                              被 `w11-01` 的「垫片仍在根 src」断言钉住。
  */
 export * from './driver.js'
+
+/**
+ * 单调 revision（P0-05 复审）：**所有核心写入共用的写入序号**，用于「备份采集期间有没有变」的判据。
+ * 放在这里而不是新开一个 `./storage/revision` 子路径：它本来就是驱动端口上的一层包装
+ * （`createRevisionStore({ driver }).driver`），跟着驱动入口走，调用方不必多记一个子路径。
+ */
+export * from '../revision.js'

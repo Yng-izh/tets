@@ -6,8 +6,11 @@
  *   2. 受保护恢复点（`protectIds`）+ 恢复写回闭环（`executeRestoreFlow`）：确认 → 安全备份 →
  *      读回备份集并通过 `writeBackRestoredData` / `sessionStore` 真正写回存储 → 回读校验 →
  *      将目标恢复点加入 `protectIds` 豁免保留策略清理；
- *   3. 归档导入六类错误逐类诊断（`executeArchiveImport` / `inspectArchiveImport`）：
- *      非 ZIP / 空包 / 清单不在首位 / 截断 / 路径穿越 `../evil.json` / 同名条目；
+ *   3. **L4 加密归档入口（用户主动）**：导出 = 当场输入口令 → AES-256-GCM 加密 → 系统分享面板；
+ *      导入 = 选文件 → 口令解密 → 六类逐类诊断（`inspectArchiveImport`，与 `protectionRuntime`
+ *      的 `executeArchiveImport` 同一套口径）→ core `inspectArchive` → 全量摘要核对 → 预览 →
+ *      用户确认 → 既有事务写库。非 ZIP / 空包 / 清单不在首位 / 截断 / 路径穿越 `../evil.json` /
+ *      同名条目逐类给结论；明文归档的同一套诊断仍走 `executeArchiveImport`（设置页入口）；
  *   4. 保留启动恢复报告（`runtime.startupRecovery`）与安全模式横幅（`view.safeMode`）组合展示，
  *      确保与 W11-08 启动闭环完全兼容。
  */
@@ -28,6 +31,10 @@ import {
   executeBackupNow,
   executeRestoreFlow,
 } from '../../src/presentation/data-protection/protectionRuntime.js'
+import {
+  describeProtectionArchiveWiring,
+  useProtectionArchive,
+} from '../../src/presentation/data-protection/useProtectionArchive.js'
 import type { RecoveryPointInput } from '../../src/presentation/data-protection/recoveryPointsView.js'
 import type { RestoreResultView } from '../../src/presentation/data-protection/restoreFlow.js'
 import { planRestore } from '../../src/presentation/data-protection/restoreFlow.js'
@@ -89,14 +96,24 @@ export default function DataProtectionRoute(): ReactNode {
   /** 恢复进行中：确认按钮置灰，避免重复点出两轮写回 */
   const [restoreBusy, setRestoreBusy] = useState(false)
 
+  /**
+   * 归档入口的接线状态。**由真实端口算出来**（history 用例 + 宿主 WebCrypto + ZIP + 分享出口），
+   * 不是常量：缺一项就报未接线，界面同步禁用按钮并逐条说明缺什么。
+   * 明文归档在本屏没有入口（在「设置 → 数据管理」），所以那一项如实是 false。
+   */
+  const archiveWiring = useMemo(
+    () => describeProtectionArchiveWiring(runtime.container),
+    [runtime.container],
+  )
+
   const deps: ScreenDeps = useMemo(
     () => ({
       surface: runtime.container === null ? null : runtime.container.features.dataProtection,
       readOnly: runtime.readOnly,
       now: () => Date.now(),
-      archives: { encryptedWired: false, plaintextWired: false },
+      archives: { encryptedWired: archiveWiring.wired, plaintextWired: false },
     }),
-    [runtime.container, runtime.readOnly],
+    [runtime.container, runtime.readOnly, archiveWiring.wired],
   )
 
   const reload = useCallback(() => {
@@ -161,17 +178,7 @@ export default function DataProtectionRoute(): ReactNode {
     }
   }, [selectedId, pointsInput, unreadable, protectIds, restoreResult])
 
-  const archiveView: ProtectionArchiveView = useMemo(
-    () => ({
-      exportHintKey: 'protection.archive.export.hint',
-      importHintKey: 'protection.archive.import.hint',
-      // 本版既没有文件选择器也没有分享端口：六类导入诊断没有包可校验，两项都不报「通过」
-      importError: null,
-      importOkText: null,
-      importOkKey: null,
-    }),
-    [],
-  )
+
 
   const onBackupNow = useCallback(() => {
     setActionNotice(null)
@@ -289,23 +296,29 @@ export default function DataProtectionRoute(): ReactNode {
     })
   }, [selectedId, restoreBusy, restoreView.plan, pointsInput, unreadable, protectIds, view?.readOnly, runtime.readOnly, runtime.container, reload])
 
-  const onExport = useCallback(() => {
-    // 本版没有注入分享 / SAF 端口（`expo-sharing` 未接线），加密归档密钥槽也没落地：
-    // 不假装导出成功，也不调一个必然抛 unavailable 的导出 —— 给一句如实的说明。
-    setActionNotice({
-      ok: false,
-      text: '本版暂不支持导出到系统分享：加密归档与分享端口都还没接线，按钮先占位。',
-    })
-  }, [])
+  /**
+   * L4 加密归档：口令 → 加密 → 系统分享（导出）/ 选文件 → 口令 → 预览 → 确认（导入）。
+   * 状态机与端口全在 `useProtectionArchive`，这里只把它的出口接到屏幕上。
+   * `onImported` 传 `reload`：导入改了会话数，保护状态必须重算。
+   */
+  const archive = useProtectionArchive({
+    readOnly: runtime.readOnly,
+    translate: (key) => translateUntrusted(key),
+    onImported: reload,
+  })
 
-  const onImport = useCallback(() => {
-    // 六类校验要拿到真实的包才能跑。本版还没接文件选择器：不跑一次注定失败的「空包」校验
-    // （那会让用户永远只看到「不是有效的 ZIP 包」），而是说清为什么现在还不能导入。
-    setActionNotice({
-      ok: false,
-      text: '本版还没接文件选择器，无法导入归档：没有选中的包，也就不会写回任何数据。',
-    })
-  }, [])
+  const archiveView: ProtectionArchiveView = {
+    exportHintKey: 'protection.archive.export.hint',
+    importHintKey: 'protection.archive.import.hint',
+    wired: archive.state.wired,
+    missing: archive.state.missing,
+    busyText: archive.state.busyText,
+    prompt: archive.state.prompt,
+    previewText: archive.state.previewText,
+    previewWarnings: archive.state.previewWarnings,
+    receipt: archive.state.receipt,
+    notice: archive.state.notice,
+  }
 
   if (view === null) {
     return (
@@ -350,8 +363,12 @@ export default function DataProtectionRoute(): ReactNode {
         t={(key) => translateUntrusted(key)}
         insets={{ top: 0, bottom: 0 }}
         onBackupNow={onBackupNow}
-        onExport={onExport}
-        onImport={onImport}
+        onExport={archive.onExport}
+        onImport={archive.onImport}
+        onArchivePassphraseChange={archive.onChangePassphrase}
+        onArchivePassphraseSubmit={archive.onSubmitPassphrase}
+        onArchiveConfirmImport={archive.onConfirmImport}
+        onArchiveCancel={archive.onCancel}
         onSelectPoint={(id) => {
           setRestoreResult(null)
           setSelectedId(id)

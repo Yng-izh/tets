@@ -32,12 +32,13 @@ import { useReducedMotion } from 'react-native-reanimated'
 import { ActivityIndicator, AppState, Appearance, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
 
 import endpointsConfig from '../../../config/endpoints.json'
-import { createNativeFilePort } from '../../../src/infrastructure/platform/native/filePortNative.js'
+import { createNativeFilePort } from '@jingluo/infrastructure/filesystem/native'
 import { createNativeNetworkPort } from '../../../src/infrastructure/platform/native/netSseNative.js'
 import { createNativeSecureStore } from '../../../src/infrastructure/platform/native/secureStoreNative.js'
 import { createExpoSqliteDriver } from '../../../src/infrastructure/storage/sqlite/expoSqliteDriver.js'
 import { applySqliteSchema } from '../../../src/infrastructure/storage/sqlite/schema.js'
 import { translateUntrusted } from '../../../src/i18n/index.js'
+import { readPersistedTombstones } from '../../../src/services/chat/protection/tombstoneStore.js'
 import {
   describeBootState,
   mayRenderMainUi,
@@ -51,6 +52,13 @@ import { restoreAccountSession } from '../src/presentation/accounts/sessionResto
 import { attachSettingsPersistence, useSettingsStore } from '../src/presentation/settings/settingsStore.js'
 import { createChatScreenPorts, recoverInterruptedReplies } from '../src/presentation/chat/chatScreenWiring.js'
 import { assembleFullMobileEnvironment } from '../src/shell/adapters/productionAssembly.js'
+import {
+  BootDatabaseRefusedError,
+  createBootPorts,
+  describeBootPortDecisions,
+  openDatabaseAfterLegacyProbe,
+  resolveLegacyProbeBridge,
+} from '../src/shell/adapters/bootPorts.js'
 import { createProductionPlatformPorts } from '../src/shell/adapters/productionPorts.js'
 import { startShell } from '../src/shell/bootController'
 import type { ShellEnvironmentLoader, ShellResult, ShellState } from '../src/shell/bootController'
@@ -77,11 +85,42 @@ const resolveMobilePlatform = (): MobilePlatform => {
 }
 
 const createProductionHostLoader = (onSessionLost: () => void): ShellEnvironmentLoader => async () => {
-  const driver = await createExpoSqliteDriver({ databaseName: 'jingluo-main.db' })
-  await applySqliteSchema(driver, { now: () => Date.now() })
+  // 平台端口先备好：这四件都不碰数据库文件，可以在「探测旧库」之前构造。
   const network = createNativeNetworkPort()
   const secureStore = createNativeSecureStore()
   const files = createNativeFilePort()
+
+  // ① 三件安全能力的实情（P0-01 durableFiles / P0-03 readTombstones / P0-02 legacyProbe）。
+  //    能拿到真实现就注入；拿不到就显式 blocked + 真实原因（口径见 `src/shell/adapters/bootPorts.ts`）。
+  const bootPorts = createBootPorts({
+    files,
+    // 旧库探测桥：Expo 侧还没接（`resolveLegacyProbeBridge()` 如实返回 undefined），于是 probe()
+    // 返回 capability-blocked，预检据此拒绝打开新库 —— 不建空库、不把「不知道」说成「全新安装」。
+    legacyProbeChannel: resolveLegacyProbeBridge(),
+    // 墓碑：直接给 `tombstoneStore` 的持久化读。读不出来它就抛，装配层的保护操作据此拒绝；
+    // 这里**不**包成 `async () => []` —— 那等于替用户回答「本机没删过东西」。
+    readTombstones: () => readPersistedTombstones(),
+  })
+  for (const line of describeBootPortDecisions(bootPorts.decisions)) {
+    console.warn(`[boot] 端口 ${line}`)
+  }
+
+  // ② 顺序（P0-02）：**先探测旧库 → 拿到结论 → 只有允许才打开 SQLite / 执行 schema 初始化**。
+  //    修复前是先 `createExpoSqliteDriver()` + `applySqliteSchema()`、再谈探测：那会在盘上留下一个
+  //    结构完整而内容为空的新库，把「旧数据到底在不在」这个判定依据覆盖掉 —— 下一次启动只会看到
+  //    一个可用的新库，「不知道」就被静默洗成「全新安装」。所以 open / initSchema 收进这个闸门。
+  const opened = await openDatabaseAfterLegacyProbe(bootPorts.legacyProbe, {
+    open: () => createExpoSqliteDriver({ databaseName: 'jingluo-main.db' }),
+    initSchema: async (driver) => {
+      await applySqliteSchema(driver, { now: () => Date.now() })
+    },
+  })
+  if (opened.kind === 'refused') {
+    // 拒绝是一种结论：带上 code（`legacy-store-capability-blocked` 等）与真实原因交给启动序列，
+    // 由它落成 `blocked` 并进 RescueScreen —— 不在这里清库、也不兜底建空库。
+    throw new BootDatabaseRefusedError(opened)
+  }
+  const driver = opened.driver
   // 平台端口**只能**是真实现或「明确不可用」，不许再挂测试替身（Phase 5 病灶 4）：
   //   · lifecycle —— 接 RN `AppState`（真实现；连通性因未装 NetInfo 而如实报 degraded）；
   //   · clipboardAudio / checkout / deviceIdentity / appUpdate —— 原生模块尚未迁入，
@@ -109,6 +148,9 @@ const createProductionHostLoader = (onSessionLost: () => void): ShellEnvironment
     translate: (key) => translateUntrusted(key),
     // 会话真失效（refresh 被服务端拒）才会走到这里；真刷新逻辑在 `adapters/accounts.ts` 的默认 token 源里。
     onSessionLost,
+    // 三件安全能力的装配入参（P0-01 内容寻址 / P0-02 旧库探测 / P0-03 墓碑读口）：
+    // 缺的键不出现，装配层因此走它自己的 fail-closed 分支，而不是「看起来成功」。
+    ...bootPorts.hostInputs,
   })
   // WP-C：把启动恢复的进程级端口接上（此前全仓零调用点 ⇒ `runStartupRecovery()` 只会报 not-wired）。
   // 用的是同一个 `sessions.store` 实例 —— 容器随后由 `composeRoot(env)` 装配，拿到的正是这份 apply 过的

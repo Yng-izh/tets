@@ -281,7 +281,7 @@ test('§1 非法输入直接拒绝（重复 id / 空 id / 非字节附件），�
 
 test('结构断言：适配器不 import expo-file-system / react-native / @capacitor（跨平台只经 FilePort）', async () => {
   const source = await readFile(
-    path.join(ROOT, 'src/infrastructure/backup/privateDirBackupAdapter.ts'),
+    path.join(ROOT, 'packages/infrastructure/src/backup/private-dir-adapter.ts'),
     'utf8'
   )
   // 只看 import 语句：文件头注释里会**提到**这些包名（说明为什么不许用），那不是依赖。
@@ -294,6 +294,6 @@ test('结构断言：适配器不 import expo-file-system / react-native / @capa
     assert.equal(imports.includes(forbidden), false, `不许 import ${forbidden}（平台差异只能经端口注入）`)
   }
   assert.match(imports, /from 'fflate'/, 'zip 用仓内已有的 fflate')
-  assert.match(imports, /from '\.\.\/\.\.\/services\/platform\/filePort\.js'/, '文件能力只经 FilePort 端口')
+  assert.match(imports, /from '@jingluo\/contracts\/files'/, '文件能力只经 FilePort 端口')
   assert.equal(/require\s*\(/.test(source), false, '不许用 require（静态扫描会被绕过）')
 })

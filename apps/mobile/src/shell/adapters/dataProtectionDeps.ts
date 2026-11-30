@@ -626,13 +626,26 @@ export const createMobileDataProtectionDeps = (
     ...(keyRef === undefined ? {} : { keyRef }),
   })
 
-  const journal = createStagingJournal({
-    files: input.files,
-    rename,
-    root: stagingRoot,
-    scopeId: scopeOf(),
-    name: 'restore',
-  })
+  /**
+   * 暂存 journal 的路径是 `<stagingRoot>/<scopeKey(scopeId)>/restore.journal.json`。
+   *
+   * **绝不能在构造时求值**：`scopeOf()` 只冻结一次的话，切号之后 journal 仍指向旧 scope 的键，
+   * 于是切号后写下的暂存记录 / 撤销记录会落进上一个账号的恢复路径（P0-06 的串味路径之一）。
+   * 所以这里按「调用时解析当前 scope」实现（与同文件其它 `scopeOf()` 调用点同一口径），
+   * 按 scopeKey 缓存：同一 scope 复用同一份 journal，scope 一变立刻换成新 scope 的 journal。
+   */
+  let journalCache: { scopeKey: string; journal: ReturnType<typeof createStagingJournal> } | null = null
+  const journalOf = (): ReturnType<typeof createStagingJournal> => {
+    const scopeId = scopeOf()
+    const key = scopeKeyOf(scopeId)
+    if (journalCache === null || journalCache.scopeKey !== key) {
+      journalCache = {
+        scopeKey: key,
+        journal: createStagingJournal({ files: input.files, rename, root: stagingRoot, scopeId, name: 'restore' }),
+      }
+    }
+    return journalCache.journal
+  }
 
   let lastWriteAt: number | null = null
   let txCounter = 0
@@ -996,7 +1009,7 @@ export const createMobileDataProtectionDeps = (
     readonly attachments: readonly UndoAttachment[]
   }
 
-  const undoPath = (txId: string): string => journal.pathOf(`undo/${txId}.json`)
+  const undoPath = (txId: string): string => journalOf().pathOf(`undo/${txId}.json`)
 
   const readUndo = async (txId: string): Promise<UndoRecord | undefined> => {
     try {
@@ -1063,7 +1076,7 @@ export const createMobileDataProtectionDeps = (
    *   · `committed` ⇒ 已提交，如实返回。
    */
   const recoverPending = async (): Promise<RecoveryNote> => {
-    const record = await journal.read()
+    const record = await journalOf().read()
     if (record === null) {
       return { state: 'none', note: '没有未完成的恢复事务' }
     }
@@ -1081,7 +1094,7 @@ export const createMobileDataProtectionDeps = (
         )
       }
       const problems = await applyUndo(undo)
-      await journal.write({
+      await journalOf().write({
         ...record,
         state: 'rolled-back',
         updatedAt: now(),
@@ -1100,7 +1113,7 @@ export const createMobileDataProtectionDeps = (
         note: problems.length === 0 ? '上次恢复未提交，已回滚到旧数据' : `上次恢复未提交，回滚有残留：${problems.join('; ')}`,
       }
     }
-    await journal.write({ ...record, state: 'rolled-back', updatedAt: now(), note: '暂存区已就位但主库未动，按未提交处理' })
+    await journalOf().write({ ...record, state: 'rolled-back', updatedAt: now(), note: '暂存区已就位但主库未动，按未提交处理' })
     return { state: 'rolled-back', note: '上次恢复停在暂存阶段（主库未动），已标记回滚' }
   }
 
@@ -1131,7 +1144,7 @@ export const createMobileDataProtectionDeps = (
   ): Promise<RestorePortResult> => {
     const scopeId = scopeOf()
     const txId = nextTxId()
-    const stagingBase = journal.pathOf(`staging/${txId}`)
+    const stagingBase = journalOf().pathOf(`staging/${txId}`)
 
     type Staged = { readonly id: string; readonly path: string; readonly sha256: string; readonly byteLength: number }
     const staged: Staged[] = []
@@ -1169,7 +1182,7 @@ export const createMobileDataProtectionDeps = (
 
     const planDigest = await planDigestOf(targetId, planRefs)
     try {
-      await journal.write({
+      await journalOf().write({
         schema: 1,
         operation: 'restore',
         scopeId,
@@ -1205,7 +1218,7 @@ export const createMobileDataProtectionDeps = (
       }
     }
     if (problems.length > 0) {
-      await journal.write({
+      await journalOf().write({
         schema: 1,
         operation: 'restore',
         scopeId,
@@ -1251,7 +1264,7 @@ export const createMobileDataProtectionDeps = (
     }
     try {
       await writeUndo(undo)
-      await journal.write({
+      await journalOf().write({
         schema: 1,
         operation: 'restore',
         scopeId,
@@ -1274,7 +1287,7 @@ export const createMobileDataProtectionDeps = (
     let restoredFiles = 0
     const writeProblem = async (phase: string, code: string, detail: string): Promise<RestorePortResult> => {
       const undoProblems = await applyUndo(undo)
-      await journal.write({
+      await journalOf().write({
         schema: 1,
         operation: 'restore',
         scopeId,
@@ -1390,7 +1403,7 @@ export const createMobileDataProtectionDeps = (
 
     // ── ⑥ 提交：journal 标 committed（这是「本次恢复成立」的唯一标记），再清暂存区
     const committedAt = now()
-    await journal.write({
+    await journalOf().write({
       schema: 1,
       operation: 'restore',
       scopeId,

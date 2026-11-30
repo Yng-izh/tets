@@ -52,81 +52,156 @@ const wordToHex = (word: number): string => {
   return out
 }
 
-/**
- * 标准 SHA-256：`bytes` → 64 个十六进制字符（小写，无前缀）。
- *
- * 填充规则（§5.1.1）：原文 → 一个 `0x80` → 若干 `0x00` → 8 字节**大端**比特长度，
- * 总长补齐到 64 字节整数倍。注意 `bytes.length % 64 >= 56` 时必须再开一整块 ——
- * 少开一块算出来的仍是「漂亮的 64 位 hex」，那正是「长度够」判据抓不到的错。
- */
-export const sha256Hex = (bytes: Uint8Array): string => {
-  const bitLength = bytes.length * 8
-  const paddedLength = Math.ceil((bytes.length + 9) / 64) * 64
-  const buffer = new Uint8Array(paddedLength)
-  buffer.set(bytes)
-  buffer[bytes.length] = 0x80
-  const view = new DataView(buffer.buffer)
-  // 64 位比特长度：高 32 位 = len*8 / 2^32 = len / 2^29，低 32 位 = len*8 mod 2^32。
-  view.setUint32(paddedLength - 8, Math.floor(bitLength / 0x100000000), false)
-  view.setUint32(paddedLength - 4, bitLength >>> 0, false)
+/** 一块 64 字节的压缩函数（FIPS 180-4 §6.2.2）：就地更新 `state`。 */
+const compressBlock = (state: Uint32Array, schedule: Uint32Array, view: DataView, offset: number): void => {
+  for (let t = 0; t < 16; t += 1) {
+    schedule[t] = view.getUint32(offset + t * 4, false)
+  }
+  for (let t = 16; t < 64; t += 1) {
+    const w15 = schedule[t - 15] as number
+    const w2 = schedule[t - 2] as number
+    const sigma0 = (rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >>> 3)) >>> 0
+    const sigma1 = (rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >>> 10)) >>> 0
+    // 四个 32 位数相加 < 2^34，double 精确，`>>> 0` 即 mod 2^32。
+    schedule[t] = ((schedule[t - 16] as number) + sigma0 + (schedule[t - 7] as number) + sigma1) >>> 0
+  }
 
+  let a = state[0] as number
+  let b = state[1] as number
+  let c = state[2] as number
+  let d = state[3] as number
+  let e = state[4] as number
+  let f = state[5] as number
+  let g = state[6] as number
+  let h = state[7] as number
+
+  for (let t = 0; t < 64; t += 1) {
+    const bigS1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0
+    const choose = ((e & f) ^ (~e & g)) >>> 0
+    const temp1 = (h + bigS1 + choose + (K[t] as number) + (schedule[t] as number)) >>> 0
+    const bigS0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0
+    const majority = ((a & b) ^ (a & c) ^ (b & c)) >>> 0
+    const temp2 = (bigS0 + majority) >>> 0
+    h = g
+    g = f
+    f = e
+    e = (d + temp1) >>> 0
+    d = c
+    c = b
+    b = a
+    a = (temp1 + temp2) >>> 0
+  }
+
+  state[0] = ((state[0] as number) + a) >>> 0
+  state[1] = ((state[1] as number) + b) >>> 0
+  state[2] = ((state[2] as number) + c) >>> 0
+  state[3] = ((state[3] as number) + d) >>> 0
+  state[4] = ((state[4] as number) + e) >>> 0
+  state[5] = ((state[5] as number) + f) >>> 0
+  state[6] = ((state[6] as number) + g) >>> 0
+  state[7] = ((state[7] as number) + h) >>> 0
+}
+
+/** 增量摘要：`update` 可任意切块，`digest` 收尾后实例即结束。 */
+export type Sha256Stream = {
+  update(chunk: Uint8Array): void
+  digest(): string
+}
+
+/**
+ * **增量** SHA-256 —— 原生端口的 `copyStream` 边读边写边累计摘要靠它（整份原件不进 JS 堆）。
+ *
+ * 为什么必须与 `sha256Hex` 共用同一份轮函数：内容寻址里的摘要值是**用户数据的身份**（见文件头）。
+ * 两份实现在填充边界上差一块，得到的仍是「漂亮的 64 位 hex」，只是与真 SHA-256 不同 ——
+ * 这种错没有任何长度类断言抓得住。所以压缩函数抽成 {@link compressBlock}，两条路径共用。
+ *
+ * 填充（§5.1.1）：已喂字节 → `0x80` → 若干 `0x00` → 8 字节**大端**比特长度；总长补齐到 64 的整数倍。
+ * `blockLength >= 56` 时必须再开一整块（56 + 1 + 8 > 64），少开一块正是「填充少写」那类 bug。
+ */
+export const createSha256Stream = (): Sha256Stream => {
   const state = Uint32Array.from(INIT)
   const schedule = new Uint32Array(64)
+  /** 未满 64 字节的尾巴（跨 `update` 调用保留） */
+  const block = new Uint8Array(64)
+  const blockView = new DataView(block.buffer)
+  let blockLength = 0
+  let totalBytes = 0
+  let finished = false
 
-  for (let offset = 0; offset < paddedLength; offset += 64) {
-    for (let t = 0; t < 16; t += 1) {
-      schedule[t] = view.getUint32(offset + t * 4, false)
+  const feed = (bytes: Uint8Array): void => {
+    let offset = 0
+    if (blockLength > 0) {
+      const take = Math.min(64 - blockLength, bytes.byteLength)
+      block.set(bytes.subarray(0, take), blockLength)
+      blockLength += take
+      offset = take
+      if (blockLength === 64) {
+        compressBlock(state, schedule, blockView, 0)
+        blockLength = 0
+      }
     }
-    for (let t = 16; t < 64; t += 1) {
-      const w15 = schedule[t - 15] as number
-      const w2 = schedule[t - 2] as number
-      const sigma0 = (rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >>> 3)) >>> 0
-      const sigma1 = (rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >>> 10)) >>> 0
-      // 四个 32 位数相加 < 2^34，double 精确，`>>> 0` 即 mod 2^32。
-      schedule[t] = ((schedule[t - 16] as number) + sigma0 + (schedule[t - 7] as number) + sigma1) >>> 0
+    if (bytes.byteLength - offset >= 64) {
+      // 整块直接在调用方缓冲上压缩（视图只读），不复制
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      let at = offset
+      while (bytes.byteLength - at >= 64) {
+        compressBlock(state, schedule, view, at)
+        at += 64
+      }
+      offset = at
     }
-
-    let a = state[0] as number
-    let b = state[1] as number
-    let c = state[2] as number
-    let d = state[3] as number
-    let e = state[4] as number
-    let f = state[5] as number
-    let g = state[6] as number
-    let h = state[7] as number
-
-    for (let t = 0; t < 64; t += 1) {
-      const bigS1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0
-      const choose = ((e & f) ^ (~e & g)) >>> 0
-      const temp1 = (h + bigS1 + choose + (K[t] as number) + (schedule[t] as number)) >>> 0
-      const bigS0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0
-      const majority = ((a & b) ^ (a & c) ^ (b & c)) >>> 0
-      const temp2 = (bigS0 + majority) >>> 0
-      h = g
-      g = f
-      f = e
-      e = (d + temp1) >>> 0
-      d = c
-      c = b
-      b = a
-      a = (temp1 + temp2) >>> 0
+    if (offset < bytes.byteLength) {
+      block.set(bytes.subarray(offset), 0)
+      blockLength = bytes.byteLength - offset
     }
-
-    state[0] = ((state[0] as number) + a) >>> 0
-    state[1] = ((state[1] as number) + b) >>> 0
-    state[2] = ((state[2] as number) + c) >>> 0
-    state[3] = ((state[3] as number) + d) >>> 0
-    state[4] = ((state[4] as number) + e) >>> 0
-    state[5] = ((state[5] as number) + f) >>> 0
-    state[6] = ((state[6] as number) + g) >>> 0
-    state[7] = ((state[7] as number) + h) >>> 0
   }
 
-  let hex = ''
-  for (const word of state) {
-    hex += wordToHex(word)
+  return {
+    update(chunk) {
+      if (finished) {
+        throw new Error('sha256 stream is already finished')
+      }
+      if (!(chunk instanceof Uint8Array)) {
+        throw new TypeError('sha256 stream only takes Uint8Array chunks')
+      }
+      totalBytes += chunk.byteLength
+      feed(chunk)
+    },
+    digest() {
+      if (finished) {
+        throw new Error('sha256 stream is already finished')
+      }
+      finished = true
+      const tailLength = blockLength < 56 ? 64 : 128
+      const tail = new Uint8Array(tailLength)
+      tail.set(block.subarray(0, blockLength), 0)
+      tail[blockLength] = 0x80
+      const bitLength = totalBytes * 8
+      const view = new DataView(tail.buffer)
+      view.setUint32(tailLength - 8, Math.floor(bitLength / 0x100000000), false)
+      view.setUint32(tailLength - 4, bitLength >>> 0, false)
+      for (let offset = 0; offset < tailLength; offset += 64) {
+        compressBlock(state, schedule, view, offset)
+      }
+      let hex = ''
+      for (const word of state) {
+        hex += wordToHex(word)
+      }
+      return hex
+    },
   }
-  return hex
+}
+
+/**
+ * 一次性 SHA-256：`bytes` → 64 个十六进制字符（小写，无前缀）。
+ *
+ * 实现就是 {@link createSha256Stream} 的「一次喂完 + 立刻收尾」：算法只有一处、填充只有一处，
+ * 单次与增量不会各写一份然后在 448-bit 边界上悄悄漂开。
+ */
+export const sha256Hex = (bytes: Uint8Array): string => {
+  const stream = createSha256Stream()
+  stream.update(bytes)
+  return stream.digest()
 }
 
 /**
