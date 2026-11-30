@@ -12,7 +12,7 @@
  * 逐条校验；条目数、单条解压尺寸、总解压量、路径安全都由 `inspectArchive` 再做一遍，
  * 这里只拦「解压前就能看出来」的异常，避免先把炸弹解进内存。
  */
-import { unzip, zip } from 'fflate'
+import { unzipSync, zipSync } from 'fflate'
 
 import type { ArchiveEntry } from '@jingluo/core/history'
 
@@ -24,12 +24,15 @@ const MAX_TOTAL_BYTES = 800 * 1024 * 1024
 const MAX_ENTRIES = 20000
 
 export class ArchiveZipError extends Error {
-  constructor(
-    readonly reason: 'not-zip' | 'too-many-entries' | 'too-large' | 'corrupt',
-    readonly detail?: string,
-  ) {
+  // 不用构造器参数属性：本文件要能在 node strip-only 模式下被用例直接加载（真代码进测试，不用替身）
+  readonly reason: 'not-zip' | 'too-many-entries' | 'too-large' | 'corrupt'
+  readonly detail: string | undefined
+
+  constructor(reason: 'not-zip' | 'too-many-entries' | 'too-large' | 'corrupt', detail?: string) {
     super(`archive zip error: ${reason}`)
     this.name = 'ArchiveZipError'
+    this.reason = reason
+    this.detail = detail
   }
 }
 
@@ -46,19 +49,14 @@ export const unzipArchive = async (bytes: Uint8Array): Promise<ArchiveEntry[]> =
   if (!looksLikeZip(bytes)) {
     throw new ArchiveZipError('not-zip')
   }
-  const files = await new Promise<Record<string, Uint8Array>>((resolve, reject) => {
-    try {
-      unzip(bytes, (error, result) => {
-        if (error !== null) {
-          reject(new ArchiveZipError('corrupt', error.message))
-          return
-        }
-        resolve(result)
-      })
-    } catch (error) {
-      reject(new ArchiveZipError('corrupt', error instanceof Error ? error.message : undefined))
-    }
-  })
+  // 必须用同步 API（`unzipSync`）：fflate 的异步 `unzip` 对「解压后 ≥ 512KB 且压缩率 > 20%」的条目会
+  // 起 Web Worker（浏览器构建 `new Worker(...)`），Hermes 没有 `Worker`，抛 `Worker is not defined`。
+  let files: Record<string, Uint8Array>
+  try {
+    files = unzipSync(bytes)
+  } catch (error) {
+    throw new ArchiveZipError('corrupt', error instanceof Error ? error.message : undefined)
+  }
 
   const paths = Object.keys(files)
   if (paths.length > MAX_ENTRIES) {
@@ -90,19 +88,13 @@ export const zipArchive = async (entries: readonly ArchiveEntry[]): Promise<Uint
   for (const entry of entries) {
     files[entry.path] = entry.bytes
   }
-  return await new Promise<Uint8Array>((resolve, reject) => {
-    try {
-      zip(files, { level: 6 }, (error, data) => {
-        if (error !== null) {
-          reject(new ArchiveZipError('corrupt', error.message))
-          return
-        }
-        resolve(data)
-      })
-    } catch (error) {
-      reject(new ArchiveZipError('corrupt', error instanceof Error ? error.message : undefined))
-    }
-  })
+  // 同步 `zipSync`：异步 `zip` 对 ≥ 160000 字节的条目起 Web Worker，Hermes 里 `Worker is not defined`
+  // （设备实测：导出带附件的备份，307200B 原件触发，原因被包成 `archive zip error: corrupt`）。
+  try {
+    return zipSync(files, { level: 6 })
+  } catch (error) {
+    throw new ArchiveZipError('corrupt', error instanceof Error ? error.message : undefined)
+  }
 }
 
 /* ── base64 ↔ 字节（expo-file-system 只能读写字符串，压缩包必须走 base64）──────────── */
