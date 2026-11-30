@@ -22,9 +22,9 @@ export const RESCUE_COPY = {
   /** 按失败原因分类的一句话 */
   reason: {
     legacyUnconfirmed:
-      '暂时无法确认这台手机上有没有旧版聊天记录，所以应用先不继续启动。请先在「聊天记录与备份」页导入旧版备份，再点「重试」。',
+      '暂时无法确认这台手机上有没有旧版聊天记录，所以应用先不继续启动，也没有新建任何空白记录。请点「重试」；如果仍然不行，请完全关闭应用后重新打开。',
     legacyUnreadable:
-      '旧版聊天记录暂时读不出来，所以应用先不继续启动。请先在「聊天记录与备份」页导入旧版备份，再点「重试」。',
+      '旧版聊天记录暂时读不出来，所以应用先不继续启动，也没有新建任何空白记录。请点「重试」；如果仍然不行，请完全关闭应用后重新打开。',
     generic: '应用启动时遇到了问题，我们没有改动你的任何记录。',
   },
   fold: {
@@ -57,7 +57,10 @@ const LEGACY_UNREADABLE_CODES: readonly string[] = ['legacy-store-unreadable', '
 /**
  * 按 `BootDatabaseRefusedError.code` 分类（`legacy-store-capability-blocked` / `-unreadable` /
  * `-version-unknown` / `-probe-failed` …）。`legacy-store-` 开头但没见过的新码，按「无法确认」归类：
- * 对用户的动作一样（先导入旧版备份），也不会把它说成通用故障。
+ * 对用户的动作一样（重试 / 重新打开），也不会把它说成通用故障。
+ *
+ * 注意：这两类文案**不许**再引导「先去导入旧版备份」——救援态数据库根本没打开（`startupSequence.ts` 的 blocked 分支
+ * `container: null`），「聊天记录与备份」页拿不到容器，导入写不了库，那句话兑现不了。
  */
 export const classifyRescueReason = (code: string | null): RescueReasonKind => {
   if (code === null || !code.startsWith(LEGACY_PREFIX)) return 'generic'

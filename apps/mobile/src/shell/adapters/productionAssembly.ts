@@ -108,6 +108,7 @@ import { createMobilePurchasesDeps } from './purchasesDeps.js'
 import { createMobileSessionStore } from './sessionStore.js'
 import { createMobileSettingsDeps, createSqlSettingsStore } from './settingsDeps.js'
 import { createMobileStorageSummaryDeps } from './storageSummaryDeps.js'
+import type { ExportCacheIo } from '../../presentation/data-protection/exportCacheSweep.js'
 import type { StorageSummaryPort } from '../../presentation/data-protection/storageSummaryPort.js'
 import { createMemoryStorage, createWriteThroughStorage, type StorageLike } from './storage.js'
 import { GATE_BOOK_STORAGE_KEY } from '../../../../../src/features/announcements/index.js'
@@ -1029,6 +1030,11 @@ export type FullMobileHostInput = {
    * （原件落 `objects/**`，`file_objects` 只记路径）；不注入 = 两边同为兼容窗口内的老路径。
    */
   readonly durableFiles?: DurableFilePort
+  /**
+   * 应用缓存目录里导出备份残留的文件口（`ExportCacheIo`）。真实实现由运行时入口（`app/_layout.tsx`）创建后注入，
+   * 本文件不 import native（它会被 Node 单测加载）。不注入 = 「存储空间」清理不碰导出残留。
+   */
+  readonly exportCache?: ExportCacheIo
   readonly sqliteSlot?: SqliteSlotPorts
   /**
    * 原生加密宿主（S02-2）：生产 = `apps/mobile/src/infrastructure/platform/native/quickCryptoNative.ts`
@@ -1753,6 +1759,7 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     sessionStore,
     files: input.files,
     ...(input.durableFiles === undefined ? {} : { durableFiles: input.durableFiles }),
+    ...(input.exportCache === undefined ? {} : { exportCache: input.exportCache }),
     backup: {
       adapter: dataProtectionWiring.adapter,
       dir: backupFiles.legacyDir,

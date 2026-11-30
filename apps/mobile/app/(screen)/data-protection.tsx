@@ -46,6 +46,8 @@ import type { UserMessage } from '../../src/presentation/data-protection/userMes
 import type { BackupKeySlotReading } from '../../src/shell/adapters/backupKeySlot.js'
 import { probeBackupKeySlot } from '../../src/shell/adapters/backupKeySlot.js'
 import { loadExpoClipboardModule } from '../../src/shell/adapters/productionPorts.js'
+import { createNativeExportCacheIo } from '../../src/presentation/data-protection/exportCacheNativeIo.js'
+import { sweepExportCacheQuietly } from '../../src/presentation/data-protection/exportCacheSweep.js'
 import { useProtectionArchive } from '../../src/presentation/data-protection/useProtectionArchive.js'
 import type { RecoveryPointInput } from '../../src/presentation/data-protection/recoveryPointsView.js'
 import type { RestoreResultView } from '../../src/presentation/data-protection/restoreFlow.js'
@@ -225,6 +227,11 @@ export default function DataProtectionRoute(): ReactNode {
   }, [deps, runtime.container, readStorage])
 
   useEffect(() => reload(), [reload])
+
+  // 打开本页时回收过期的导出缓存（宽限期 60 分钟；失败只记日志，不影响页面）。启动期清扫就靠这一处。
+  useEffect(() => {
+    void sweepExportCacheQuietly({ io: createNativeExportCacheIo() })
+  }, [])
 
   const pointsInput = useMemo(() => (view === null ? [] : toRecoveryPointInputs(view)), [view])
   const unreadable = view !== null && !view.points.ok && runtime.container !== null

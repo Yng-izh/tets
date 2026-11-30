@@ -8,7 +8,7 @@
 //   node --import ./tests/helpers/injected.mjs --test tests/unit/w15-07-infra-closings.test.mjs
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
@@ -45,8 +45,24 @@ const runBatch = (files) =>
 // ───────────────────────────────────────────── 1. 子项 A：IDB 全局保留与批内库隔离
 
 test('子项 A-1：同一合并批次先后运行两个依赖 fake-indexeddb/auto 的测试文件，后一个文件不报 indexedDB is not defined 且 chat-demo 库完全隔离', (t) => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'w15-07-idb-batch-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  // 临时文件必须建在仓库内：文件里的 `import('fake-indexeddb/auto')` 是裸说明符，
+  // 只有位于 ROOT/node_modules 的向上解析链上才能命中仓库已装的包（系统 /tmp 下解析不到）。
+  // 放在 node_modules/.cache 下：已被 .gitignore 的 `node_modules/` 覆盖；两个文件同目录，
+  // 解析到同一个 URL，才能复现「同批次 ESM 缓存命中、第二次 import 不再执行」的原场景。
+  const cacheDir = path.join(ROOT, 'node_modules', '.cache')
+  const createdCacheDir = !existsSync(cacheDir)
+  mkdirSync(cacheDir, { recursive: true })
+  const dir = mkdtempSync(path.join(cacheDir, 'w15-07-idb-batch-'))
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true })
+    if (createdCacheDir) {
+      try {
+        rmdirSync(cacheDir)
+      } catch {
+        // 目录非空（被别的工具共用）则保留
+      }
+    }
+  })
 
   const fileA = path.join(dir, 'idb-first.test.mjs')
   const fileB = path.join(dir, 'idb-second.test.mjs')

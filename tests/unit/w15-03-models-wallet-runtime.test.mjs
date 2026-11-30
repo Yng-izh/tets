@@ -580,5 +580,5 @@ test('4.1 路由源码守卫：models.tsx 与 wallet.tsx 已消除硬编码假�
 
   // 主 i18n 表已收录 w14-03 的键，translateUntrusted 能直接译出中文
   assert.equal(i18nMod.translateUntrusted('models.title'), '模型来源')
-  assert.equal(i18nMod.translateUntrusted('wallet.title'), '钱包')
+  assert.equal(i18nMod.translateUntrusted('wallet.title'), '我的钱包')
 })

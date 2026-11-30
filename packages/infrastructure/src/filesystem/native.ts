@@ -888,3 +888,97 @@ export const writeCacheBytes = (
     return targetUri
   })
 }
+
+/* ── 缓存目录的列举 / 回收（导出残留与导入副本的清扫口）────────────────────────────
+ *
+ * 为什么放在端口层：`Sharing.shareAsync` 在 Android 上拉起面板就 resolve，导出的 `.jlpk` 缓存副本
+ * 没有「用完」的确定时刻，只能事后宽限期清扫；清扫要列目录、读 mtime、删文件 ——
+ * 这些都是文件 IO，表现层不得直接碰（AGENTS.md 红线 1），所以补在这里，上层只拿到「名字 + 字节 + mtime」。
+ *
+ * 口径：
+ *   · 只看缓存目录的**直接子文件**（不递归、不碰子目录）；
+ *   · `mtimeMs` 宿主给不出就是 `null`（不是 0、不是「现在」）—— 调用方据此「不删」；
+ *   · 删除只收两种入参：缓存里的**纯文件名**（过 `CACHE_FILE_NAME`），或**落在缓存目录之下**的 uri。
+ */
+
+/** 缓存目录里的一个文件 */
+export type CacheFileInfo = {
+  readonly name: string
+  readonly uri: string
+  readonly byteLength: number
+  /** 最后修改时间（毫秒）；宿主给不出 = `null`（绝不编一个） */
+  readonly mtimeMs: number | null
+}
+
+export type ListCacheFilesOptions = NativeUriIoOptions & {
+  /** 只返回文件名匹配的项（不匹配的连 `stat` 都不碰）。请传不带 g / y 标志的正则 */
+  readonly nameFilter?: RegExp
+}
+
+/** 列缓存目录的直接子文件。目录不存在 = 空数组。 */
+export const listCacheFiles = async (options: ListCacheFilesOptions = {}): Promise<readonly CacheFileInfo[]> => {
+  const mod = resolveModule(options)
+  const cacheUri = trimTrailing(toUri(mod.Paths.cache, 'Paths.cache'))
+  return runUri(cacheUri, async () => {
+    const dir = new mod.Directory(cacheUri)
+    if (!dir.exists) {
+      return []
+    }
+    const out: CacheFileInfo[] = []
+    for (const child of dir.list()) {
+      // 目录有 `list`（鸭子类型，与 `collectFrom` 同一口径）：子目录整个跳过，不递归
+      if (typeof child.list === 'function') {
+        continue
+      }
+      if (options.nameFilter !== undefined && !options.nameFilter.test(child.name)) {
+        continue
+      }
+      const file = new mod.File(child.uri)
+      if (!file.exists) {
+        continue
+      }
+      const size = file.size
+      const mtime = file.modificationTime ?? file.lastModified ?? null
+      out.push({
+        name: child.name,
+        uri: child.uri,
+        byteLength: typeof size === 'number' && Number.isFinite(size) && size >= 0 ? size : 0,
+        mtimeMs: typeof mtime === 'number' && Number.isFinite(mtime) && mtime > 0 ? mtime : null,
+      })
+    }
+    return out
+  })
+}
+
+/** 删缓存目录里的一个文件（只收纯文件名；不存在视为成功，与 `FilePort.remove` 同约定）。 */
+export const removeCacheFile = async (fileName: string, options: NativeUriIoOptions = {}): Promise<void> => {
+  const mod = resolveModule(options)
+  if (!CACHE_FILE_NAME.test(fileName)) {
+    throw new TypeError(`cache file name must match ${String(CACHE_FILE_NAME)}, got ${fileName}`)
+  }
+  const targetUri = `${trimTrailing(toUri(mod.Paths.cache, 'Paths.cache'))}/${fileName}`
+  return runUri(targetUri, () => {
+    const file = new mod.File(targetUri)
+    if (file.exists) {
+      file.delete()
+    }
+  })
+}
+
+/**
+ * 删**缓存目录之下**的一个 uri（DocumentPicker `copyToCacheDirectory` 产生的导入副本）。
+ * 不在缓存目录下、或带 `..` 段 ⇒ 抛 `denied`，绝不替调用方删缓存之外的东西。不存在视为成功。
+ */
+export const removeCacheUri = async (uri: string, options: NativeUriIoOptions = {}): Promise<void> => {
+  const mod = resolveModule(options)
+  const cacheUri = trimTrailing(toUri(mod.Paths.cache, 'Paths.cache'))
+  if (!uri.startsWith(`${cacheUri}/`) || uri.split('/').includes('..')) {
+    throw new FilePortError('denied', `refuse to delete outside the cache directory: ${uri}`)
+  }
+  return runUri(uri, () => {
+    const file = new mod.File(uri)
+    if (file.exists) {
+      file.delete()
+    }
+  })
+}

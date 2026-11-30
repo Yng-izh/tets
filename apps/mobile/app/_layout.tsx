@@ -41,6 +41,7 @@ import { ActivityIndicator, AppState, Appearance, Platform, Pressable, ScrollVie
 
 import endpointsConfig from '../../../config/endpoints.json'
 import { createNativeFilePort } from '@jingluo/infrastructure/filesystem/native'
+import { createNativeExportCacheIo } from '../src/presentation/data-protection/exportCacheNativeIo.js'
 import { createNativeNetworkPort } from '../../../src/infrastructure/platform/native/netSseNative.js'
 import { createNativeSecureStore } from '../../../src/infrastructure/platform/native/secureStoreNative.js'
 import { createExpoSqliteDriver } from '../../../src/infrastructure/storage/sqlite/expoSqliteDriver.js'
@@ -265,6 +266,8 @@ const createProductionHostLoader = (
     network,
     secureStore,
     files,
+    // 导出备份残留的真实缓存目录实现：只在运行时入口创建，经装配注入「存储空间」清理（Node 单测的装配图里没有 native）。
+    exportCache: createNativeExportCacheIo(),
     adapters,
     // S02-2：Hermes 没有 `crypto.subtle`，备份加密走原生引擎（`react-native-quick-crypto`）。
     // 取不到宿主 ⇒ 装配走 WebCrypto 并**如实失败关闭**（报 no-subtle），绝不降级明文。

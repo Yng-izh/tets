@@ -20,6 +20,12 @@
  *                              （清单是最后一个提交的文件：没有清单 = 进程在提交前被杀 / 清单被撤回，这份归档永远不会成为恢复点），
  *                              且同样要「超过宽限期没动过」才算孤儿（正在写的那一份清单还没落地，不能碰）；
  *     · `old-backup`       —— 已校验完整的备份集，经 `planRetention` 判超额，最新一份完整备份（最后有效恢复点）永远受保护。
+ *     · `temp-file`（导出残留）—— 应用**缓存目录**（不在私有目录里）下的 `jingluo-archive-YYYYMMDD-HHmm.jlpk`，
+ *                              且 mtime 早于宽限期（60 分钟，拿不到 mtime 不算）。候选 id 为 `export-cache:<文件名>`，
+ *                              删除走 `ExportCacheIo`（不走私有目录的 `files`），`freedBytes` 同样是删后回读确认的字节。
+ *   装配层加载期不得拖入平台库：本文件只依赖 `ExportCacheIo` 接口（纯逻辑在 `exportCacheSweep.ts`），不 import
+ *   `filesystem/native` / `expo-*`。真实缓存目录实现（`exportCacheNativeIo.ts`）由 productionAssembly 注入
+ *   （运行时入口 `app/_layout.tsx` 创建并经 `exportCache` 传入）；没注入 = 不清理导出残留。
  *   不列出、因此永不触碰：会话/消息（SQLite）、`objects/**` 里的原件、`restore-staging/**`（迁移/恢复 journal）、
  *   `backups.index/**`、不完整或被拒的备份集。
  *   执行前再做一次路径白名单校验（防御计划被改写）；`freedBytes` 是**删之前现量、删之后回读确认已不存在**的字节和，
@@ -30,6 +36,13 @@ import { FilePortError } from '@jingluo/contracts/files'
 import { planSafeReclamation, type ReclaimCandidate } from '@jingluo/core/data-protection'
 import type { PrivateDirBackupAdapter } from '@jingluo/infrastructure/backup/private-dir'
 import type { SqliteDriverPort } from '@jingluo/infrastructure/storage/sqlite'
+import {
+  isExportCacheName,
+  removeExportCacheEntries,
+  selectStaleExportFiles,
+  type ExportCacheEntry,
+  type ExportCacheIo,
+} from '../../presentation/data-protection/exportCacheSweep.js'
 import { probeDataVolume } from '../../presentation/data-protection/protectionRuntime.js'
 import type { StorageSummaryPort } from '../../presentation/data-protection/storageSummaryPort.js'
 
@@ -40,6 +53,8 @@ export const TEMP_SCAN_ROOTS = ['staging', 'objects', 'backups'] as const
 /** 临时文件至少多久没动过才算孤儿（正在写入的 staging/tmp 不能被清掉）。 */
 export const DEFAULT_TEMP_GRACE_MS = 10 * 60 * 1000
 
+/** 导出残留候选的 id 前缀（与私有目录逻辑路径不会冲突：逻辑路径里没有冒号）。 */
+const EXPORT_CACHE_ID_PREFIX = 'export-cache:'
 const TEMP_NAME = /\.tmp(-[^/]*)?$/
 /** 备份集的归档文件名：主归档 `b-<ms>.zip` / 附件归档 `b-<ms>.attachments.zip`（清单 `b-<ms>.manifest.json` 最后提交）。 */
 const BACKUP_ARCHIVE_NAME = /^(b-\d+)(\.attachments)?\.zip$/
@@ -80,6 +95,11 @@ export interface StorageSummaryDepsInput {
   }
   readonly now: () => number
   readonly tempGraceMs?: number
+  /**
+   * 应用缓存目录里「导出备份文件」的残留（`jingluo-archive-*.jlpk`）。**缺省 = 不清理导出残留**。
+   * 它不在私有目录里，所以不经 `files`；真实实现由运行时入口经 `productionAssembly` 注入，测试注入内存实现。
+   */
+  readonly exportCache?: ExportCacheIo
 }
 
 const describe = (error: unknown): string => (error instanceof Error ? error.message : String(error))
@@ -115,6 +135,8 @@ export const createMobileStorageSummaryDeps = (input: StorageSummaryDepsInput): 
   const files = input.files as FilePort
   const durable = input.durableFiles
   const graceMs = input.tempGraceMs ?? DEFAULT_TEMP_GRACE_MS
+  // 导出残留清理只在注入了 `exportCache` 时进行；缺省 = 不清理（不会自己去取 native 实现）。
+  const exportCache: ExportCacheIo | null = input.exportCache ?? null
 
   const queryRows = async (sql: string): Promise<readonly Record<string, unknown>[]> => {
     const statement = await driver.prepare(sql)
@@ -305,6 +327,21 @@ export const createMobileStorageSummaryDeps = (input: StorageSummaryDepsInput): 
         })
       }
     }
+    // b2) 导出残留（应用缓存目录里的 jingluo-archive-*.jlpk）：只收「名字匹配 + 过宽限期 + 有 mtime」的
+    const exportEntries = new Map<string, ExportCacheEntry>()
+    const exportListFailures: string[] = []
+    let exportListed: readonly ExportCacheEntry[] = []
+    try {
+      exportListed = exportCache === null ? [] : await exportCache.list()
+    } catch (error) {
+      // 缓存目录读不了不该拖垮其它清理：记一条失败，其余照常
+      exportListFailures.push(`导出缓存目录: ${describe(error)}`)
+    }
+    for (const entry of selectStaleExportFiles(exportListed, nowMs)) {
+      const id = `${EXPORT_CACHE_ID_PREFIX}${entry.name}`
+      exportEntries.set(id, entry)
+      candidates.push({ id, category: 'temp-file', bytes: entry.byteLength })
+    }
     // c) 超保留旧备份：只收「完整」的备份集；最新一份完整备份 = 最后有效恢复点
     let lastValidRestorePointId: string | null = null
     const backupFilesById = new Map<string, readonly string[]>()
@@ -330,10 +367,18 @@ export const createMobileStorageSummaryDeps = (input: StorageSummaryDepsInput): 
     const categoryOf = new Map(plan.decisions.map((decision) => [decision.id, decision.category]))
 
     let freedBytes = 0
-    const failures: string[] = []
+    const failures: string[] = [...exportListFailures]
     const backupIds: string[] = []
+    const exportToRemove: ExportCacheEntry[] = []
     for (const id of plan.remove) {
       const category = categoryOf.get(id)
+      const exportEntry = exportEntries.get(id)
+      if (exportEntry !== undefined) {
+        // 只认本次自己列出来的导出残留；名字再校验一遍（防御计划被改写）
+        if (category === 'temp-file' && isExportCacheName(exportEntry.name)) exportToRemove.push(exportEntry)
+        else failures.push(`${id}: 不在可清理范围内，已拒绝`)
+        continue
+      }
       if (category === 'old-backup') {
         backupIds.push(id)
         continue
@@ -353,6 +398,16 @@ export const createMobileStorageSummaryDeps = (input: StorageSummaryDepsInput): 
         else failures.push(`${id}: 删除后仍存在`)
       } catch (error) {
         failures.push(`${id}: ${describe(error)}`)
+      }
+    }
+
+    if (exportToRemove.length > 0 && exportCache !== null) {
+      try {
+        const swept = await removeExportCacheEntries(exportCache, exportToRemove)
+        freedBytes += swept.freedBytes // 删后回读确认已不存在的字节
+        failures.push(...swept.failures)
+      } catch (error) {
+        failures.push(`导出缓存清理: ${describe(error)}`)
       }
     }
 

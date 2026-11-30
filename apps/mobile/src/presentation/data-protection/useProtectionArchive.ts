@@ -28,6 +28,8 @@ import { useShellRuntime } from '../../shell/providers.js'
 import type { ArchiveInspection, ImportPlan } from '@jingluo/core/history'
 
 import { unzipArchive, zipArchive } from '../settings/archiveZip.js'
+import { createNativeExportCacheIo, removeImportCopy } from './exportCacheNativeIo.js'
+import { deliverExportFile, readImportCopyThenDiscard } from './exportCacheSweep.js'
 import { detectImportFormat } from './importDetect.js'
 import type {
   PortableCryptoSelection,
@@ -302,15 +304,17 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
           attachments: [],
         }),
         now: () => Date.now(),
-        deliver: async (bytes: Uint8Array, fileName: string) => {
-          const uri = await writeCacheBytes(fileName, bytes)
-          const available = await Sharing.isAvailableAsync()
-          if (!available) {
-            return { ok: false as const, reason: `本机没有系统分享面板；字节只落在应用缓存 ${fileName}（会被系统清理）` }
-          }
-          await Sharing.shareAsync(uri, { mimeType: PORTABLE_MIME_TYPE, dialogTitle: '导出备份文件' })
-          return { ok: true as const, uri }
-        },
+        deliver: async (bytes: Uint8Array, fileName: string) =>
+          // 先清扫旧的导出缓存（宽限期 60 分钟，不会删本次文件），再写本次文件、拉起分享。
+          // 分享面板拉起即 resolve，不代表对方读完 —— 所以绝不在 shareAsync 之后立刻删。
+          deliverExportFile({
+            fileName,
+            bytes,
+            io: createNativeExportCacheIo(),
+            writeCache: writeCacheBytes,
+            shareAvailable: () => Sharing.isAvailableAsync(),
+            share: (uri) => Sharing.shareAsync(uri, { mimeType: PORTABLE_MIME_TYPE, dialogTitle: '导出备份文件' }),
+          }),
       },
     }
   }, [runtime.container])
@@ -433,7 +437,8 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
         if (asset === undefined) {
           return
         }
-        const bytes = await readUriBytes(asset.uri)
+        // `copyToCacheDirectory: true` 产生的缓存副本：读完（成功或失败）立刻删，不留在缓存里。
+        const bytes = await readImportCopyThenDiscard(asset.uri, { read: readUriBytes, remove: removeImportCopy })
         setBusyText(null)
         importBytes(asset.name, bytes)
       } catch (error) {
