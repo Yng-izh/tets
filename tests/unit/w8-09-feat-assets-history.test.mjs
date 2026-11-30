@@ -666,7 +666,12 @@ test('负向对照 快照对不上：guard 不放行 → 导入被拒，事务�
 })
 
 test('结构：commitImport 的写入口只在 protection.run 回调内，且只有一个 beginTransaction 调用点', () => {
-  const source = readFileSync(new URL('../../src/features/history/commitImport.ts', import.meta.url), 'utf8')
+  // Phase 4 归档切片：实现搬到 packages/core/src/history/commitImport.ts，断言内容不变（本文件是唯一
+  // 允许读实现源码做结构断言的地方，所以路径必须跟着实现走）。
+  const source = readFileSync(
+    new URL('../../packages/core/src/history/commitImport.ts', import.meta.url),
+    'utf8'
+  )
   assert.equal(
     (source.match(/beginTransaction\(/g) ?? []).length,
     1,

@@ -10,7 +10,13 @@
     "./filesystem/native": "./src/filesystem/native.ts",
     "./filesystem/content-store": "./src/filesystem/content-store.ts",
     "./filesystem/external-import": "./src/filesystem/external-import.ts",
-    "./parsers": "./src/parsers/index.ts"
+    "./parsers": "./src/parsers/index.ts",
+    "./migration": "./src/migration/index.ts",
+    "./storage/outbox": "./src/storage/outbox/index.ts",
+    "./storage/sqlite": "./src/storage/sqlite/index.ts",
+    "./backup/private-dir": "./src/backup/private-dir-adapter.ts",
+    "./backup/crypto": "./src/backup/crypto.ts",
+    "./archive": "./src/archive/index.ts"
   },
   "sideEffects": false,
   "matrixNote": "平台库（expo-file-system / idb / expo-sqlite / expo-secure-store）只允许出现在约定的 isolation 文件里：expo-file-system 只在 src/filesystem/native.ts，idb 只在 src/filesystem/idb.ts 与 src/storage/idb/*，见 scripts/check-mono-boundaries.mjs 的 PLATFORM_ISOLATION。exports 只开放已落地的子路径，不写 \"./*\"，避免外部直接穿透到内部文件。"

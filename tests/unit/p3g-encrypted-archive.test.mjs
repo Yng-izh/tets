@@ -4,8 +4,13 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { test } from 'node:test'
+import { installTsResolve } from '../helpers/dom-env.mjs'
 import { createDeterministicPort, createNodePort } from '../helpers/p3g-node-port.mjs'
 import { referenceEncrypt } from '../helpers/p3g-reference.mjs'
+
+// 加密信封已下沉到 `@jingluo/infrastructure/archive`（Phase 4）；旧路径是 `export *` 门面，
+// 门面里的相对 import 写的是 `.js`（NodeNext 约定），裸 Node 不会自己换后缀 —— 与本域其它用例同一套钩子。
+installTsResolve()
 
 const enc = await import('../../src/services/chat/history/encryptedArchive.ts')
 const web = await import('../../src/services/chat/history/encryptedArchiveWebCrypto.ts')

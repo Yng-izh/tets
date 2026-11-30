@@ -1,4 +1,31 @@
-import { openDB, type DBSchema, type IDBPDatabase, type IDBPTransaction, type StoreNames } from 'idb'
+/**
+ * 会话仓储门面（Monorepo 解耦 Phase 3 · P3-i 的 IDB 切片）。
+ *
+ * 真源已迁到 `packages/infrastructure/src/storage/idb/idbSessionRepository.ts`：schema（v12–v15 升级）、
+ * 连接单例、以及「读写会话 / 摘要 / 原件」的仓储事务都在那里。本文件只留三样东西：
+ *   ① 域口径映射（摘要怎么算、哪些原件被引用、落盘前怎么归一化、置顶键怎么长）—— 注入给
+ *      基础设施包的 `IdbSessionMapper`，好让 `packages/infrastructure` 不必知道 `Session` 是什么；
+ *   ② 尚未切片的启动闸门 `runChatBoot` 与迁移 journal（下一刀）；
+ *   ③ 历史导入暂存（`clearStaging` / `commitStaging` / `mergeStaging`）与应用素材读写（再下一刀）。
+ *
+ * **导出签名一个都没变**：10 处调用方 + 11 条测试按名字 import 本模块（`src/main.tsx`、`store.ts`、
+ * `background.ts`、`backup.ts`、`appAssets.ts`、`runtimeInfoPort.ts` …），且
+ * `chat/sessionRepository.ts` 的 `DbModuleSatisfiesSessionRepository` 在编译期钉住整模块形状。
+ * 门面写法与 Phase 2 迁解析器时一致（`export *` 转发 + 本地补齐 `export *` 表达不了的部分，
+ * 见 `src/infrastructure/attachments/parsers/*.ts`）。
+ */
+export * from '../../../packages/infrastructure/src/storage/idb/index.js'
+
+import {
+  abortChatTransaction as abortTransaction,
+  CHAT_DB_NAME,
+  createIdbSessionRepository,
+  DB_VERSION,
+  getChatIdb,
+  openChatIdbWithoutVersion,
+  type ChatIdb,
+  type StoredAsset,
+} from '../../../packages/infrastructure/src/storage/idb/index.js'
 import { createId } from '../../utils/id.js'
 import {
   planMerge,
@@ -24,141 +51,12 @@ import { assertSessionTimestamps, requireIntegerTimestamp, withoutUndefined } fr
 import type { StoredFile } from './storage/sessionRepository.js'
 import { toSessionSummary, type Session, type SessionSummary } from './types.js'
 
-/**
- * IndexedDB 存储结构版本；新增或调整存储、索引时递增。
- *
- * W13-01：12 → 15，与线上 2.0.2 的 `DB_VERSION = 15` 对齐。差的三步是
- * v13（`attachments` + `attachmentTexts`）、v14（`sessionMemory`）、v15（`sessionSummaries.branchOf` 索引）。
- * 升级回调见 `upgradeChatDB`：只建结构，不搬数据，任何一步都可重复执行。
- */
-const DB_VERSION = 15
 
 /** 文件原件按附件的本地 id 存储，所有引用同一 id 的消息共用一份；用于缩略图、打开查看，以及没有 serverId 时补传。类型定义迁至 storage/，此处再导出。 */
 export type { StoredFile }
 
 /** 文件引用留在摘要中，删除会话时通过索引判断原件是否仍被引用。 */
 type StoredSessionSummary = SessionSummary & { fileIds: string[] }
-
-/** 应用级素材（如聊天背景图）：按固定 key 存取，与会话/附件数据互不影响。 */
-export type StoredAsset = { key: string; blob: Blob; updatedAt: number }
-
-/**
- * v13 起：文档附件元数据（主键 `id`；`sha256` / `parsedTextPath` 两个索引供「同内容还有没有人引用」计数用）。
- *
- * 字段集合与线上 2.0.2 的 `DocumentAttachment` 一致（`filename` / `mimeType` / `size` / `sha256` /
- * `localPath` / `parsedTextPath` / `status` / `parserVersion` / `createdAt` …）。
- * 本包只用它做**结构声明**（建库 + 迁移桥读写），不在这里断言 UI 语义，所以用开放索引签名：
- * 2.0.2 后续加的字段不会被一份过期的类型定义挡住。
- */
-export type StoredAttachmentRecord = { id: string; [field: string]: unknown }
-
-/** v13 起：附件解析全文（主键 `key` = `${sha256}:${parserVersion}`，`sha256` 索引用于反查引用）。 */
-export type StoredAttachmentText = { key: string; [field: string]: unknown }
-
-/** v14 起：窗口记忆（主键 `id` = `${sessionId}:${key}`，`sessionId` 索引用于按会话取全量 / 整批删除）。 */
-export type StoredSessionMemory = { id: string; [field: string]: unknown }
-
-interface ChatDB extends DBSchema {
-  /** 当前使用的会话，界面读写都在这里 */
-  sessions: { key: string; value: Session }
-  sessionSummaries: {
-    key: string
-    value: StoredSessionSummary
-    /** `branchOf` 是 v15 加的索引（#831 会话级分支）：老记录没有该字段，自然不进索引。 */
-    indexes: { fileIds: string; branchOf: string }
-  }
-  /** 当前使用的文件原件 */
-  files: { key: string; value: StoredFile }
-  /**
-   * 历史导入的暂存：导入过程中会话与原件只写入这两个存储，`sessions` / `files` 保持不变；
-   * 全部校验通过后在一个事务中替换正式数据并清空暂存，失败时只清空暂存。
-   */
-  sessionsStaging: { key: string; value: Session }
-  filesStaging: { key: string; value: StoredFile }
-  /** 应用素材：聊天背景等全局资源，主键是固定 key，不随会话删除 */
-  appAssets: { key: string; value: StoredAsset }
-  /** v13（#480）：文档附件元数据，与消息分表存，消息只存 id 引用 */
-  attachments: { key: string; value: StoredAttachmentRecord; indexes: { sha256: string; parsedTextPath: string } }
-  /** v13（#480）：附件解析全文，按 `sha256:parserVersion` 去重缓存 */
-  attachmentTexts: { key: string; value: StoredAttachmentText; indexes: { sha256: string } }
-  /** v14（#399）：会话级窗口记忆，主键里带会话 ID，天然按会话隔离 */
-  sessionMemory: { key: string; value: StoredSessionMemory; indexes: { sessionId: string } }
-}
-
-/**
- * 库结构升级回调：**只新增、不迁移、不清空**（v12→v13、v13→v14、v14→v15 一律如此）。
- *
- * 为什么从 `openDB(...)` 里提出来单独导出：升级路径必须能在**一个历史版本的真库**上被用例跑同一份
- * 回调（`tests/unit/w13-01-bridge-v15.test.mjs` 造 v12 真库 → 升到 15 → 逐项断言 store / 索引 /
- * 旧数据都在）。用例里另写一份 schema 就等于把被验的东西换成替身，替身漂移时不会报错。
- * 版本号的唯一来源仍是 `openDB(..., DB_VERSION, ...)` 上的那个常量。
- *
- * 三条口径：
- *  1. **只加不删**：老壳升过级才有 v13–v15 的三张表，新装直接建齐；任何时候都不重建、不清空。
- *  2. **每一步都有 `contains` 守卫**：v12 库升到 15 会依次穿过 v13/v14/v15 三段，新装（oldVersion = 0）
- *     会一口气全建 —— 守卫保证两条路径都不会因「已存在」抛错（`createIndex` 重复建会抛 ConstraintError）。
- *  3. **数据一行不动**：这里只建结构。真机上的数据搬运归 W8-12/W11-02 的迁移桥，与本回调无关。
- */
-export const upgradeChatDB = (
-  db: IDBPDatabase<ChatDB>,
-  _oldVersion: number,
-  _newVersion: number | null,
-  tx: IDBPTransaction<ChatDB, StoreNames<ChatDB>[], 'versionchange'>,
-): void => {
-  // 初始化当前格式需要的存储与索引，不迁移旧消息。
-  for (const name of ['sessions', 'files', 'sessionsStaging', 'filesStaging'] as const) {
-    if (!db.objectStoreNames.contains(name)) {
-      db.createObjectStore(name, { keyPath: 'id' })
-    }
-  }
-  const summaries = db.objectStoreNames.contains('sessionSummaries')
-    ? tx.objectStore('sessionSummaries')
-    : db.createObjectStore('sessionSummaries', { keyPath: 'id' })
-  if (!summaries.indexNames.contains('fileIds')) {
-    summaries.createIndex('fileIds', 'fileIds', { multiEntry: true })
-  }
-  /**
-   * v14 → v15（#831 会话级分支）：`branchOf.sessionId` 索引。
-   *
-   * 用 `indexNames.contains()` 守卫是**可重复执行**的前提；老记录没有 `branchOf` 字段 →
-   * 不进索引，读起来与升级前完全一样，不需要回填。
-   */
-  if (!summaries.indexNames.contains('branchOf')) {
-    summaries.createIndex('branchOf', 'branchOf.sessionId')
-  }
-  // 应用素材（聊天背景等）单独一个 store：只新增，不重建、不清空已有会话/原件
-  if (!db.objectStoreNames.contains('appAssets')) {
-    db.createObjectStore('appAssets', { keyPath: 'key' })
-  }
-  /**
-   * v12 → v13（#480 文档附件）：同样只新增。
-   *
-   * `sha256` 索引用于「同内容的原件/全文还有没有人引用」的计数，`parsedTextPath` 索引用于
-   * 「这段全文还有没有附件指向它」的计数 —— 都走索引计数，不扫全表。
-   * 未解析的附件没有 `parsedTextPath`，IndexedDB 会自然跳过这类记录，正是想要的行为。
-   */
-  if (!db.objectStoreNames.contains('attachments')) {
-    const attachments = db.createObjectStore('attachments', { keyPath: 'id' })
-    attachments.createIndex('sha256', 'sha256')
-    attachments.createIndex('parsedTextPath', 'parsedTextPath')
-  }
-  if (!db.objectStoreNames.contains('attachmentTexts')) {
-    const texts = db.createObjectStore('attachmentTexts', { keyPath: 'key' })
-    texts.createIndex('sha256', 'sha256')
-  }
-  /**
-   * v13 → v14（#399 窗口记忆）：只新增，不动任何已有 store。
-   *
-   * 为什么主键里带会话 ID（`sessionId:key`）而不是裸 key：跨会话同名的记忆键是常态，
-   * 裸 key 会互相覆盖；`sessionId` 索引只用于「按会话取全量 / 整批删除」。
-   */
-  if (!db.objectStoreNames.contains('sessionMemory')) {
-    const memory = db.createObjectStore('sessionMemory', { keyPath: 'id' })
-    memory.createIndex('sessionId', 'sessionId')
-  }
-}
-
-let dbPromise: Promise<IDBPDatabase<ChatDB>> | null = null
 
 /** 会话引用的本地原件 id（去重）：删除会话时判断原件是否还有主，增量导入时判断要搬哪些原件。 */
 const referencedFileIds = (session: Session): string[] => [
@@ -189,143 +87,65 @@ const storableSession = (session: Session): Session => {
   return withoutUndefined(session)
 }
 
-const abortTransaction = (tx: { abort(): void }) => {
-  try {
-    tx.abort()
-  } catch {
-    // 事务已因请求失败中止。
-  }
-}
+/**
+ * 域类型收窄后的连接（原 `getDB` 的本地实现）：建库 / 升级 / 进程内单例都在基础设施包里，
+ * 本文件这一行只是把值类型钉到 `Session` / `StoredFile` 上，供下面残留的暂存事务使用。
+ * 每个操作拿到连接后立即创建事务；IndexedDB 按创建顺序执行范围重叠的事务，读取总能看到之前发起的写入。
+ */
+const getDB = () => getChatIdb<Session, SessionSummary, StoredFile>()
 
-// 每个操作拿到连接后立即创建事务；IndexedDB 按创建顺序执行范围重叠的事务，读取总能看到之前发起的写入。
-const getDB = () =>
-  (dbPromise ??= openDB<ChatDB>('chat-demo', DB_VERSION, {
-    // 建库/升级的全部结构动作都在这一份回调里（v12 → v15，见 `upgradeChatDB` 的注释）。
-    upgrade: upgradeChatDB,
-  }).catch((error: unknown) => {
-    // 打开失败后允许界面重试，避免一直复用已拒绝的 Promise。
-    dbPromise = null
-    throw error
-  }))
-
-export const loadSessionSummaries = async (): Promise<SessionSummary[]> =>
-  (await (await getDB()).getAll('sessionSummaries')).map(toSessionSummary)
-
-export const loadSession = async (id: string): Promise<Session | undefined> =>
-  (await getDB()).get('sessions', id)
+// ───────────────── 会话仓储（真源在 packages/infrastructure，这里只注入域口径） ─────────────────
 
 /**
- * 保存会话（整份覆盖），并在**同一事务内**清掉「这次不再引用」的本地原件
- * （KD-FILE-ORPHAN-ON-REPLACE：以前只写不删，去掉附件引用后原件成孤儿，之后删会话也清不掉）。
- *
- * 安全口径（误删比孤儿严重得多）：只删「旧引用集合 − 新引用集合」里的 id，并且在删之前
- * 用 `sessionSummaries` 的 `fileIds` 多值索引确认**没有任何其他会话**还引用它 ——
- * 新摘要已经写入，所以本会话自己的引用不会把自己算进去。
+ * 域口径映射：`referencedFileIds` / `storedSummary` / `storableSession` 都是业务规则
+ * （摘要取哪几个字段、`pinnedAt` 缺键即未置顶、时间戳必须是非负整数毫秒），所以留在业务侧；
+ * IDB 事务、`fileIds` 多值索引计数、孤儿原件清理留在基础设施包里
+ * （见 `createIdbSessionRepository` 的文档：误删比孤儿严重得多，只删「确认无人引用」的原件）。
  */
-export const saveSession = async (session: Session, files: StoredFile[] = []): Promise<void> => {
-  const storable = storableSession(session)
-  const summary = storedSummary(storable)
-  const tx = (await getDB()).transaction(['sessions', 'sessionSummaries', 'files'], 'readwrite')
-  await Promise.all([
-    (async () => {
-      try {
-        const summaries = tx.objectStore('sessionSummaries')
-        // 覆盖前先读旧摘要：旧引用集合只存在于这里（sessions 里的会话也会被整份覆盖）
-        const previous = await summaries.get(session.id)
-        for (const file of files) {
-          await tx.objectStore('files').put(file)
-        }
-        await tx.objectStore('sessions').put(storable)
-        await summaries.put(summary)
-        const kept = new Set(summary.fileIds)
-        for (const id of previous?.fileIds ?? []) {
-          if (kept.has(id)) {
-            continue
-          }
-          // 仍被其他会话/消息引用 → 保留（共用原件的最后一个引用消失时才清）
-          if ((await summaries.index('fileIds').count(id)) === 0) {
-            await tx.objectStore('files').delete(id)
-          }
-        }
-      } catch (error) {
-        abortTransaction(tx)
-        throw error
-      }
-    })(),
-    tx.done,
-  ])
-}
+const idbRepository = createIdbSessionRepository<Session, SessionSummary, StoredFile>({
+  prepareSession: storableSession,
+  toStoredSummary: storedSummary,
+  readSummary: toSessionSummary,
+  referencedFileIds,
+  // 与改前同一落库结果，只是不改入参对象：写进 IDB 的是这里返回的那一份。
+  withPinnedAt: (session, pinnedAt) => {
+    const next: Session = { ...session }
+    if (pinnedAt === undefined) {
+      delete next.pinnedAt
+    } else {
+      next.pinnedAt = pinnedAt
+    }
+    return next
+  },
+  withTitle: (session, title) => ({ ...session, title }),
+})
 
-/** 未打开的会话也可重命名，只读取该会话，原子更新详情和列表。 */
+/**
+ * 逐个按名字再导出（不要改成导出 `idbRepository` 对象）：10 处调用方与 11 条测试按名字
+ * import 本模块，`chat/sessionRepository.ts` 的编译期断言也钉在模块形状上。
+ *
+ * `loadFileBytes` 是本次新增的**字节口径**读取（`Uint8Array`，= `@jingluo/contracts/storage`
+ * 的 `BinarySource`）；原有的 `loadFile` 仍返回 `Blob`，签名不变（改它就是破坏调用方）。
+ */
+export const {
+  loadSessionSummaries,
+  loadSession,
+  saveSession,
+  renameSession,
+  deleteSession,
+  loadFile,
+  loadFileBytes,
+} = idbRepository
+
+/**
+ * W10-06 D3：置顶时间戳与其它时间戳同一口径（非整数失败关闭，不许把 1.5 存成列里的 REAL）。
+ * 校验留在业务侧、且在开事务之前：失败时库里一个字节都没动。
+ */
 export const pinSession = async (id: string, pinnedAt: number | undefined): Promise<void> => {
-  // W10-06 D3：置顶时间戳与其它时间戳同一口径（非整数失败关闭，不许把 1.5 存成列里的 REAL）。
   if (pinnedAt !== undefined) {
     requireIntegerTimestamp(pinnedAt, 'pinSession 的 pinnedAt')
   }
-  const tx = (await getDB()).transaction(['sessions', 'sessionSummaries'], 'readwrite')
-  await Promise.all([
-    (async () => {
-      try {
-        const sessions = tx.objectStore('sessions')
-        const session = await sessions.get(id)
-        if (session) {
-          if (pinnedAt === undefined) {
-            delete session.pinnedAt
-          } else {
-            session.pinnedAt = pinnedAt
-          }
-          await sessions.put(session)
-          await tx.objectStore('sessionSummaries').put(storedSummary(session))
-        }
-      } catch (error) { abortTransaction(tx); throw error }
-    })(),
-    tx.done,
-  ])
-}
-
-export const renameSession = async (id: string, title: string): Promise<void> => {
-  const tx = (await getDB()).transaction(['sessions', 'sessionSummaries'], 'readwrite')
-  await Promise.all([
-    (async () => {
-      try {
-        const sessions = tx.objectStore('sessions')
-        const session = await sessions.get(id)
-        if (session) {
-          session.title = title
-          await sessions.put(session)
-          await tx.objectStore('sessionSummaries').put(storedSummary(session))
-        }
-      } catch (error) {
-        abortTransaction(tx)
-        throw error
-      }
-    })(),
-    tx.done,
-  ])
-}
-
-/** 删除会话，仅清理已无会话引用的本地原件；远端文件不删。 */
-export const deleteSession = async (sessionId: string): Promise<void> => {
-  const tx = (await getDB()).transaction(['sessions', 'sessionSummaries', 'files'], 'readwrite')
-  await Promise.all([
-    (async () => {
-      try {
-        const summaries = tx.objectStore('sessionSummaries')
-        const summary = await summaries.get(sessionId)
-        await tx.objectStore('sessions').delete(sessionId)
-        await summaries.delete(sessionId)
-        for (const id of summary?.fileIds ?? []) {
-          if ((await summaries.index('fileIds').count(id)) === 0) {
-            await tx.objectStore('files').delete(id)
-          }
-        }
-      } catch (error) {
-        abortTransaction(tx)
-        throw error
-      }
-    })(),
-    tx.done,
-  ])
+  await idbRepository.pinSession(id, pinnedAt)
 }
 
 const putFiles = async (store: 'files' | 'filesStaging', files: StoredFile[]) => {
@@ -334,9 +154,6 @@ const putFiles = async (store: 'files' | 'filesStaging', files: StoredFile[]) =>
 }
 
 export const saveFiles = (files: StoredFile[]): Promise<void> => putFiles('files', files)
-
-export const loadFile = async (id: string): Promise<Blob | undefined> =>
-  (await (await getDB()).get('files', id))?.blob
 
 /** 清空导入暂存：开始导入前清除上次中断（如关闭页面）遗留的数据，导入失败后清除本次写入。 */
 export const clearStaging = async (): Promise<void> => {
@@ -534,8 +351,8 @@ export const deleteAppAsset = async (key: string): Promise<void> => {
 // 本段之外 db.ts 不写 journal、不读状态文件 —— saveSession / loadSession / 附件逻辑不属于本 WP，
 // 一行没动。
 
-/** 与 `getDB` 里 `openDB<ChatDB>('chat-demo', DB_VERSION, …)` 的字面量必须是同一个库名。 */
-const APP_DB_NAME = 'chat-demo'
+/** 库名的唯一来源是基础设施包的 `CHAT_DB_NAME`（连接与只读探查必须指向同一个库）。 */
+const APP_DB_NAME = CHAT_DB_NAME
 
 /** 旧库概况只看这三张表：staging 是导入中间态、appAssets 是素材，都不算「用户创作」。 */
 const LEGACY_DATA_STORES = ['sessions', 'sessionSummaries', 'files'] as const
@@ -604,7 +421,10 @@ type AppDataFacts = {
 }
 
 /** 见证值（字符串）：空串按「没有」处理 —— `writeCommitWitness` 从不写空串。 */
-const readWitnessValue = async (db: IDBPDatabase<ChatDB>, key: string): Promise<string | undefined> => {
+/** 域类型收窄后的连接类型（原 `ChatDB` 的等价物；schema 真源在基础设施包）。 */
+type ChatIdbAdapter = ChatIdb<Session, SessionSummary, StoredFile>
+
+const readWitnessValue = async (db: ChatIdbAdapter, key: string): Promise<string | undefined> => {
   const row = await db.get('appAssets', key)
   if (row === undefined) {
     return undefined
@@ -634,7 +454,7 @@ const probeAppDatabase = async (): Promise<AppDataFacts> => {
     // 不带版本号打开 = 不触发 upgrade，不会就地建 schema。
     // （`IDBFactory.databases()` 不可用的内核上，这一步会建出一个空库；空库的存在不影响判定，
     //   因为下面按「有没有 store」把空库当不存在处理。）
-    const db = await openDB<ChatDB>(APP_DB_NAME)
+    const db = await openChatIdbWithoutVersion<Session, SessionSummary, StoredFile>()
     try {
       const storeNames = [...db.objectStoreNames]
       if (storeNames.length === 0) {
@@ -687,7 +507,7 @@ export type ChatBootOverrides = {
   readonly checksum?: BootPorts['checksum']
   readonly journalStore?: BootPorts['journalStore']
   readonly stateStore?: BootPorts['stateStore']
-  /** 「碰数据」那一步（缺省 = `getDB`，即建立 / 打开 chat-demo 的 v12 结构）。 */
+  /** 「碰数据」那一步（缺省 = `getDB`，即建立 / 打开 chat-demo 的当前结构）。 */
   readonly openDatabase?: () => Promise<unknown>
 }
 

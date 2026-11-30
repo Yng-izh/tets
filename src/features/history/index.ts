@@ -1,16 +1,12 @@
 /**
- * F09 history 的公开出口：inspect / planImport / commitImport / export（+ 编解码与合并）。
+ * Phase 4 归档切片门面：真源已迁到 `packages/core/src/history/index.ts`（`@jingluo/core/history`）。
  *
- * 装配方（`backup.ts` 这类入口）只需要提供端口：会话读取、原件读取、导入事务、保护点。
- * 本层自己不碰 IndexedDB、不碰定时器、不写日志。
+ * 保留本路径只为零改动：`src/services/chat/**`、`apps/mobile/**` 与既有用例继续按老名字解析。
+ *
+ * 本文件不再持有任何实现（改逻辑请改 packages/core/src/history/index.ts，别在这里加代码）。
  */
+export * from '../../../packages/core/src/history/index.js'
 
-export * from './types.js'
-export * from './errors.js'
-export * from './archive.js'
-export * from './inspect.js'
-export * from './planImport.js'
-export * from './merge.js'
-export * from './commitImport.js'
-export * from './protection.js'
-export * from './export.js'
+// 保护点的**组合根**留在本目录（`packages/core` 不得 import 根 `src/`，守卫实现属数据保护切片）：
+// 这里显式重导出，避免与上面 `export *` 出来的同名符号变成模糊导出。
+export { createImportProtection, IMPORT_PROTECTION_OPERATION } from './protection.js'

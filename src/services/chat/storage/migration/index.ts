@@ -1,17 +1,10 @@
 /**
- * P3-b 迁移 journal 的出口。
+ * 过渡期兼容门面（Phase 4）：迁移切片真源已迁到 `packages/infrastructure/src/migration/boot/index.js`。
  *
- * P3-i（W5-3）起，本目录**已经**接进真实启动入口：`boot.ts` 是「取事实 → 判四态 → 决定是否继续
- * 启动」的唯一通路，`src/main.tsx` 用它把 `state-unknown` / `migration-failed` 落到只读恢复入口，
- * `src/services/chat/db.ts` 在启动初始化处按「先记开始再碰数据」「meta 先于状态文件」写 journal。
- * `store.ts` 仍不接线（那属于别的 WP）。本文件只导出合同、纯逻辑、IDB 端口实现与启动通路，
- * 供接线与用例使用（详见 evidence/w4-b-report.md、evidence/w5-3-report.md）。
+ * 保留本路径只为不打断既有调用方（apps/mobile/src/shell 的深层 import、src/services/chat/db.ts、tests/unit/w5-*）；Phase 5 收口后删除，
+ * 调用方改走 `@jingluo/infrastructure/migration`。
+ *
+ * 门面只有 `export *` 一行：导出集合与真源逐字相同（`tests/unit/p4m-migration-ports.test.mjs` 用
+ * 硬编码清单核对两侧），这样「门面可用」不是靠人肉记得，而是有断言钉住。
  */
-export * from './types.js'
-export * from './ports.js'
-export * from './journal.js'
-export * from './state.js'
-export * from './launch.js'
-export * from './boot.js'
-export * from './migrator.js'
-export * from './idbPorts.js'
+export * from '../../../../../packages/infrastructure/src/migration/boot/index.js'

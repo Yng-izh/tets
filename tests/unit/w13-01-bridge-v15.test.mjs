@@ -32,7 +32,7 @@ await import('fake-indexeddb/auto')
 const { IDBFactory, indexedDB: fakeIndexedDB } = await import('fake-indexeddb')
 const { readFile } = await import('node:fs/promises')
 
-const chatDbSource = await readFile(new URL('../../src/services/chat/db.ts', import.meta.url), 'utf8')
+const chatDbSource = await readFile(new URL('../../packages/infrastructure/src/storage/idb/idbSessionRepository.ts', import.meta.url), 'utf8')
 
 const DB_NAME = 'chat-demo'
 const FIXED_NOW = 1_700_000_000_000
