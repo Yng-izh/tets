@@ -3,7 +3,8 @@
  *
  * 这一层只做「决定与校验」，不碰文件、不碰时钟、不碰平台库、不 import react：
  * 打包/解包、读写文件、系统分享面板、文件选择器、摘要算法全部由调用方（`useProtectionArchive.ts`）
- * 以端口注入。于是整条链路能在 `node --test` 里用真 `createBackupCrypto()` + 真 fflate 跑往返。
+ * 以端口注入（生产 = 与本地备份同一份引擎选择 `createMobileBackupCrypto()`，有原生宿主就走原生）。
+ * 于是整条链路能在 `node --test` 里用真加密端口 + 真 fflate 跑往返。
  *
  * ── 导出（只在用户点了「导出加密归档」且当场输入口令时发生）──────────────────────────
  *   1. `history.export()` 读出现有 A 类数据（会话 / 消息 / 分支 / 附件元数据 + 原件字节）；
@@ -302,8 +303,126 @@ export interface PortableHistoryPorts {
   }): Promise<unknown>
 }
 
-/** 认证加密端口（生产 = `createBackupCrypto()`）。缺 `subtle` 时 `encrypt` 抛 `unavailable`。 */
+/**
+ * 认证加密端口（生产 = `createMobileBackupCrypto()` 的 `crypto`）。
+ *
+ * 为什么不是「就地造一个 WebCrypto 端口」：Hermes 上没有 `crypto.subtle`，那样造出来的端口
+ * 在真机上**装配看着成功、点导出必然失败**。本地备份这条链路早已改成「有原生宿主（quick-crypto）
+ * 就走原生、没有才走 WebCrypto」，用户主动归档必须用**同一个**选择 ——
+ * 否则同一台设备会出现「本地备份能加密、主动归档不能」的分裂。
+ * 引擎不可用时 `encrypt` 抛 `unavailable`，本层**绝不降级明文**。
+ */
 export type PortableCryptoPort = Pick<BackupCryptoPort, 'kdf' | 'encrypt' | 'decrypt'>
+
+/** 引擎自检结论（真跑一次加解密往返得出的，不是「属性存不存在」）。 */
+export interface PortableCryptoProbeResult {
+  readonly available: boolean
+  /** 只在 `available:false` 时出现（`no-subtle` / `aes-gcm-unavailable` / 原生自检失败…）。 */
+  readonly reason?: string
+}
+
+/**
+ * 归档加密端口的**来源**：与本地备份共用的那份引擎选择（`createMobileBackupCrypto()`）。
+ *
+ * 形状取「选择结果」而不是「端口」，是因为三件事必须一起给：
+ *   · `crypto`：真加密用的端口（原生或 WebCrypto，格式与容器头完全相同，两边互解）；
+ *   · `probe`：能力自检 —— 能力分级（可用 / 只能救援 / 彻底不可用）必须由**真自检**推，
+ *     不许由「看起来有 WebCrypto」猜；
+ *   · `newSalt`：PBKDF2 盐的 CSPRNG 来源 —— 原生路径走宿主 `randomBytes`
+ *     （Hermes 上未必有 `crypto.getRandomValues`，盐造不出来等于导出不了）。
+ */
+export interface PortableCryptoSelection {
+  readonly crypto: PortableCryptoPort
+  readonly kind: 'native' | 'webcrypto'
+  readonly probe: () => Promise<PortableCryptoProbeResult>
+  /** 一句话说明这次加密走谁（进诊断，不含任何密钥材料）。 */
+  readonly detail: string
+  /** CSPRNG 盐（16 字节）：原生走宿主 `randomBytes`，WebCrypto 走宿主 `getRandomValues`。 */
+  readonly newSalt: () => Uint8Array
+}
+
+/** 选择结果 → 归档侧端口。`crypto: null` = 这台机器**没有**可用引擎，此时不接线。 */
+export interface PortableCryptoResolution {
+  readonly crypto: PortableCryptoPort | null
+  readonly newSalt: (() => Uint8Array) | null
+  readonly kind: 'native' | 'webcrypto' | 'none'
+  readonly detail: string
+}
+
+/**
+ * 选择结果 → 归档侧端口（**唯一**入口）。
+ *
+ * `null` 就是真的没有引擎（原生宿主没链接、宿主也没有可用的 WebCrypto）：此时返回
+ * `crypto: null`，界面据此如实禁用加密导出 / 导入 —— 不塞一个「看起来能加密」的假实现，
+ * 也不因此把整个面板关死（救援导出与读旧归档另有许可位，见 {@link PORTABLE_CAPABILITY_RIGHTS}）。
+ */
+export const resolvePortableCryptoSelection = (selection: PortableCryptoSelection | null): PortableCryptoResolution => {
+  if (selection === null) {
+    return {
+      crypto: null,
+      newSalt: null,
+      kind: 'none',
+      detail: 'archive-crypto-unavailable：没有可用的加密引擎（原生宿主未链接，宿主也没有可用的 WebCrypto）',
+    }
+  }
+  return { crypto: selection.crypto, newSalt: selection.newSalt, kind: selection.kind, detail: selection.detail }
+}
+
+/**
+ * 「备份加密引擎选择」→ 归档加密端口来源。
+ *
+ * 这一步之所以独立成函数：`createMobileBackupCrypto()` 的 `probe` 返回的是基础设施那层的
+ * 能力对象（还带算法名、自检迭代次数、引擎标识），而归档这层只关心
+ * 「能不能加密 / 不能的原因码」。**只做字段收敛，不做判断** ——
+ * 免得两处各自实现一遍「什么算可用」，最后一份说可用、另一份说不可用。
+ *
+ * `newSalt` 由调用方给：原生路径的 CSPRNG 是宿主的 `randomBytes`（Hermes 上常常没有
+ * `crypto.getRandomValues`），本层不认识平台库，所以只收一个函数。
+ */
+export const portableCryptoSelectionOf = (
+  mobile: {
+    readonly crypto: PortableCryptoPort
+    readonly kind: 'native' | 'webcrypto'
+    readonly probe: () => Promise<{ readonly available: boolean; readonly reason?: string; readonly detail?: string }>
+    readonly detail: string
+  },
+  newSalt: () => Uint8Array,
+): PortableCryptoSelection => ({
+  crypto: mobile.crypto,
+  kind: mobile.kind,
+  probe: async () => {
+    const probed = await mobile.probe()
+    return probed.reason === undefined
+      ? { available: probed.available }
+      : { available: probed.available, reason: probed.reason }
+  },
+  detail: mobile.detail,
+  newSalt,
+})
+
+/**
+ * 归档能力分级（三档）的**唯一**判据：引擎真自检 + 打包/交付通道是否在线。
+ *
+ * 加密不可用时落到 `read-only-rescue`（读旧归档 + 明文救援导出仍可用、**禁建保护点**），
+ * 不是 `blocked`、更不是「悄悄写一个明文保护点」。这把「能不能加密导出」与
+ * 「能不能保住数据」分开 —— 后者恰恰是用户在加密不可用时唯一的退路。
+ */
+export const resolvePortableArchiveCapability = async (input: {
+  readonly selection: PortableCryptoSelection | null
+  readonly packAndDeliverAvailable: boolean
+  readonly readArchiveAvailable?: boolean
+}): Promise<PortableCapability> => {
+  const probed: PortableCryptoProbeResult =
+    input.selection === null
+      ? { available: false, reason: 'no-engine' }
+      : await input.selection.probe()
+  return resolvePortableCapability({
+    cryptoAvailable: probed.available,
+    ...(probed.reason === undefined ? {} : { cryptoReason: probed.reason }),
+    packAndDeliverAvailable: input.packAndDeliverAvailable,
+    ...(input.readArchiveAvailable === undefined ? {} : { readArchiveAvailable: input.readArchiveAvailable }),
+  })
+}
 
 /** 交出归档的出口（生产 = 写缓存 + 系统分享面板）。`ok:false` = 没有真的交给用户。 */
 export type PortableDelivery =
@@ -356,7 +475,7 @@ export const describePortableWiring = (parts: PortableWiringParts): PortableWiri
     missing.push('history 用例（导出 / 校验 / 计划 / 提交）没装配')
   }
   if (parts.crypto === null) {
-    missing.push('本机没有 WebCrypto：AES-GCM / PBKDF2 不可用，加密归档无法加解密')
+    missing.push('本机没有可用的加密引擎（原生宿主未链接、宿主也没有可用的 WebCrypto）：归档无法加解密')
   }
   if (!parts.codec) {
     missing.push('ZIP 编解码端口没接线')
@@ -1025,9 +1144,9 @@ export const PORTABLE_CAPABILITY_RIGHTS: Readonly<Record<PortableCapabilityLevel
   })
 
 export type PortableCapabilityEvidence = {
-  /** 认证加密**真实自检**的结论（不是「`crypto.subtle` 存不存在」）。 */
+  /** 认证加密**真实自检**的结论（不是「宿主有没有某个属性」）。 */
   readonly cryptoAvailable: boolean
-  /** 加密不可用的原因码（原样上报：`no-subtle` / `aes-gcm-unavailable` / 原生自检失败…）。 */
+  /** 加密不可用的原因码（原样上报：`no-engine` / `no-subtle` / `aes-gcm-unavailable` / 原生自检失败…）。 */
   readonly cryptoReason?: string
   /** 打包 + 交付通道（fflate + 分享面板）可用。缺了连明文救援都做不了。 */
   readonly packAndDeliverAvailable: boolean

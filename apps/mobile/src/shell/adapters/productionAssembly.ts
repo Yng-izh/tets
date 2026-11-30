@@ -29,7 +29,7 @@ import type {
 } from '@jingluo/contracts/migration'
 import type { HashFn } from '../../../../../src/services/chat/protection/types.js'
 import type { NetworkPort } from '../../../../../src/services/net/port.js'
-import type { DurableFilePort, FilePort } from '@jingluo/contracts/files'
+import type { ContentAddressedStorePort, DurableFilePort, FilePort } from '@jingluo/contracts/files'
 import type { SecureStorePort } from '@jingluo/contracts/security'
 import type { CapabilityReport, MobilePlatform, PlatformPorts, RootEnvironment } from '../composeRoot.js'
 import type { FeaturePorts } from '../featurePorts.js'
@@ -82,6 +82,10 @@ import { createMobileChatDeps } from './chatDeps.js'
 import { chatRequestPreferences } from './chatRequestPreferences.js'
 import {
   DEFAULT_RESTORE_STAGING_DIR,
+  SNAPSHOT_DRAFTS_DOC,
+  SNAPSHOT_MEMORIES_DOC,
+  SNAPSHOT_META_DOC,
+  SNAPSHOT_SETTINGS_DOC,
   createMobileBackupCrypto,
   createMobileDataProtectionDeps,
   scopeKeyOf,
@@ -108,6 +112,36 @@ import { createReleaseManifestPort } from './updates.js'
 import { createMobileWalletDeps } from './walletDeps.js'
 import type { LegacyIdbProbePort } from './legacyIdbProbe.js'
 import { legacySnapshotFromProbe } from '../composeRoot.js'
+import {
+  createBackupScheduler,
+  decideManifestCommitState,
+  type BackupRunnerPort,
+  type BackupSchedulerPort,
+  type PersistedSchedulerState,
+  type ScheduledBackupPoint,
+  type SchedulerLifecyclePort,
+  type SchedulerTimerPort,
+} from '@jingluo/core/data-protection'
+import {
+  createOperationLog,
+  type OperationLog,
+  type OperationLogStore,
+} from '@jingluo/infrastructure/storage/outbox/operationLogJournal'
+import {
+  createBackupSchedulerExecutor,
+  type BackupIdentityFacts,
+  type BackupSchedulerExecutor,
+} from '@jingluo/infrastructure/storage/outbox/backupSchedulerExecutor'
+import {
+  runFileObjectsMigration,
+  type FileObjectsMigrationRun,
+  type MigrationProtectionPort,
+} from '@jingluo/infrastructure/storage/sqlite/migrateFileObjects'
+import type {
+  BackupManifest,
+  BackupSetInput,
+  PrivateDirBackupAdapter,
+} from '@jingluo/infrastructure/backup/private-dir'
 
 const MIGRATION_TEXT_KEY_PREFIX = 'jingluo.migration.text:'
 const MIGRATION_WITNESS_KEY = 'jingluo.migration.witness.v1'
@@ -1005,6 +1039,13 @@ export type FullMobileHostInput = {
   readonly revision?: RevisionStore
   readonly installer?: UpdateInstallerPort
   readonly capabilities?: Partial<CapabilityReport>
+  /**
+   * 接线期事件出口（S05 / L2 / L3 的观测点）：迁移阶段、保护点、日志落盘、调度 tick、错过窗口都从这里出去。
+   * 不注入 = 不记录；**不记录不等于没发生**（这些动作本身照跑）。
+   */
+  readonly onWireEvent?: WireEventSink
+  /** 调度器定时器端口（用例注入假时钟；生产缺省 `setInterval`）。 */
+  readonly schedulerTimer?: SchedulerTimerPort
 }
 
 export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
@@ -1031,6 +1072,16 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
   readonly settlePendingImport: () => Promise<ImportSettlement>
   /** 单调 revision 存储（装配入口用它替换 `data_version + 时间戳` 那套判据）。 */
   readonly revision: RevisionStore
+  /**
+   * S05 / L2 / L3 接线件（本文件新增）：装配入口按**固定顺序**真正调用它们 ——
+   * ① 迁移（schema 之后、任何 session repository 读路径之前）→ ② 结清导入 → ③ 启动备份调度。
+   */
+  readonly wire: {
+    readonly runFileObjectsMigrationAtBoot: () => Promise<FileObjectsMigrationWiringResult>
+    readonly startBackupSchedulerAtBoot: () => Promise<void>
+    readonly journalFor: (scopeId: string) => OperationLog
+    readonly readDurableWriteSeq: () => Promise<number>
+  }
 } => {
   const clock: Clock = input.clock ?? { now: () => Date.now() }
   let seq = 0
@@ -1046,6 +1097,8 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
   }
   const storage = input.storage ?? createMemoryStorage()
   const nowMs = () => clock.now()
+  /** 接线期事件出口（缺省不记）。 */
+  const onWireEvent: WireEventSink = input.onWireEvent ?? noWireEvent
 
   /**
    * P0-05 复审第 1 条：单调 revision。`driver` 是**包装后**的驱动 —— 经它下发的每条
@@ -1125,7 +1178,34 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
    *   · 归属未确认（升级前写下的历史数据）⇒ 只有游客视图可见，登录后的账号**不自动继承**；
    *   · 写之前先核对：已经属于别人的对象不许被当前 scope 覆盖写（改归属比读漏更致命）。
    */
-  const sessionStore = createScopedSessionStore({
+  /**
+   * L2 操作日志（S07）：每个 scope 一份，落在**同一个 sqlite 库**（`settings` 表）里 ——
+   * 只有同库同连接，「日志与主记录同事务」才成立（跨库做不到「一起回滚」）。
+   */
+  const operationLogStore: OperationLogStore = createSqlOperationLogStore(driver, nowMs)
+  const journals = new Map<string, OperationLog>()
+  const journalFor = (scopeId: string): OperationLog => {
+    const cached = journals.get(scopeId)
+    if (cached !== undefined) {
+      return cached
+    }
+    const created = createOperationLog(scopeId, {
+      store: operationLogStore,
+      checksum: sha256OfText,
+      // 事务 = 同一个驱动上的事务：主记录与日志一起提交、一起回滚。
+      transaction: async (run) => await driver.transaction(async () => await run()),
+    })
+    journals.set(scopeId, created)
+    return created
+  }
+  /** L2 条目里的 `revision`：取单调 revision 的整数值（读不出来 ⇒ 1，journal 要求 >= 1）。 */
+  const readRevision = async (): Promise<number> => {
+    const value = await revision.read()
+    const parsed = Number(value.split('|')[0] ?? '')
+    return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : 1
+  }
+
+  const baseSessionStore = createScopedSessionStore({
     store: createMobileSessionStore(driver, {
       hasher: hashBytes,
       now: nowMs,
@@ -1134,6 +1214,24 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     readScopeId,
     ownership: scopeOwnership,
     now: nowMs,
+  })
+
+  /**
+   * L2 接线：`saveSession` / `renameSession` / `deleteSession` 一律走
+   * `appendWithMainWrite`（主记录与日志同事务）。下游拿到的就是这个包装后的仓储，
+   * 所以「生产核心写入不写 L2 日志」不会再从任何一条路径漏过去。
+   */
+  /** 恢复提交期间把逐条日志挂起（理由见 `JournaledSessionStoreInput.isSuspended`）。 */
+  const journalGate = { suspended: false }
+  const sessionStore = createJournaledSessionStore({
+    store: baseSessionStore,
+    journalFor,
+    readScopeId,
+    readRevision,
+    newOpId: () => ids.next(),
+    now: nowMs,
+    isSuspended: () => journalGate.suspended,
+    ...(input.onWireEvent === undefined ? {} : { onEvent: input.onWireEvent }),
   })
 
   const announcements = {
@@ -1323,6 +1421,11 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
       readOriginal: (attachmentId) => attachments.port.readOriginal(attachmentId),
       writeMeta: (meta) => attachments.port.writeMeta(meta),
       writeOriginal: (attachmentId, bytes) => attachments.port.writeOriginal(attachmentId, bytes),
+      // 撤销「本次新增的记录」（P0-05 恢复侧，与导入侧同一闭环）：
+      // 恢复失败回滚时要撤掉本次新建的附件元数据 / 原件行 —— 装配层不转发它们，
+      // 回滚就必然残留（journal 卡在 applying，如实报「撤不掉」）。
+      deleteMeta: (attachmentId) => attachments.port.deleteMeta(attachmentId),
+      deleteOriginal: (attachmentId) => attachments.port.deleteOriginal(attachmentId),
     },
     readDrafts: () =>
       queryRows('SELECT draft_key, session_id, text, attachments, updated_at, schema_version FROM drafts'),
@@ -1422,7 +1525,11 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
    * 一致性读的 revision 端口（P0-05 复审）：采集前记、采集后比，变了就重采，不稳就报 stale。
    * 读的是**单调 revision**（所有核心写入共用的那一个），不是旧的 data_version + 时间戳。
    */
-  const revisionPort: SnapshotRevisionPort = { read: () => revision.read() }
+  const revisionPort: SnapshotRevisionPort = {
+    // 判据取自 **readConsistent 的读事务**：采集与 revision 同属一代快照，
+    // 不再是「事务外读一次 → 采集 → 事务外再读一次」。
+    read: async () => (await revision.readConsistent(async (_scope, current) => current)).revision,
+  }
 
   /**
    * 备份目录的 scope 分区视图（P0-06）：适配器只认一个 `dir` 字符串，但这层可以按**调用时**
@@ -1438,8 +1545,20 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
   const tombstoneStore = createMobileTombstoneStore({
     driver,
     now: nowMs,
+    // 缺 `readTombstones` **不是**「本机没删过东西」：没有旧源可用时给一个**会抛**的旧源，
+    // 让既有迁移失败分支接手 —— 迁移未完成 ⇒ 读取抛 ⇒ 恢复判定失败关闭。
+    // 反过来（不传 legacy）只会让 SQLite 墓碑表读成空集，把「读不出来」静默当成「没有删除」。
     ...(input.readTombstones === undefined
-      ? {}
+      ? {
+          legacy: {
+            sourceId: LEGACY_TOMBSTONE_SOURCE_ID,
+            read: async (): Promise<readonly unknown[]> => {
+              throw new Error(
+                '旧墓碑读口未注入（readTombstones）：无法判定本机删过什么，拒绝按墓碑判定恢复',
+              )
+            },
+          },
+        }
       : { legacy: { sourceId: LEGACY_TOMBSTONE_SOURCE_ID, read: input.readTombstones } }),
   })
   const tombstoneReadPort: TombstoneReadPort = createScopedTombstoneReadPort({
@@ -1514,17 +1633,19 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     installer,
   }
 
-  const snapshot: SnapshotPort = {
-    capture: async (label) => {
-      let capturedId = `snap-${label}-${nowMs()}`
-      await dataProtectionWiring.guard(async () => {})
-      const points = await dataProtectionWiring.catalog.list()
-      if (points[0]) {
-        capturedId = points[0].id
-      }
-      return { snapshotId: capturedId, verified: true }
+  /**
+   * 快照采集（L1 一致性读）：采集整个跑在 `revision.readConsistent` 的**同一个读事务**里，
+   * 所以「判据与数据同属一代」是结构保证，不靠采集前后两次事务外比对去猜。
+   */
+  const snapshot: SnapshotPort = createConsistentSnapshotPort({
+    revision,
+    guard: async (run) => {
+      await dataProtectionWiring.guard(run)
     },
-  }
+    listPoints: () => dataProtectionWiring.catalog.list(),
+    now: nowMs,
+    ...(input.onWireEvent === undefined ? {} : { onEvent: input.onWireEvent }),
+  })
 
   /** 目录端口：在当前 scope 分区里没有、只在旧平铺路径里的那一代标 `legacy: true`。 */
   const dataProtectionCatalog = createScopedRecoveryCatalog({
@@ -1532,6 +1653,55 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     files: input.files,
     readScopeId,
   })
+
+  /**
+   * L2：**恢复提交**也是核心写入 —— 与日志同事务。
+   *
+   * 恢复端口用失败结果（`ok: false`）表达「没提交」，那不是一个提交动作：这里抛一个内部标记
+   * 让同一个事务把日志一起回滚，再把原始失败结果原样返回（不改变对外语义）。
+   */
+  const journaledRestore: FeaturePorts['dataProtection']['restore'] = {
+    restore: async (id) => {
+      const scopeId = readScopeId()
+      const log = journalFor(scopeId)
+      const last = await log.durableResumePoint()
+      let result: Awaited<ReturnType<FeaturePorts['dataProtection']['restore']['restore']>> | undefined
+      try {
+        const outcome = await log.appendWithMainWrite(
+          {
+            opId: ids.next(),
+            scopeId,
+            objectId: `session:restore-commit:${id}`,
+            revision: await readRevision(),
+            seq: (last === null ? 0 : last.seq) + 1,
+            at: nowMs(),
+          },
+          async () => {
+            journalGate.suspended = true
+            try {
+              const restored = await dataProtectionWiring.restore.restore(id)
+              result = restored
+              if (restored.ok !== true) {
+                throw new RestoreNotCommitted()
+              }
+            } finally {
+              journalGate.suspended = false
+            }
+          },
+        )
+        onWireEvent('journal:appended', { objectId: 'restore-commit', seq: outcome.entry.seq })
+      } catch (error) {
+        if (!(error instanceof RestoreNotCommitted)) {
+          throw error
+        }
+        // 恢复没提交 ⇒ 日志与那一半写入一起回滚（不留「日志说提交了」的假记录）。
+      }
+      if (result === undefined) {
+        throw new WireAssemblyError('assembly-unavailable', '恢复端口没有返回结果：无法判断这次提交成没成')
+      }
+      return result
+    },
+  }
 
   const features: FeaturePorts = {
     accounts,
@@ -1541,7 +1711,7 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     dataProtection: {
       catalog: dataProtectionCatalog,
       guard: dataProtectionWiring.guard,
-      restore: dataProtectionWiring.restore,
+      restore: journaledRestore,
       status: dataProtectionWiring.status,
     },
     feedback,
@@ -1575,6 +1745,153 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
       now: nowMs,
     })
 
+  // ── S05 / L2 / L3 接线件（真正被装配入口在固定顺序上调用） ──
+
+  /**
+   * S05 的操作前保护点：复用备份保护层**已有的 guard**（采集一份快照并逐对象核过才算成功）。
+   * 保护点 id 从目录**读回**；读不回来就抛 —— 绝不返回一个编出来的 checkpointId。
+   */
+  const migrationProtection: MigrationProtectionPort = {
+    create: async () => {
+      await dataProtectionWiring.guard(async () => undefined)
+      const points = await dataProtectionCatalog.list()
+      const point = points[0]
+      if (point === undefined) {
+        throw new WireAssemblyError('assembly-unavailable', '保护点创建后目录里读不到它（不许伪造 checkpointId）')
+      }
+      onWireEvent('migration:protection', { checkpointId: point.id })
+      return { checkpointId: point.id }
+    },
+    /** 独立校验：读回目录，要求「在、逐对象对账通过（valid）、且是 committed」。 */
+    verify: async (checkpointId: string) => {
+      const points = await dataProtectionCatalog.list()
+      const point = points.find((row) => row.id === checkpointId)
+      return point !== undefined && point.valid === true && point.state === 'committed'
+    },
+  }
+
+  /** ① `applySqliteSchema` 之后、任何 session repository 读路径之前调用它。 */
+  const runFileObjectsMigrationAtBoot = async (): Promise<FileObjectsMigrationWiringResult> =>
+    await wireBootFileObjectsMigration({
+      driver,
+      store: objects === undefined ? undefined : objects.store,
+      files: input.durableFiles,
+      protection: migrationProtection,
+      scopeId: readScopeId(),
+      now: nowMs,
+      ...(input.onWireEvent === undefined ? {} : { onEvent: input.onWireEvent }),
+    })
+
+  /**
+   * L3 的打包口：会话 + 设置 + 草稿 + 记忆 + 素材 + 附件原件。
+   * 任何一处读不出来就抛 —— 不让「少一样」的备份悄悄成立（附件是不可重建数据）。
+   */
+  const buildScheduledBackupInput = async (
+    identity: BackupIdentityFacts,
+    at: number,
+  ): Promise<BackupSetInput> => {
+    const documents: { id: string; body: string }[] = []
+    const attachments: { id: string; mime: string; bytes: Uint8Array }[] = []
+    const seen = new Set<string>()
+    const summaries = await sessionStore.loadSessionSummaries()
+    let messageCount = 0
+    for (const summary of summaries) {
+      const session = await sessionStore.loadSession(summary.id)
+      if (session === undefined) {
+        throw new Error(`会话 ${summary.id} 在清单里、读不出来：拒绝生成少数据的备份`)
+      }
+      messageCount += (session.messages ?? []).length
+      documents.push({ id: session.id, body: JSON.stringify(session) })
+      for (const message of session.messages ?? []) {
+        if (message.role !== 'user') {
+          continue
+        }
+        for (const file of message.files ?? []) {
+          if (seen.has(file.id)) {
+            continue
+          }
+          seen.add(file.id)
+          const meta = await snapshotSources.attachments.readMeta(file.id)
+          const bytes = await snapshotSources.attachments.readOriginal(file.id)
+          if (meta === undefined || !(bytes instanceof Uint8Array)) {
+            throw new Error(`附件 ${file.id} 没有原件：附件不可重建，拒绝生成缺原件的备份`)
+          }
+          if (bytes.length !== meta.size) {
+            throw new Error(`附件 ${file.id} 字节数 ${bytes.length} ≠ 元数据 ${meta.size}（原件被截断或元数据过期）`)
+          }
+          attachments.push({
+            id: file.id,
+            mime: meta.mimeType === '' ? 'application/octet-stream' : meta.mimeType,
+            bytes,
+          })
+        }
+      }
+    }
+    for (const asset of await snapshotSources.readAppAssets()) {
+      const id = `asset:${asset.key}`
+      if (seen.has(id)) {
+        continue
+      }
+      seen.add(id)
+      if (!(asset.bytes instanceof Uint8Array)) {
+        throw new Error(`素材 ${asset.key} 缺少字节：不可重建，拒绝生成缺素材的备份`)
+      }
+      attachments.push({ id, mime: asset.mime ?? 'application/octet-stream', bytes: asset.bytes })
+    }
+    const drafts = await snapshotSources.readDrafts()
+    const settings = await snapshotSources.readSettings()
+    const memories = await snapshotSources.readMemories()
+    documents.push({
+      id: SNAPSHOT_META_DOC,
+      body: JSON.stringify({
+        schema: 1,
+        scopeId: identity.scopeId,
+        capturedAt: at,
+        revision: identity.snapshotRevision,
+        lastDurableSequence: identity.lastDurableSequence,
+        counts: { sessions: summaries.length, messages: messageCount, attachments: attachments.length },
+      }),
+    })
+    documents.push({ id: SNAPSHOT_DRAFTS_DOC, body: JSON.stringify({ drafts }) })
+    documents.push({ id: SNAPSHOT_SETTINGS_DOC, body: JSON.stringify({ settings }) })
+    documents.push({ id: SNAPSHOT_MEMORIES_DOC, body: JSON.stringify({ memories }) })
+    return { documents, ...(attachments.length === 0 ? {} : { attachments }) }
+  }
+
+  /** ② 导入结清之后启动（第一 tick 要读「已确认落盘的写入序号」，那正是 L2 日志）。 */
+  const startBackupSchedulerAtBoot = async (): Promise<void> => {
+    const stateStore = createSqlTextStore(driver, 'backup-scheduler', nowMs)
+    const wired = createProductionBackupScheduler({
+      adapter: dataProtectionWiring.adapter,
+      readScopeId,
+      readRevision,
+      journalFor,
+      buildInput: buildScheduledBackupInput,
+      lifecycle: createHostSchedulerLifecycle(input.adapters.lifecycle),
+      timer: input.schedulerTimer ?? createHostSchedulerTimer(),
+      readState: async (): Promise<PersistedSchedulerState | null> => {
+        const raw = await stateStore.read('state')
+        if (raw === undefined || raw.trim() === '') {
+          return null
+        }
+        try {
+          return JSON.parse(raw) as PersistedSchedulerState
+        } catch (error) {
+          throw new Error(
+            `备份调度状态损坏（不折成「什么都没发生」）：${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
+      },
+      writeState: async (state: PersistedSchedulerState) => {
+        await stateStore.write('state', JSON.stringify(state))
+      },
+      now: nowMs,
+      ...(input.onWireEvent === undefined ? {} : { onEvent: input.onWireEvent }),
+    })
+    await wired.scheduler.start()
+    onWireEvent('scheduler:started', {})
+  }
+
   return {
     features,
     clock,
@@ -1583,9 +1900,559 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     snapshot,
     settlePendingImport: settlePendingImportForBoot,
     revision,
+    wire: {
+      runFileObjectsMigrationAtBoot,
+      startBackupSchedulerAtBoot,
+      journalFor,
+      readDurableWriteSeq: async () => {
+        const point = await journalFor(readScopeId()).durableResumePoint()
+        return point === null ? 0 : point.seq
+      },
+    },
     // 端点 / Key 解析口一并交出去：会话自动标题要在同一份来源口径下再发一次很小的请求
     resolveModelEndpoint,
     readModelApiKey,
+  }
+}
+
+// ═════════════ S05 / S07-L2 / S07-L3 / L1 的生产接线（这四件以前写了但没人调） ═════════════
+
+/**
+ * 接线期「这一环在这台设备上确实不可得」的错误。
+ *
+ * 为什么单独一个类、还要带机器码：装配失败必须能回答「哪一环缺了什么」，而不是一句
+ * 「启动失败」。`reason` 可 grep，`detail` 说人话。
+ */
+export type WireAssemblyReason = 'schema-not-applied' | 'assembly-unavailable' | 'restore-not-committed'
+
+export class WireAssemblyError extends Error {
+  readonly reason: WireAssemblyReason
+
+  constructor(reason: WireAssemblyReason, detail: string) {
+    super(`wire-assembly: ${reason}: ${detail}`)
+    this.name = 'WireAssemblyError'
+    this.reason = reason
+  }
+}
+
+/** 接线期事件出口（诊断 / 用例的观测点）。不注入 = 不记；**不注入不等于没发生**。 */
+export type WireEventSink = (event: string, fields?: Record<string, unknown>) => void
+
+const noWireEvent: WireEventSink = () => undefined
+
+const bytesOfText = (text: string): Uint8Array => new TextEncoder().encode(text)
+
+/** L2 操作日志的摘要口径：正文 UTF-8 的标准 SHA-256（与 outboxJournal 同一口径）。 */
+const sha256OfText = async (text: string): Promise<string> => await sha256Hex(bytesOfText(text))
+
+// ───────────────────────────── ① S05：文件对象迁出（BLOB → 内容寻址仓）
+
+/** 一轮启动最多跑几批（每批由 `remaining > 0` 决定要不要下一轮）。 */
+export const FILE_OBJECTS_BOOT_MAX_ROUNDS = 8
+
+export type PendingFileObjects = {
+  readonly rows: number
+  readonly bytes: number
+}
+
+/**
+ * 只读探测：`file_objects.storage_path IS NULL` 有多少行、多少字节。
+ *
+ * 「schema 之后」这件事在这里变成**运行期守卫**而不是注释：`storage_path` 列不存在
+ * （= 还没跑 `applySqliteSchema`）就抛 {@link WireAssemblyError}('schema-not-applied')，
+ * 迁移绝不会在一个还没建好的库上「顺手」跑一遍。
+ */
+export const detectPendingFileObjects = async (driver: SqliteDriverPort): Promise<PendingFileObjects> => {
+  let rows: readonly Record<string, unknown>[]
+  try {
+    const statement = await driver.prepare('SELECT byte_length FROM file_objects WHERE storage_path IS NULL')
+    rows = (await statement.all()) as unknown as readonly Record<string, unknown>[]
+  } catch (error) {
+    throw new WireAssemblyError(
+      'schema-not-applied',
+      `读不到 file_objects.storage_path（${error instanceof Error ? error.message : String(error)}）：` +
+        '文件对象迁移必须排在 applySqliteSchema(driver) 之后、任何 session repository 读路径之前',
+    )
+  }
+  let bytes = 0
+  for (const row of rows) {
+    const value = row.byte_length
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      bytes += value
+    }
+  }
+  return { rows: rows.length, bytes }
+}
+
+export type FileObjectsMigrationWiringInput = {
+  readonly driver: SqliteDriverPort
+  /** 内容寻址仓（生产 = 附件 / 会话仓储同一份 `objects.store`）。缺 = 没注入 `durableFiles`。 */
+  readonly store: ContentAddressedStorePort | undefined
+  /** 原子文件端口（临时文件 + 分块回读校验那一步用它）。 */
+  readonly files: DurableFilePort | undefined
+  /** 经校验的操作前保护点端口。**生产必填**（类型上是可选的，只为了让「缺」能如实报出来）。 */
+  readonly protection: MigrationProtectionPort | undefined
+  readonly scopeId: string
+  readonly now?: () => number
+  readonly onStage?: (stage: string, detail: { readonly attachmentId: string | null }) => void
+  readonly onEvent?: WireEventSink
+}
+
+export type FileObjectsMigrationWiringResult = {
+  readonly pendingBefore: number
+  readonly pendingBytesBefore: number
+  readonly migrated: number
+  readonly remaining: number
+  readonly rounds: number
+  /** 恒为 0：同一次启动绝不清 BLOB（清是兼容窗口结束后的独立审批动作）。 */
+  readonly legacyBytesCleared: 0
+  /** 没跑的原因（缺依赖且确实没有待迁行）；跑了就是 null。**不静默**。 */
+  readonly skippedReason: string | null
+  readonly runs: readonly FileObjectsMigrationRun[]
+}
+
+/**
+ * **启动迁移接线**：`applySqliteSchema(driver)` 之后、任何 session repository 读路径之前调用。
+ *
+ * 三条硬约束落在代码里：
+ *   · 保护点先于读 BLOB —— 由 `runFileObjectsMigration` 的阶段顺序保证（本函数不绕过它）；
+ *   · `remaining > 0` 才跑下一轮（同一批迁不完就接着跑，最多 {@link FILE_OBJECTS_BOOT_MAX_ROUNDS} 轮）；
+ *   · 同一次启动**不清 BLOB** —— 返回值里 `legacyBytesCleared` 恒为 0，且任何一轮声称清过就当场抛。
+ *
+ * 「缺 store / 缺 files / 缺 protection」不是静默跳过：
+ *   · 有 `pending` 行 ⇒ 装配失败关闭（真实原因），绝不带着未迁的老原件继续跑；
+ *   · 没有 `pending` 行 ⇒ 把缺什么如实记进 `skippedReason` 并发出事件（这台设备本来就没有可迁的东西）。
+ */
+export const wireBootFileObjectsMigration = async (
+  input: FileObjectsMigrationWiringInput,
+): Promise<FileObjectsMigrationWiringResult> => {
+  const onEvent = input.onEvent ?? noWireEvent
+  if (typeof input.scopeId !== 'string' || input.scopeId.trim() === '') {
+    throw new WireAssemblyError('assembly-unavailable', 'scopeId 为空：迁移必须迁进一个确定的作用域，不许编一个出来')
+  }
+  /** 顺序守卫：这一步必须在 schema 之后。 */
+  const pending = await detectPendingFileObjects(input.driver)
+  onEvent('migration:pending', { rows: pending.rows, bytes: pending.bytes })
+  if (pending.rows === 0) {
+    onEvent('migration:noop', { rows: 0 })
+    return {
+      pendingBefore: 0,
+      pendingBytesBefore: 0,
+      migrated: 0,
+      remaining: 0,
+      rounds: 0,
+      legacyBytesCleared: 0,
+      skippedReason: null,
+      runs: [],
+    }
+  }
+  const store = input.store
+  const files = input.files
+  const protection = input.protection
+  const missing: string[] = []
+  if (store === undefined) {
+    missing.push('内容寻址仓（没注入 durableFiles ⇒ 没有 CAS）')
+  }
+  if (files === undefined) {
+    missing.push('DurableFilePort（临时文件 + 分块回读校验缺它）')
+  }
+  if (protection === undefined) {
+    missing.push('操作前保护点（protection 必填：迁移前必须已有经校验的保护点）')
+  }
+  if (store === undefined || files === undefined || protection === undefined) {
+    throw new WireAssemblyError(
+      'assembly-unavailable',
+      `文件对象迁移依赖不可得：${missing.join(' / ')}；而主库里还有 ${pending.rows} 行` +
+        `（${pending.bytes} 字节）旧 BLOB 待迁 ⇒ 拒绝在没迁的情况下启动（否则老用户原件永远出不了主库）`,
+    )
+  }
+  const runs: FileObjectsMigrationRun[] = []
+  let remaining = pending.rows
+  let migrated = 0
+  let rounds = 0
+  while (remaining > 0 && rounds < FILE_OBJECTS_BOOT_MAX_ROUNDS) {
+    const run = await runFileObjectsMigration(input.driver, {
+      store,
+      scopeId: input.scopeId,
+      files,
+      protection,
+      ...(input.now === undefined ? {} : { now: input.now }),
+      ...(input.onStage === undefined ? {} : { onStage: input.onStage }),
+    })
+    if (run.legacyBytesCleared !== 0) {
+      throw new WireAssemblyError(
+        'assembly-unavailable',
+        `迁移声称清了 ${run.legacyBytesCleared} 字节旧 BLOB：同一次启动绝不允许清 BLOB（兼容窗口还没结束）`,
+      )
+    }
+    runs.push(run)
+    migrated += run.migrated
+    remaining = run.remaining
+    rounds += 1
+    onEvent('migration:round', { round: rounds, migrated: run.migrated, remaining: run.remaining })
+    if (run.migrated === 0) {
+      // 这一批一行没动（例如 digestPolicy='halt' 停在冲突行）：不空转，把 remaining 如实带回去。
+      break
+    }
+  }
+  onEvent('migration:done', { migrated, remaining, rounds, legacyBytesCleared: 0 })
+  return {
+    pendingBefore: pending.rows,
+    pendingBytesBefore: pending.bytes,
+    migrated,
+    remaining,
+    rounds,
+    legacyBytesCleared: 0,
+    skippedReason: null,
+    runs,
+  }
+}
+
+// ───────────────────────────── ② S07-L2：操作日志与主记录同事务
+
+/** L2 日志在 `settings` 表里的命名空间（与迁移 journal 分开，互不覆盖）。 */
+export const OPERATION_LOG_NAMESPACE = 'oplog'
+
+/**
+ * L2 日志的落点：**同一个 sqlite 库**（`settings` 表）。
+ *
+ * 为什么不在内存 / 不在单独文件：`appendWithMainWrite` 的整个价值就是「日志与主记录同事务」。
+ * 只有同库同连接的事务才能让「主记录回滚 ⇒ 日志一起消失」成立（跨库做不到）。
+ */
+export const createSqlOperationLogStore = (
+  driver: SqliteDriverPort,
+  now: () => number = Date.now,
+): OperationLogStore => {
+  const text = createSqlTextStore(driver, OPERATION_LOG_NAMESPACE, now)
+  return {
+    read: (key: string) => text.read(key),
+    write: (key: string, value: string) => text.write(key, value),
+  }
+}
+
+/** 装配层只依赖 `sessions` 端口这三件事（用 FeaturePorts 里的形状，避免再引一层包外类型）。 */
+type JournaledSessionStoreShape = FeaturePorts['sessions']['store']
+
+export type JournaledSessionStoreInput<T extends JournaledSessionStoreShape> = {
+  readonly store: T
+  readonly journalFor: (scopeId: string) => OperationLog
+  readonly readScopeId: () => string
+  readonly readRevision: () => Promise<number>
+  readonly newOpId: () => string
+  readonly now: () => number
+  /**
+   * 日志挂起（恢复提交期专用）：**恢复本身就是一次提交**，它内部的逐条 saveSession
+   * 若各记一条，会把一次事务拆成十几条「已提交写入」（备份的 lastDurableSequence 会虚高）。
+   * 挂起期间写主记录、不追加日志；恢复提交那一层负责写唯一的 commit 条目。
+   */
+  readonly isSuspended?: () => boolean
+  readonly onEvent?: WireEventSink
+}
+
+/**
+ * **L2 接线**：把核心写入（`saveSession` / `renameSession` / `deleteSession`）包进
+ * `appendWithMainWrite` 的**同一个事务**里。
+ *
+ * 顺序照 journal 的硬约束：先主记录、后日志（反过来会在崩溃时留下「日志说提交了、主记录没有」
+ * 的假记录 —— 而备份的 `lastDurableSequence` 正是从日志取的）。
+ *
+ * `seq` 由日志自己的 `durableResumePoint()` 推出「上一条 + 1」，并把整段操作串行化：
+ * 同一进程里并发两次写不会抢到同一个 seq（journal 遇到跳号会直接判失败，不是静默重合）。
+ */
+export const createJournaledSessionStore = <T extends JournaledSessionStoreShape>(
+  input: JournaledSessionStoreInput<T>,
+): T => {
+  let chain: Promise<unknown> = Promise.resolve()
+  const serialize = <R,>(run: () => Promise<R>): Promise<R> => {
+    const next = chain.then(run, run)
+    chain = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
+  }
+
+  const commit = async (objectId: string, runMainWrite: () => Promise<void>): Promise<void> => {
+    if (input.isSuspended?.() === true) {
+      // 外层已经在一个「同事务的提交」里（恢复提交）：写主记录，但不再另记一条日志。
+      await runMainWrite()
+      return
+    }
+    await serialize(async () => {
+      const scopeId = input.readScopeId()
+      const log = input.journalFor(scopeId)
+      const last = await log.durableResumePoint()
+      const outcome = await log.appendWithMainWrite(
+        {
+          opId: input.newOpId(),
+          scopeId,
+          objectId,
+          revision: await input.readRevision(),
+          seq: (last === null ? 0 : last.seq) + 1,
+          at: input.now(),
+        },
+        runMainWrite,
+      )
+      input.onEvent?.('journal:appended', { objectId, seq: outcome.entry.seq, kind: outcome.kind })
+    })
+  }
+
+  return {
+    ...input.store,
+    saveSession: async (session: Parameters<JournaledSessionStoreShape['saveSession']>[0]) =>
+      await commit(`session:${session.id}`, async () => {
+        await input.store.saveSession(session)
+      }),
+    renameSession: async (id: string, title: string) =>
+      await commit(`session:${id}`, async () => {
+        await input.store.renameSession(id, title)
+      }),
+    deleteSession: async (id: string) =>
+      await commit(`session:${id}`, async () => {
+        await input.store.deleteSession(id)
+      }),
+  } as unknown as T
+}
+
+// ───────────────────────────── ③ S07-L3：自动备份调度 + 执行器
+
+/** 生命周期里本层只关心一件事：前台 / 后台。结构类型，免得为一行 import 再破一次包边界。 */
+export type AppVisibilityPort = {
+  subscribe(listener: (snapshot: { readonly visibility: 'foreground' | 'background' }) => void): () => void
+}
+
+/** 生产定时器：`setInterval`（Node 下 unref，别把进程吊住；手机上没有 unref 就跳过）。 */
+export const createHostSchedulerTimer = (): SchedulerTimerPort => ({
+  every: (ms: number, run: () => void) => {
+    const handle = setInterval(run, ms)
+    ;(handle as unknown as { unref?: () => void }).unref?.()
+    return () => clearInterval(handle)
+  },
+})
+
+/**
+ * 生命周期接线：**前台活跃起 tick、后台停**。
+ *
+ * 「停」不做成 `stop()`（那会把定时器与订阅一起拆掉，回到前台就再也不会跑）：
+ * 调度器自己按 `appActive` 判定，后台的 tick 一律不触发。这里只负责把可见性如实翻过去。
+ * 只在**可见性真的变了**时回调（端口的 `subscribe` 会立刻回调一次当前快照，那不是一次「切换」）。
+ */
+export const createHostSchedulerLifecycle = (port: AppVisibilityPort): SchedulerLifecyclePort => {
+  const track = (wanted: 'foreground' | 'background', run: () => void): (() => void) => {
+    let last: 'foreground' | 'background' | null = null
+    return port.subscribe((snapshot) => {
+      const changed = snapshot.visibility !== last
+      last = snapshot.visibility
+      if (changed && snapshot.visibility === wanted) {
+        run()
+      }
+    })
+  }
+  return {
+    onActive: (run: () => void) => track('foreground', run),
+    onInactive: (run: () => void) => track('background', run),
+  }
+}
+
+export type BackupSchedulerWiringInput = {
+  readonly adapter: Pick<PrivateDirBackupAdapter, 'createBackupSet' | 'listBackupSets' | 'pruneByRetention'>
+  readonly readScopeId: () => string
+  readonly readRevision: () => Promise<number>
+  /** 每个 scope 一份 L2 日志；`durableWriteSeq` 就取它的 `durableResumePoint().seq`。 */
+  readonly journalFor: (scopeId: string) => OperationLog
+  readonly buildInput: (identity: BackupIdentityFacts, at: number) => Promise<BackupSetInput>
+  readonly lifecycle: SchedulerLifecyclePort
+  readonly timer: SchedulerTimerPort
+  readonly readState: () => Promise<PersistedSchedulerState | null>
+  readonly writeState: (state: PersistedSchedulerState) => Promise<void>
+  readonly now: () => number
+  readonly intervalMs?: number
+  readonly onEvent?: WireEventSink
+}
+
+export type BackupSchedulerWiring = {
+  readonly scheduler: BackupSchedulerPort
+  readonly executor: BackupSchedulerExecutor
+  readonly runner: BackupRunnerPort
+}
+
+/**
+ * **L3 接线**：`createBackupScheduler`（什么时候备份）+ `createBackupSchedulerExecutor`（真去备份）。
+ *
+ * 三件不可退让的事：
+ *   · 触发证据是 L2 日志的 `durableWriteSeq`：「有真实写入且已确认落盘」才备份，不是「到点了就备」；
+ *   · 失败**不推进** `coveredWriteSeq`（由 core 的状态机保证，本层不另写一份）；
+ *   · 错过窗口 / 备份失败都从 `recordEvent` 上报（同时 console.warn，logcat 可 grep），**不静默**。
+ */
+export const createProductionBackupScheduler = (input: BackupSchedulerWiringInput): BackupSchedulerWiring => {
+  const onEvent = input.onEvent ?? noWireEvent
+
+  const readDurableWriteSeq = async (): Promise<number> => {
+    const point = await input.journalFor(input.readScopeId()).durableResumePoint()
+    return point === null ? 0 : point.seq
+  }
+
+  const listSets = async (verifyBytes: boolean) => {
+    const listed = await input.adapter.listBackupSets({ verifyBytes })
+    if (!listed.ok) {
+      throw new Error(listed.detail === undefined ? '备份列表读不出来' : listed.detail)
+    }
+    return listed.sets
+  }
+
+  const executor = createBackupSchedulerExecutor({
+    adapter: input.adapter,
+    now: input.now,
+    /**
+     * 归属身份：**读不出来就抛**（执行器据此失败关闭），不编 generation / parentBackupId。
+     */
+    readIdentity: async (): Promise<BackupIdentityFacts> => {
+      const sets = [...(await listSets(false))].sort((a, b) => b.createdAt - a.createdAt)
+      return {
+        scopeId: input.readScopeId(),
+        generation: sets.length + 1,
+        parentBackupId: sets.length === 0 ? null : sets[0].id,
+        snapshotRevision: await input.readRevision(),
+        lastDurableSequence: await readDurableWriteSeq(),
+      }
+    },
+    buildInput: input.buildInput,
+    /**
+     * 独立对账（core 的口径）：清单 + 归档字节读回 + 逐对象声明数。
+     *
+     * 「核过几个对象」的证据来自**两处**：适配器在写清单之前已逐对象过闭包 / 认证 / 读回三道门；
+     * 这里再做一次清单级读回（解密 + 重新解析 + 归档字节与摘要对账）。两处都过才算核完，
+     * 少一个都不许标 COMMITTED —— 这就是 `checkedObjects = declaredObjects` 的成立条件。
+     */
+    verifyCommitted: async (manifest: BackupManifest) => {
+      const declaredObjects =
+        manifest.counts.documents + manifest.counts.attachments
+      let summary: { readonly complete: boolean; readonly problems: readonly string[] } | undefined
+      let problems: string[] = []
+      try {
+        const sets = await listSets(true)
+        summary = sets.find((set) => set.id === manifest.id)
+        if (summary === undefined) {
+          problems = ['object-missing: 刚写的这一代不在读回的列表里']
+        }
+      } catch (error) {
+        problems = [`list-unreadable: ${error instanceof Error ? error.message : String(error)}`]
+      }
+      const verified = summary !== undefined && summary.complete === true && problems.length === 0
+      const verification = {
+        declaredObjects,
+        checkedObjects: verified ? declaredObjects : 0,
+        failures: problems,
+        authenticationPassed: manifest.encrypted === true && summary !== undefined,
+      }
+      const decision = decideManifestCommitState({
+        manifest,
+        verification,
+        archivesPresent: summary !== undefined && summary.complete === true,
+      })
+      return {
+        ok: decision.state === 'COMMITTED',
+        declaredObjects,
+        checkedObjects: verification.checkedObjects,
+        failures: decision.state === 'COMMITTED' ? [] : decision.refusals.map((refusal) => `${refusal.code}: ${refusal.detail}`),
+        authenticationPassed: verification.authenticationPassed,
+      }
+    },
+  })
+
+  const runner: BackupRunnerPort = {
+    runBackup: async (request) => {
+      const outcome = await executor.runBackup()
+      if (outcome.ok) {
+        return {
+          ok: true,
+          backupId: outcome.backupId,
+          verifiedObjects: outcome.verifiedObjects,
+          declaredObjects: outcome.declaredObjects,
+          detail: `${request.reason}：${outcome.detail}`,
+        }
+      }
+      return {
+        ok: false,
+        reason: outcome.reason,
+        detail: outcome.detail,
+        ...(outcome.failures === undefined ? {} : { failures: outcome.failures }),
+      }
+    },
+  }
+
+  const scheduler = createBackupScheduler({
+    now: input.now,
+    readDurableWriteSeq,
+    readState: input.readState,
+    writeState: input.writeState,
+    runner,
+    lifecycle: input.lifecycle,
+    timer: input.timer,
+    readPoints: async (): Promise<readonly ScheduledBackupPoint[]> => {
+      const sets = await listSets(true)
+      return sets.map((set): ScheduledBackupPoint => ({
+        backupId: set.id,
+        createdAt: Number.isFinite(set.createdAt) ? set.createdAt : null,
+        tier: 'auto',
+        verified: set.complete === true,
+        nonEmpty: set.documents + set.attachments > 0,
+      }))
+    },
+    ...(input.intervalMs === undefined ? {} : { intervalMs: input.intervalMs }),
+    recordEvent: (event: string, fields: Record<string, unknown>) => {
+      onEvent(event, fields)
+      // 不静默：错过窗口 / 备份失败都留一条可 grep 的日志。
+      console.warn(`[backup-scheduler] ${event}`, fields)
+    },
+  })
+
+  return { scheduler, executor, runner }
+}
+
+// ───────────────────────────── ④ L1：一致性读（readConsistent）
+
+export type ConsistentSnapshotPortInput = {
+  readonly revision: RevisionStore
+  /** 真去采集一份快照（生产 = `dataProtectionWiring.guard`）。 */
+  readonly guard: (run: () => Promise<void>) => Promise<void>
+  readonly listPoints: () => Promise<readonly { readonly id: string }[]>
+  readonly now: () => number
+  readonly onEvent?: WireEventSink
+}
+
+/**
+ * **快照采集改走一致性读**：采集动作整个跑在 `revision.readConsistent(work)` 的**同一个读事务**里。
+ *
+ * 与旧做法的差别：旧的是「事务外读 revision → 采集 → 事务外再读 revision → 比一比」，那是两次
+ * 独立读事务之间的比对，采集期间跨代的写入只能靠「碰巧让两端不相等」被发现；现在是
+ * 「采集与判据同属一代快照」，撕裂在结构上不可能发生。前后比对**保留**为补充信号
+ * （`dataProtectionDeps` 里的 revision 端口也改成了取 readConsistent 的 revision），
+ * 读事务内它恒相等 —— 那是这条路径已经不再需要重采的证据，不是「比对没做」。
+ */
+export const createConsistentSnapshotPort = (input: ConsistentSnapshotPortInput): SnapshotPort => ({
+  capture: async (label: string) => {
+    const consistent = await input.revision.readConsistent(async (_scope, current) => {
+      await input.guard(async () => undefined)
+      return current
+    })
+    const points = await input.listPoints()
+    const first = points[0]
+    input.onEvent?.('snapshot:consistent-read', {
+      label,
+      revision: consistent.revision,
+      dataVersion: consistent.dataVersion,
+      points: points.length,
+    })
+    return { snapshotId: first === undefined ? `snap-${label}-${input.now()}` : first.id, verified: true }
+  },
+})
+
+/** 恢复端口用失败结果表达「没提交」时，用这个内部标记把日志一起回滚（不改变对外语义）。 */
+class RestoreNotCommitted extends Error {
+  constructor() {
+    super('restore-not-committed')
+    this.name = 'RestoreNotCommitted'
   }
 }
 
@@ -1666,7 +2533,29 @@ export const assembleFullMobileEnvironment = async (
    * 边界：这一步之前唯一发生过的写入是 announcement 已读账的预热（`settings` 表），
    * 它不参与导入 journal，也不在导入激活的目标集合里。
    */
+  // ── S05：文件对象迁出。位置是硬约束 ——
+  //    · `applySqliteSchema` 之后：拿到的驱动必须已经建好表，否则 `detectPendingFileObjects`
+  //      会以 `schema-not-applied` 失败关闭；
+  //    · 任何 session repository 读路径之前：下面的 `settlePendingImport()` 就是第一处读。
+  const migration = await built.wire.runFileObjectsMigrationAtBoot()
+  if (migration.remaining > 0) {
+    // 迁不完（例如 halt 策略停在冲突行）：如实上报，不假装迁完了；旧 BLOB 一个字节都没清。
+    console.warn('[boot] 文件对象迁出未完成', {
+      migrated: migration.migrated,
+      remaining: migration.remaining,
+      rounds: migration.rounds,
+    })
+  }
   await built.settlePendingImport()
+  // ── S07-L3：结清之后启动调度器（第一 tick 要读「已确认落盘的写入序号」；错过窗口在 start 内上报）。
+  try {
+    await built.wire.startBackupSchedulerAtBoot()
+  } catch (error) {
+    // 自动备份起不来不该让整个 App 起不来，但**必须**留下可 grep 的真实原因（不静默）。
+    console.warn('[boot] 自动备份调度启动失败', {
+      reason: error instanceof Error ? error.message : String(error),
+    })
+  }
   const nowMs = () => built.clock.now()
 
   /**

@@ -18,16 +18,26 @@ import * as DocumentPicker from 'expo-document-picker'
 import * as Sharing from 'expo-sharing'
 import { useCallback, useMemo, useState } from 'react'
 
-import { createBackupCrypto } from '@jingluo/infrastructure/backup/crypto'
+import type { NativeAesGcmHost } from '@jingluo/infrastructure/crypto/native'
 import { sha256Hex } from '@jingluo/infrastructure/crypto/sha256'
 import { readUriBytes, writeCacheBytes } from '@jingluo/infrastructure/filesystem/native'
 
+import { createQuickCryptoHost } from '../../infrastructure/platform/native/quickCryptoNative.js'
+import { createMobileBackupCrypto } from '../../shell/adapters/dataProtectionDeps.js'
 import { useShellRuntime } from '../../shell/providers.js'
 import { unzipArchive, zipArchive } from '../settings/archiveZip.js'
-import type { PortableFailure, PortableHistoryPorts, PortablePreparedImport, PortableWiring } from './portableArchive.js'
+import type {
+  PortableCryptoSelection,
+  PortableFailure,
+  PortableHistoryPorts,
+  PortablePreparedImport,
+  PortableWiring,
+} from './portableArchive.js'
 import {
   commitPortableImport,
   describePortableWiring,
+  portableCryptoSelectionOf,
+  resolvePortableCryptoSelection,
   exportPortableArchive,
   formatExportReceipt,
   formatImportPreview,
@@ -61,14 +71,50 @@ const asHistory = (container: unknown): PortableHistoryPorts | null => {
   return history as PortableHistoryPorts
 }
 
-/** 造加密端口：宿主没有 WebCrypto 或端口构造失败时返回 null（缺就是缺，不塞假实现）。 */
-const cryptoPortOrNull = (): ReturnType<typeof createBackupCrypto> | null => {
-  if (!hasWebCrypto()) {
+/** PBKDF2 盐长度（与备份容器头的盐一致：16 字节）。 */
+const SALT_BYTES = 16
+
+/**
+ * 原生加密宿主（`react-native-quick-crypto` 的 node:crypto 形状 API）。
+ * 取不到 = 这台宿主没有原生实现，交给 WebCrypto 路径并如实报原因（绝不降级明文）。
+ */
+const nativeCryptoHost = (): NativeAesGcmHost | null => {
+  try {
+    return createQuickCryptoHost()
+  } catch {
     return null
   }
+}
+
+/** 原生路径的盐：宿主 `randomBytes`（Hermes 上未必有 `crypto.getRandomValues`，盐造不出来就导不出）。 */
+const nativeSalt =
+  (host: NativeAesGcmHost) =>
+  (): Uint8Array => {
+    const bytes = new Uint8Array(host.api.randomBytes(SALT_BYTES))
+    if (bytes.length !== SALT_BYTES) {
+      throw new Error(`宿主 randomBytes(${String(SALT_BYTES)}) 返回 ${String(bytes.length)} 字节：无法生成 PBKDF2 盐`)
+    }
+    return bytes
+  }
+
+/**
+ * 用户主动归档的加密端口来源：**与本地备份同一个引擎选择**（`createMobileBackupCrypto()`）。
+ *
+ * 为什么必须是它：Hermes 没有 `crypto.subtle`，就地 `createBackupCrypto()` 造出来的端口
+ * 在真机上「装配看着成功、点导出必然失败」。有原生宿主就走原生（格式与容器头一个字不变，
+ * 两边互解），没有才走 WebCrypto —— 而 WebCrypto 这条仍要按宿主能力自检：
+ * 缺能力时返回 null（缺就是缺），不塞一个每次调用都抛的假实现。
+ */
+const archiveCryptoSelection = (): PortableCryptoSelection | null => {
+  const host = nativeCryptoHost()
   try {
-    return createBackupCrypto()
+    const selection = createMobileBackupCrypto(host === null ? {} : { nativeHost: host })
+    if (selection.kind === 'webcrypto' && !hasWebCrypto()) {
+      return null
+    }
+    return portableCryptoSelectionOf(selection, selection.kind === 'native' && host !== null ? nativeSalt(host) : newSalt)
   } catch {
+    // 原生宿主形状不全（缺 pbkdf2Sync / createCipheriv…）或端口构造失败：如实报「没有可用引擎」。
     return null
   }
 }
@@ -80,12 +126,15 @@ const cryptoPortOrNull = (): ReturnType<typeof createBackupCrypto> | null => {
 export const describeProtectionArchiveWiring = (container: unknown): PortableWiring =>
   describePortableWiring({
     history: asHistory(container),
-    crypto: cryptoPortOrNull(),
+    crypto: resolvePortableCryptoSelection(archiveCryptoSelection()).crypto,
     codec: true,
     deliver: true,
   })
 
-/** 宿主 WebCrypto 是否齐活（缺 `subtle` 时加密端口不可用 —— 此时**不**降级成明文）。 */
+/**
+ * 宿主 WebCrypto 是否齐活（同步判定，只用于 WebCrypto 这条叶子路径）。
+ * 原生路径不靠它：那条由引擎自己真自检（`selection.probe()`），两者不互相代表。
+ */
 const hasWebCrypto = (): boolean => {
   const host = (globalThis as { crypto?: { subtle?: Partial<SubtleCrypto> } }).crypto
   const subtle = host?.subtle
@@ -103,7 +152,7 @@ const newSalt = (): Uint8Array => {
   if (host === undefined || typeof host.getRandomValues !== 'function') {
     throw new Error('宿主没有 crypto.getRandomValues：无法生成 PBKDF2 盐')
   }
-  const salt = new Uint8Array(16)
+  const salt = new Uint8Array(SALT_BYTES)
   host.getRandomValues(salt)
   return salt
 }
@@ -187,22 +236,22 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
   /** 装配真实端口；任何一项缺失都不塞假实现（缺就是缺，界面照实说） */
   const ports = useMemo(() => {
     const history = asHistory(runtime.container)
-    // 加密端口只在宿主真有 WebCrypto 时才存在：缺 subtle 时构造出来的端口每次调用都会抛
-    // ，把它当成「已接线」等于让用户点一个必然失败的按钮。
-    const crypto = cryptoPortOrNull()
+    // 加密端口来自「与本地备份同一个引擎选择」：有原生宿主就走原生（Hermes 上这是唯一能跑的路），
+    // 否则走 WebCrypto；两边都拿不到就是 null —— 此时不接线，界面如实禁用并说明原因。
+    const selected = resolvePortableCryptoSelection(archiveCryptoSelection())
     const wiring = describeProtectionArchiveWiring(runtime.container)
-    if (history === null || crypto === null) {
+    if (history === null || selected.crypto === null) {
       return { wiring, value: null }
     }
     return {
       wiring,
       value: {
         history,
-        crypto,
+        crypto: selected.crypto,
         pack: zipArchive,
         unpack: unzipArchive,
         sha256: async (bytes: Uint8Array) => sha256Hex(bytes),
-        newSalt,
+        newSalt: selected.newSalt ?? newSalt,
         existing: async () => ({
           sessionIds: sessionIdsOf(await runtime.container?.features.sessions.list()),
           // 本机没有「附件摘要」查询端口：附件按新增处理（commit 端口按 id upsert，不会写重复行）

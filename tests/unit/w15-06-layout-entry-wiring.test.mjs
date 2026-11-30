@@ -8,9 +8,10 @@
 //   2. 四态拦截：`blocked` / `version-too-new` / `recovering` 绝不挂载主界面或暴露可写聊天端口；
 //      只有 `ready`（且非只读）时才构造并注入 `ChatScreenPorts`，且注入后 `createChatScreenCore`
 //      直接进入 `assembly.ready === true`（消除「本机装配未完成，输入已关闭」）；
-//   3. `app/index.tsx` 顶栏具备去往 `/sessions`、`/models`、`/wallet`、`/login`、
-//      `/settings` 的可达 `<Link>` 导航入口，且文案支持 zh / en 双语；
-//   4. `app/(main)/sessions.tsx` 支持点选会话或新建会话跳回 `/` 并切换 `sessionId`。
+//   3. 入口分层——`app/index.tsx` 能去 `/settings`（抽屉底部「账号与设置」），`/sessions` 在首页
+//      **没有**入口；`/models`、`/wallet`、`/login` 由设置页承载（经弹层 `openRoute` 落到
+//      `router.push`）。断言的是「真有一条通往该路由的导航调用」，不看某种具体写法；
+//   4. `app/(screen)/sessions.tsx` 支持点选会话或新建会话跳回 `/` 并切换 `sessionId`。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
@@ -307,30 +308,52 @@ test('3. 首页与设置页具备去往 /settings、/models、/wallet、/login �
     'utf8',
   )
 
+  const settingsContainerSource = readFileSync(path.join(REPO, 'apps/mobile/app/(main)/settings.tsx'), 'utf8')
+
   // 旧 APK 首页没有顶栏链接：只有抽屉（对话列表）+ 「账号与设置」入口，其余页面都从设置页进。
-  // 所以断言的是「真有一条 push 调用」，而不是某种具体的 <Link> 写法。
+  // 所以断言的是「真有一条通往该路由的导航调用」，而不是某种具体的 <Link> 写法。
+  //
+  // 设置弹层已从「7 个独立路由」收成「一个容器 + 内部切页」（`settingsNavContext.tsx`）：
+  // 外部路由不再写成 `router.push('/models')` 字面量，而是 `openRoute('/models')` 交给容器。
+  // 两种都是真导航，判定因此认三个 sink：`router.push` / `go` / `openRoute`；但 `openRoute`
+  // 只有确实落到 `router.push` 才算数 —— 下面单独验这根线，否则「入口」可以是死码。
   const pushOf = (source, route) =>
-    new RegExp(`(?:router\\.push|go)\\(\\s*['"\`]${route.replace('/', '\\/')}['"\`]`).test(source)
+    new RegExp(`(?:router\\.push|go|openRoute)\\(\\s*['"\`]${route.replace('/', '\\/')}['"\`]`).test(source)
 
   assert.equal(pushOf(indexSource, '/settings'), true, 'app/index.tsx 必须能去 /settings（抽屉「账号与设置」）')
   for (const route of ['/models', '/wallet', '/login']) {
     assert.equal(pushOf(settingsSource, route), true, `SettingsScreen 必须能去 ${route}`)
   }
 
+  // 入口背后必须挂着真导航：设置页（没有 Provider 时的回落）与设置容器（弹层内部）都要 `router.push(route)`
+  assert.match(
+    settingsSource,
+    /router\.push\(route\)/,
+    'SettingsScreen 的 openRoute 必须回落到 router.push(route)，否则 openRoute(...) 只是一条死链接',
+  )
+  assert.match(
+    settingsContainerSource,
+    /router\.push\(route\)/,
+    '设置容器 app/(main)/settings.tsx 的 openRoute 必须调用 router.push(route)',
+  )
+
   // `/sessions` 整屏在首页**没有**入口：旧 APK 抽屉里只有一个会话列表，没有「查看全部会话」这种元素
-  // （UI 以原版为准）。路由 `(main)/sessions.tsx` 保留（下面第 4 组），但不在首页加入口。
+  // （UI 以原版为准）。路由 `(screen)/sessions.tsx` 保留（下面第 4 组），但不在首页加入口。
   assert.equal(pushOf(indexSource, '/sessions'), false, 'app/index.tsx 不得有去 /sessions 的入口（旧 APK 抽屉没有）')
   assert.doesNotMatch(indexSource, /viewAll/, 'app/index.tsx 不应残留 viewAll 文案')
 
-  // 负向对照：删掉任一入口（如 /wallet），同一条判定必须变红
-  const broken = settingsSource.replace(/router\.push\(\s*['"]\/wallet['"]/g, "router.push('/broken'")
+  // 负向对照：删掉任一入口（如 /wallet），同一条判定必须变红。
+  // 要替换的是**现有**写法 `openRoute('/wallet')`：旧的 `router.push('/wallet')` 已不存在，
+  // 拿它做 replace 一个字符都换不掉，负向对照会恒真（这条曾经就在空转）。
+  const broken = settingsSource.replace(/openRoute\(\s*['"]\/wallet['"]\)/g, "openRoute('/broken')")
+  assert.notEqual(broken, settingsSource, '负向对照必须真的改到源码：没命中说明 /wallet 入口的写法又变了')
   assert.equal(pushOf(broken, '/wallet'), false)
   // `/profile` 已随 `(auth)/profile.tsx` 一并移除；残留引用的负向断言在 w16-required-version-gate.test.mjs。
 })
 
-// ───────────────────────── 4. `app/(main)/sessions.tsx` 会话切换回跳
+// ───────────────────────── 4. `app/(screen)/sessions.tsx` 会话切换回跳
 
-test('4. app/(main)/sessions.tsx 支持点选已有会话或新建会话跳回 / 并切换会话', () => {
+test('4. app/(screen)/sessions.tsx 支持点选已有会话或新建会话跳回 / 并切换会话', () => {
   const sessionsSource = readFileSync(path.join(REPO, 'apps/mobile/app/(screen)/sessions.tsx'), 'utf8')
   const layoutSource = readFileSync(path.join(REPO, 'apps/mobile/app/_layout.tsx'), 'utf8')
 

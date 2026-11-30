@@ -2,7 +2,7 @@
  * 附件的 SQLite 仓储（W13-04 子项 D）—— 纯**映射 + SQL**，不含任何业务判断。
  *
  * 覆盖三张表（W13-04 明确划定的范围）：
- *   · `attachment_meta`  → `AttachmentPorts.readMeta / writeMeta / readServerId / saveServerId`
+ *   · `attachment_meta`  → `AttachmentPorts.readMeta / writeMeta / readServerId / saveServerId / deleteMeta`
  *   · `file_objects`     → `readOriginal / writeOriginal / deleteOriginal`
  *   · `attachment_texts` → `readParseProgress / saveParseProgress` + 解析文本缓存（`ParserCachePort`）
  *
@@ -236,6 +236,42 @@ export const createSqliteAttachmentRepository = (
     await statement.run([attachmentId])
   }
 
+  /**
+   * 删除**本次事务新建的**附件元数据行（撤销「本次新增的记录」）。
+   *
+   * 顺序是硬约束（与 `schema.ts` 的外键方向一致：`message_attachments` 指向 `attachment_meta`，
+   * 且是 `ON DELETE RESTRICT`）：
+   *   1. **先看引用**：还有消息引用这份附件（引用计数 > 0）就**拒绝** —— 外键会拦，但更重要的
+   *      原因是语义：发出去的消息里那份附件不能凭空消失。撤销只撤「本次新建」的行，
+   *      这种行不会带着别人的引用；
+   *   2. **再删子行，最后删元数据行**：`file_objects` / `attachment_texts` 虽然写了
+   *      `ON DELETE CASCADE`，但**不依赖它**：内存驱动 / 未来换库时级联不生效，
+   *      残留行就是「指向不存在元数据的幽灵原件」，读路径会读到一份没有主人的字节；
+   *   3. **仓里的对象一个字节都不动**：同一 sha256 可能还被别的行登记，也可能落在
+   *      保护窗口内（P0-05：提交后旧原件不提前回收）。无人引用之后由 GC 的
+   *      `sweepUnreferenced`（存活集合 = 主库仍被引用的 sha256）统一回收 ——
+   *      单条删除路径自己去删仓里的对象，就成了「原件丢失」的另一条入口。
+   *
+   * 幂等：不存在的 id 视为已删除（撤销可能重试）。
+   */
+  const deleteMeta = async (attachmentId: string): Promise<void> => {
+    // 数引用用 `all()` 而不是 `COUNT(*)`：驱动只管「拿行」，聚合函数在替身驱动上没有保证
+    // （真机上 SQLite 当然支持，但这行代码必须两个驱动都跑得出同一个结论）。
+    const refStatement = await driver.prepare('SELECT message_key FROM message_attachments WHERE attachment_id = ?')
+    const refCount = (await refStatement.all([attachmentId])).length
+    if (refCount > 0) {
+      throw new Error(
+        `deleteMeta：${attachmentId} 仍被 ${refCount} 条消息引用，拒绝删除元数据（先摘引用，否则消息里的附件会凭空消失）`,
+      )
+    }
+    const textsStatement = await driver.prepare('DELETE FROM attachment_texts WHERE attachment_id = ?')
+    await textsStatement.run([attachmentId])
+    const objectStatement = await driver.prepare('DELETE FROM file_objects WHERE attachment_id = ?')
+    await objectStatement.run([attachmentId])
+    const metaStatement = await driver.prepare('DELETE FROM attachment_meta WHERE id = ?')
+    await metaStatement.run([attachmentId])
+  }
+
   const readServerId = async (attachmentId: string): Promise<string | undefined> => {
     const statement = await driver.prepare('SELECT server_id FROM attachment_meta WHERE id = ?')
     const row = await statement.get([attachmentId])
@@ -312,6 +348,7 @@ export const createSqliteAttachmentRepository = (
     readOriginal,
     writeOriginal,
     deleteOriginal,
+    deleteMeta,
     readParseProgress,
     saveParseProgress,
     readServerId,

@@ -536,7 +536,27 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
           entries,
         })
 
-        // ⑥ CAS 原件先发布并校验哈希（旧原件不动：保护窗口内不回收）
+        // ⑥ 结构化记录：**元数据 → 会话**
+        //
+        // 顺序是硬约束，不是风格问题：`writeOriginal` 要从 `attachment_meta` 里读 `mime_type`
+        // 和 payload 里登记的 `sha256`（摘要不符就拒绝登记），元数据行不在就当场抛
+        // `writeOriginal：attachment_meta 里没有 …`。所以**必须先写元数据、再写原件**；
+        // 反过来时「含原件的导入」一律失败（数据回滚不丢，但导入做不成）。
+        // 会话排在元数据之后：消息里的附件引用（`message_attachments`）指向这些元数据行。
+        for (const meta of stagedAttachments.values()) {
+          if (input.attachmentPorts === undefined) {
+            throw new Error(`附件元数据 ${meta.id} 无法写入：attachmentPorts 未接线`)
+          }
+          await input.attachmentPorts.writeMeta(meta)
+        }
+        for (const archiveSession of stagedSessions.values()) {
+          await input.sessionStore.saveSession(archiveSessionToSession(archiveSession))
+        }
+        await created.point('apply-structured')
+
+        // ⑦ CAS 原件发布并校验哈希（旧原件不动：保护窗口内不回收）
+        //
+        // 排在元数据之后：落字节前要读回元数据登记的摘要做核对（见 ⑥ 的依赖方向）。
         for (const [id, bytes] of stagedOriginals.entries()) {
           if (input.attachmentPorts === undefined) {
             throw new Error(`附件原件 ${id} 无法写入：attachmentPorts 未接线`)
@@ -551,18 +571,6 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
           }
         }
         await created.point('publish-originals')
-
-        // ⑦ 结构化记录：元数据 → 会话
-        for (const meta of stagedAttachments.values()) {
-          if (input.attachmentPorts === undefined) {
-            throw new Error(`附件元数据 ${meta.id} 无法写入：attachmentPorts 未接线`)
-          }
-          await input.attachmentPorts.writeMeta(meta)
-        }
-        for (const archiveSession of stagedSessions.values()) {
-          await input.sessionStore.saveSession(archiveSessionToSession(archiveSession))
-        }
-        await created.point('apply-structured')
 
         // ⑧ 回读核对：写进去的必须读得回来
         const verifyProblems: string[] = []

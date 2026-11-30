@@ -60,6 +60,16 @@
       "@jingluo/core/*": ["../../packages/core/src/*/index.ts"],
       "@jingluo/infrastructure/parsers": ["../../packages/infrastructure/src/parsers/index.ts"],
       "@jingluo/infrastructure/storage/sqlite": ["../../packages/infrastructure/src/storage/sqlite/index.ts"],
+      // S05 / S07-L2 / S07-L3：迁出编排与 L2 操作日志 / 备份调度执行器（子路径精确到文件）。
+      "@jingluo/infrastructure/storage/sqlite/migrateFileObjects": [
+        "../../packages/infrastructure/src/storage/sqlite/migrateFileObjects.ts"
+      ],
+      "@jingluo/infrastructure/storage/outbox/operationLogJournal": [
+        "../../packages/infrastructure/src/storage/outbox/operationLogJournal.ts"
+      ],
+      "@jingluo/infrastructure/storage/outbox/backupSchedulerExecutor": [
+        "../../packages/infrastructure/src/storage/outbox/backupSchedulerExecutor.ts"
+      ],
       // S06：原生墓碑仓储（删除墓碑的 SQLite 落地 + 旧 IDB 墓碑迁移）。
       "@jingluo/infrastructure/storage/tombstone": [
         "../../packages/infrastructure/src/storage/tombstone/index.ts"

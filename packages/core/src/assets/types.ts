@@ -88,6 +88,24 @@ export type AttachmentPorts = {
   writeOriginal: (attachmentId: string, bytes: Uint8Array) => Promise<void>
   /** 只在引用计数归零且没有进行中的解析时调用 */
   deleteOriginal: (attachmentId: string) => Promise<void>
+  /**
+   * 删除**本次事务新建的**附件元数据行（撤销用：导入 / 恢复失败时要能把它撤干净）。
+   *
+   * 为什么必须是一个独立端口，而不是「用 `writeMeta` 写个空壳」：
+   *   · 撤销记录里 `existed:false` 的那一条，正确语义是**这一行本来就不该存在**；
+   *     写回一个空元数据只留下一条读不出原件的坏行 —— journal 永远停在 `applying`；
+   *   · 少了它，导入/恢复的回滚必然残留，下次启动的闸门读到 `applying` 就锁死
+   *     （宁可崩，也不在半截数据上继续写）。
+   *
+   * 实现的三条硬约束（缺一条就是用户数据丢失）：
+   *   1. **先看引用**：`message_attachments` 里还有引用（引用计数 > 0）时**拒绝**删除 ——
+   *      一条消息还在用这份原件，删元数据等于让消息里的附件凭空消失；
+   *   2. **删彻底**：元数据行 + 原件登记行（`file_objects`）+ 解析行（`attachment_texts`）
+   *      一起消失，不留指向不存在元数据的孤儿行（不依赖外键级联：内存驱动不执行级联）；
+   *   3. **仓里的原件字节不在这里删**：同一 sha256 可能还被别的行登记，也可能落在保护窗口内；
+   *      只由 GC（引用计数归零后统一扫）回收。单个删除路径自己删对象 = 原件丢失。
+   */
+  deleteMeta: (attachmentId: string) => Promise<void>
   readParseProgress: (attachmentId: string) => Promise<ParseProgress | undefined>
   saveParseProgress: (progress: ParseProgress) => Promise<void>
   readServerId: (attachmentId: string) => Promise<string | undefined>

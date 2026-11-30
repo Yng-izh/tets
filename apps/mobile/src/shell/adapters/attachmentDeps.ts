@@ -13,6 +13,12 @@
  *   2. `ordinal` 在一条消息内单调，本实现取「当前最大 + 1」，不做重排。
  *
  * 摘要函数 `hash` 由调用方注入（`checksum` 端口）：本层不直接摸 WebCrypto / node:crypto。
+ *
+ * `deleteMeta`（撤销「本次新建的元数据行」）：由仓储的 `AttachmentPorts.deleteMeta` 提供，
+ * **本文件负责在装配期确认它真的在**。为什么要在装配期拦：导入 / 恢复的撤销记录里
+ * `existed:false` 的那条只能靠它撤；缺了它，回滚必然残留、journal 永远停在 `applying`，
+ * 下次启动的闸门读到 `applying` 就锁死（用户既回不去也进不来）。这类端口缺口的正确暴光是
+ * 装配失败 + 指名缺什么，而不是等到用户点「恢复」失败之后。
  */
 import type { SqliteDriverPort } from '@jingluo/infrastructure/storage/sqlite'
 import type { SqliteAttachmentRepositoryOptions } from '../../../../../src/infrastructure/attachments/attachmentRepository.js'
@@ -77,8 +83,19 @@ export type MobileAttachmentWiring = {
 /** `features/attachments` 的三件依赖（`port` / `refs` / `hash`），形状即 `AttachmentDeps`。 */
 export const createMobileAttachmentDeps = (input: MobileAttachmentDepsInput): MobileAttachmentWiring => {
   const repository = createSqliteAttachmentRepository(input.driver, input.options ?? {})
+  const port = repository.ports
+  /**
+   * 装配期自检：撤销「本次新建的附件元数据」只有这一条路（`deleteMeta`）。
+   * 万一有人给仓储换了个实现却没实现它，这里当场失败并指名 —— 不能等到事务回滚时才发现
+   * 「撤不掉」，那时数据已经写进主库、journal 只能停在 `applying`。
+   */
+  if (typeof port.deleteMeta !== 'function') {
+    throw new Error(
+      '附件仓储没有实现 deleteMeta：导入 / 恢复失败时撤不掉本次新建的元数据行（回滚必然残留，journal 会卡在 applying）',
+    )
+  }
   return {
-    port: repository.ports,
+    port,
     refs: createMessageAttachmentRefPort(input.driver),
     hash: input.hash,
   }
