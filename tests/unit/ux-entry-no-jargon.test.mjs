@@ -156,7 +156,8 @@ test('UX-ENTRY-JARGON 首启被拒绝（探测结论不可信）时的提示：�
     assert.equal(decision.code, `legacy-store-${status}`)
     assert.deepEqual(findBanned([decision.reason], [...BANNED_TERMS, ...EXTRA_BANNED_FIRST_RUN]), [])
     assert.match(decision.reason, /暂时无法确认这台手机上有没有旧记录/)
-    assert.match(decision.reason, /请先导入旧版备份，或重启应用后再试/)
+    assert.match(decision.reason, /请完全关闭应用后重新打开再试/)
+    assert.doesNotMatch(decision.reason, /请先导入|先去导入|聊天记录与备份/)
   }
 })
 

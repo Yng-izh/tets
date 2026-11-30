@@ -12,7 +12,7 @@
 //   1. 迁移完成标记命中 ⇒ 直接 ready：**零探测**、零阻塞；
 //   2. 两条标记都不命中 ⇒ 进「首启显式选择」：**不建库**（open / initSchema / 写标记全 0 次）；
 //   3. 用户显式选①（全新开始）⇒ **先写「全新安装」标记，再开库**；此后每次启动零探测直达 ready；
-//   4. 用户显式选②（从旧版本导入）⇒ **不建库**，给导入入口；
+//   4. 用户显式选②（从旧版本导入）⇒ **不建库**，给导入入口（说明页；二次确认后的建库路径见 first-run-import-path.test.mjs）；
 //   5. `unreadable` / `version-unknown` / `probe-failed` ⇒ 用户选①也**不许**建空库（旧数据可能还在）；
 //   6. 缺 `readTombstones` ⇒ 启动入口的决策必须点名它、且**不注入**（装配层据此失败关闭，
 //      restore 侧的「原因点名 readTombstones」由 `r2boot-entry` ③ 钉，见该用例）。
@@ -238,7 +238,8 @@ test('WIRE-BOOT ⑤：unreadable / version-unknown / probe-failed ⇒ 用户选�
     assert.deepEqual(io.calls, [], `${status} 时 open / initSchema 一次都不许调`)
     assert.equal(kv.map.has(firstRun.FRESH_INSTALL_MARKER_KEY), false, `${status} 时不许写「全新安装」标记`)
     assert.match(outcome.reason, /旧数据可能还在/)
-    assert.match(outcome.reason, /请先导入旧版备份，或重启应用后再试/, '拒绝提示必须是人话并给出下一步')
+    assert.match(outcome.reason, /请完全关闭应用后重新打开再试/, '拒绝提示必须是人话并给出兑现得了的下一步')
+    assert.doesNotMatch(outcome.reason, /请先导入|先去导入|聊天记录与备份/, '库没打开，导入无处可写：不许承诺导入')
     assert.doesNotMatch(outcome.reason, /legacy|probe|capability|预检|unreadable|version-unknown|probe-failed/i)
   }
 })

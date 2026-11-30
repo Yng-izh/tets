@@ -26,7 +26,10 @@
  *      先 `preflightLegacyStore()` 问两条标记（迁移完成标记 / 「全新安装」标记），命中就直接建库进
  *      ready（零探测、零阻塞）；都不命中就**不自动建库、不自动判全新**，落「首启显式选择」
  *      （① 全新开始 ② 从旧版本导入）；只有用户显式点①之后，才写「全新安装」标记并
- *      `openDatabaseAfterLegacyProbe()` 建库。`unknown` / `legacy-unreadable` 任何一条路都不建空库。
+ *      `openDatabaseAfterLegacyProbe()` 建库。② 的路径是「导入说明页 → 二次确认『创建空聊天库并去导入』→
+ *      同样先写标记再建库 → 就绪后 `FirstRunImportEntryJump` 自动打开 `/data-protection`」
+ *      （首启态没有任何导航器，所以跳转只能放在库就绪之后）。
+ *      `unknown` / `legacy-unreadable` 任何一条路都不建空库。
  *      那条已被删除的 WebView 探测路线留下的 `capability-blocked` 是**已知事实**：它只否决
  *      「自动判定」，不再单独否决启动（用户已明确选择时启动照走）。
  *
@@ -74,6 +77,7 @@ import {
 import { createLegacyMigrationMarkerStore, LEGACY_MIGRATION_MARKER_KEY } from '../src/shell/adapters/legacyMigrationBridge.js'
 import {
   FIRST_RUN_CHOICE_REQUIRED_CODE,
+  FIRST_RUN_IMPORT_CONFIRMED,
   FIRST_RUN_IMPORT_REQUIRED_CODE,
   FIRST_RUN_OPTIONS,
   FRESH_INSTALL_MARKER_KEY,
@@ -83,7 +87,11 @@ import {
   runFirstRunGatedBoot,
 } from '../src/shell/firstRunChoice.js'
 import type { FirstRunChoice } from '../src/shell/firstRunChoice.js'
-import { FirstRunChoiceScreen, FirstRunImportScreen } from '../src/presentation/rescue/FirstRunChoiceScreen.js'
+import {
+  FirstRunChoiceScreen,
+  FirstRunImportEntryJump,
+  FirstRunImportScreen,
+} from '../src/presentation/rescue/FirstRunChoiceScreen.js'
 import { DiagnosticsFold, buildVersionTooNewLines } from '../src/presentation/rescue/RescueDiagnostics.js'
 import type { RescuePortRows } from '../src/presentation/rescue/RescueDiagnostics.js'
 import { RecoveryNotice, RescueScreen } from '../src/presentation/rescue/RescueScreen.js'
@@ -491,6 +499,9 @@ export default function RootLayout(): ReactNode {
    * 它只被「下一次启动加载器」读一次，本身不驱动渲染；驱动渲染的是 `attempt`。
    */
   const firstRunChoiceRef = useRef<FirstRunChoice | null>(null)
+  /** 用户在导入说明页确认了「先创建空聊天库再导入」：库就绪后自动打开「聊天记录与备份」（只跳一次）。 */
+  const [importEntryPending, setImportEntryPending] = useState(false)
+  const finishImportEntryJump = useCallback(() => setImportEntryPending(false), [])
   /** 登录态失效提示（恢复被拒 / 运行中刷新被拒）；用户点关闭或重新登录后清掉。 */
   const [sessionNotice, setSessionNotice] = useState<string | null>(null)
   /**
@@ -616,18 +627,20 @@ export default function RootLayout(): ReactNode {
 
   /**
    * 重试 = 清掉上一条路径（也清掉首启选择）后**再跑一次启动**。
-   * 清选择是必要的：在「从旧版本导入」页点「导入完成后重新检查」时，如果留着
-   * `import-from-old-version`，启动会再落一次「不建库」—— 用户会以为按钮没生效。
+   * 清选择是必要的：在「从旧版本导入」页点「返回」时，如果留着
+   * `import-from-old-version`，启动会再落一次「不建库」—— 用户会以为按钮没生效。同时清掉「就绪后去导入」的待办。
    */
   const retry = useCallback(() => {
     setReadOnlyMode(false)
     firstRunChoiceRef.current = null
+    setImportEntryPending(false)
     setAttempt((value) => value + 1)
   }, [])
 
   /** 用户在首启选择页点了①或②：记下选择，然后重跑一次启动（建库 / 给导入入口都由加载器那一侧判）。 */
   const chooseFirstRun = useCallback((choice: FirstRunChoice) => {
     firstRunChoiceRef.current = choice
+    setImportEntryPending(choice === FIRST_RUN_IMPORT_CONFIRMED)
     setReadOnlyMode(false)
     setAttempt((value) => value + 1)
   }, [])
@@ -696,12 +709,14 @@ export default function RootLayout(): ReactNode {
         {result !== null && failureCode === FIRST_RUN_IMPORT_REQUIRED_CODE ? (
           <FirstRunImportScreen
             reason={result.failure === null ? '' : result.failure.message}
-            onRetry={retry}
+            onChoose={chooseFirstRun}
+            onBack={retry}
           />
         ) : null}
         {result !== null && !readOnlyMode && isReady ? (
           <ChatScreenPortsProvider ports={chatPorts}>
             <View style={styles.flex}>
+              <FirstRunImportEntryJump pending={importEntryPending} ready={isReady} onDone={finishImportEntryJump} />
               <RecoveryNotice report={report} />
               <SessionExpiredNotice notice={sessionNotice} onDismiss={() => setSessionNotice(null)} />
               {/*

@@ -9,11 +9,14 @@
  * ## 修后的顺序（不许颠倒）
  *   1. `preflightLegacyStore()`：**先**问迁移完成标记 —— 命中 ⇒ 直接 ready（零探测、零阻塞）；
  *   2. 无标记 ⇒ **不自动建库、不自动判全新**：落成「首启显式选择」两选一
- *      ① 全新开始（用户确认设备上确实没有旧数据）② 从旧版本导入（去导入加密归档）；
- *   3. 只有用户在①里**显式确认**之后，才写「全新安装」标记（{@link FRESH_INSTALL_MARKER_KEY}）
- *      并重新走 `openDatabaseAfterLegacyProbe()` 建库（此后这台机器每次启动都零探测 ready）；
+ *      ① 全新开始（用户确认设备上确实没有旧数据）② 从旧版本导入（先看说明页，不建库）；
+ *   3. 只有用户在①里、或在②的说明页里点「创建空聊天库并去导入」并**二次确认**之后
+ *      （{@link FIRST_RUN_IMPORT_CONFIRMED}），才写「全新安装」标记（{@link FRESH_INSTALL_MARKER_KEY}）
+ *      并重新走 `openDatabaseAfterLegacyProbe()` 建库（此后这台机器每次启动都零探测 ready）。
+ *      ②的标记语义是「用户已显式同意在这台手机上创建空库」：备份在库外的文件里，
+ *      导入由「聊天记录与备份」页在库就绪后完成；
  *   4. `unknown` / `legacy-unreadable` / `version-unknown` / `probe-failed` —— 用户选什么
- *      **都不许**建空库（那是「把不知道说成没有」的最后一道门）。
+ *      **都不许**建空库（那是「把不知道说成没有」的最后一道门；②的确认也一样越不过去）。
  *
  * ## `capability-blocked` 的语义（这次改的就是它）
  * 既然已经放弃 WebView 探测，「本机没有探测能力」就是**已知事实**，不是运行时故障：
@@ -40,18 +43,30 @@ const reasonOf = (error: unknown): string =>
 // ───────────────────────── 首启：两选一（没有第三项） ─────────────────────────
 
 export const FIRST_RUN_CHOICES = ['start-fresh', 'import-from-old-version'] as const
-export type FirstRunChoice = (typeof FIRST_RUN_CHOICES)[number]
+/** 首启页上用户能点的两个选项（没有第三项）。 */
+export type FirstRunOptionId = (typeof FIRST_RUN_CHOICES)[number]
+
+/**
+ * 「导入旧版聊天记录」页上用户**二次确认**后的选择（不是首启页的第三个选项，页面上不存在这个按钮）：
+ * 「我明确要导入备份，并同意先在这台手机上创建一个空的聊天库」。
+ * 只有它（和 `start-fresh`）能让闸门建库；单纯点了「导入旧版聊天记录」（`import-from-old-version`）仍然不建库。
+ */
+export const FIRST_RUN_IMPORT_CONFIRMED = 'import-confirmed' as const
+
+export type FirstRunChoice = FirstRunOptionId | typeof FIRST_RUN_IMPORT_CONFIRMED
 
 export type FirstRunOption = {
-  readonly id: FirstRunChoice
+  readonly id: FirstRunOptionId
   readonly label: string
   readonly detail: string
 }
 
 /**
  * 两个选项的面向用户文案（页面上直接显示，规格 `docs/product/FILE-STORAGE-UX-SPEC.md` §1）。
- * 底层语义不变：「直接开始使用」是唯一会建空库的动作，必须经过二次确认（见 {@link FIRST_RUN_CONFIRM_COPY}）；
- * 「导入旧版聊天记录」不建库，只是把用户引到导入入口。
+ * 建空库的动作只有两个，都必须经过二次确认：
+ *   · 「直接开始使用」（见 {@link FIRST_RUN_CONFIRM_COPY}）；
+ *   · 「导入旧版聊天记录」→ 说明页 →「创建空聊天库并去导入」（见 {@link FIRST_RUN_IMPORT_COPY}.confirm）。
+ * 点「导入旧版聊天记录」本身不建库，只是打开说明页。
  */
 export const FIRST_RUN_OPTIONS: readonly FirstRunOption[] = Object.freeze([
   {
@@ -80,20 +95,47 @@ export const FIRST_RUN_CONFIRM_COPY = Object.freeze({
   cancelLabel: '再想想',
 })
 
-/** 导入旧版聊天记录页的固定文案。 */
+/**
+ * 导入旧版聊天记录页的固定文案。
+ * 如实讲清两步：先在这台手机上创建一个空的聊天库，再在「聊天记录与备份」里导入备份。
+ * 按钮点下去之后会先弹 {@link FIRST_RUN_IMPORT_COPY}.confirm，用户确认才建库，随后自动打开「聊天记录与备份」。
+ */
 export const FIRST_RUN_IMPORT_COPY = Object.freeze({
   title: '导入旧版聊天记录',
-  body: '请先在「聊天记录与备份」里导入旧版的备份文件，导入完成后回到这里继续。',
-  openLabel: '打开聊天记录与备份',
-  retryLabel: '我已导入，继续',
+  body: '导入需要分两步：先在这台手机上创建一个空的聊天库，再选择备份文件、输入口令并导入。',
+  openLabel: '创建空聊天库并去导入',
+  backLabel: '返回',
+  confirm: Object.freeze({
+    title: '先创建一个空的聊天库吗？',
+    message: '会先在这台手机上创建一个空的聊天库，再把备份导入进去。',
+    confirmLabel: '创建并去导入',
+    cancelLabel: '再想想',
+  }),
 })
 
-/** 探测结论不可信而被拒绝时给用户看的话（不含技术字样；仍然不许建库）。 */
+/**
+ * 探测结论不可信而被拒绝时给用户看的话（不含技术字样；仍然不许建库）。
+ * 此时数据库没有打开，导入无处可写，所以**不许**再说「先导入旧版备份」：只给兑现得了的下一步。
+ */
 export const FIRST_RUN_UNSURE_MESSAGE =
-  '暂时无法确认这台手机上有没有旧记录，旧数据可能还在。请先导入旧版备份，或重启应用后再试。'
+  '暂时无法确认这台手机上有没有旧记录，旧数据可能还在，所以没有新建任何空白记录。请完全关闭应用后重新打开再试，并先不要卸载应用。'
 
-/** 「从旧版本导入」的落点（数据保护屏的导入入口）。 */
-export const FIRST_RUN_IMPORT_ENTRY = '/data-protection' as const
+/** 导入说明页「创建并去导入」之后，库就绪时要自动打开的页面（「聊天记录与备份」）。 */
+export const FIRST_RUN_IMPORT_ENTRY_ROUTE = '/data-protection' as const
+
+/**
+ * 库就绪之后要不要把用户送去导入入口（纯判定，`FirstRunImportEntryJump` 只负责执行）：
+ * 必须同时满足「用户确认过要导入」「主界面已就绪（容器非空，导航器已挂载）」「还没跳过」。
+ */
+export const shouldJumpToImportEntry = (input: {
+  readonly pending: boolean
+  readonly ready: boolean
+  readonly navigationReady: boolean
+  readonly alreadyJumped: boolean
+}): boolean => input.pending && input.ready && input.navigationReady && !input.alreadyJumped
+
+/** 「从旧版本导入」的落点（数据保护屏的导入入口）；建库并就绪之后才去。 */
+export const FIRST_RUN_IMPORT_ENTRY = FIRST_RUN_IMPORT_ENTRY_ROUTE
 
 /** 启动被「首启选择」挡下的原因码（界面据此渲染选择页，而不是救急页）。 */
 export const FIRST_RUN_CHOICE_REQUIRED_CODE = 'first-run-choice-required'
@@ -267,6 +309,8 @@ export type FirstRunOpenPath =
   | 'legacy-data-found'
   /** 用户这一次的显式确认：先写标记，再开库。 */
   | 'explicit-choice-confirmed'
+  /** 用户明确要导入备份、并确认先建空库：同样先写标记，再开库；就绪后由界面送去导入入口。 */
+  | 'explicit-import-confirmed'
 
 export type FirstRunBootDecision =
   | {
@@ -323,10 +367,21 @@ export const decideFirstRunBoot = (input: {
     }
   }
   // 到这里只剩 EXPLICIT_CHOICE_OVERRIDABLE：自动判定不可用，只有用户的显式选择能接管。
+  // 上面 NEVER_OPEN_STATUSES 已经先 return：「导入」的二次确认同样**不能**越过那三类拒绝。
+  if (choice === FIRST_RUN_IMPORT_CONFIRMED) {
+    return {
+      kind: 'open',
+      path: 'explicit-import-confirmed',
+      writeFreshInstallMarker: true,
+      reason:
+        '用户明确要导入备份，并已确认先在这台手机上创建空的聊天库：先写标记，再打开新库' +
+        '（就绪后进入导入入口；此后每次启动零探测直达 ready）',
+    }
+  }
   if (choice === 'import-from-old-version') {
     return {
       kind: 'import',
-      reason: '用户选择「从旧版本导入」：本次不创建任何新库，先去导入加密归档',
+      reason: '用户选择「从旧版本导入」但还没确认创建空库：本次不创建任何新库，只显示导入说明',
       importEntry: FIRST_RUN_IMPORT_ENTRY,
     }
   }
