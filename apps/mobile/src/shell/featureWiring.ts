@@ -109,29 +109,46 @@ export type SlotContract = {
 export const SLOT_CONTRACTS: Readonly<Record<PortSlot, SlotContract>> = {
   sqlite: {
     slot: 'sqlite',
-    owner: 'W11-01（expo-sqlite 驱动）',
-    deliverable: 'apps/mobile/src/platform/sqlite/（W11-01 交付：openSqliteTarget / witness / journal·state TextStore）',
+    owner: 'W11-01（expo-sqlite 驱动）—— 已合入的真实实现',
+    deliverable:
+      'packages/infrastructure/src/storage/sqlite/（createExpoSqliteDriver 一族）' +
+      ' + apps/mobile/src/shell/adapters/productionAssembly.ts（createDefaultSqliteSlotPorts：target / witness / journal·state TextStore）',
     members: ['target', 'witness', 'journalStore', 'stateStore'],
     provides: ['target', 'witness', 'journalStore', 'stateStore'],
   },
+  /**
+   * WebView IDB 提取路线**已整套放弃**（新包内 WebView 的数据目录与旧 Capacitor 壳未必同一份，
+   * 覆盖安装后读不到旧库，探出来的 `not-found` 是假结论）。所以这个槽位在生产里有两种**如实**状态：
+   *   · `capability-blocked`：本机没有旧库探测能力（`legacyProbe` 恒 `blocked`）——
+   *     这是**已知事实**，不是「某个目录还没交付」；
+   *   · 已接：迁移完成标记 / 首启显式选择命中后由 `createAbsentLegacyIdbSlotPorts()` /
+   *     `legacySlotFromProbe()` 提供「结论明确」的 source + sourceSnapshot。
+   * 两条都不阻塞启动：首启的显式选择（`firstRunChoice.ts`）接管了「自动判定」这一环。
+   */
   'legacy-idb': {
     slot: 'legacy-idb',
-    owner: 'W11-02（WebView IDB 提取器）',
-    deliverable: 'apps/mobile/src/platform/legacy-idb/（W11-02 交付：只读 source + sourceSnapshot）',
+    owner: 'W11-02（WebView IDB 提取器）—— 该路线已放弃 ⇒ 状态是 capability-blocked，不阻塞启动',
+    deliverable:
+      'apps/mobile/src/shell/adapters/productionAssembly.ts（legacySlotFromProbe / createEmptyLegacyIdbSlotPorts / ' +
+      'createAbsentLegacyIdbSlotPorts）；探测桥 apps/mobile/src/shell/adapters/legacyIdbProbe.ts 已如实报 capability-blocked',
     members: ['source', 'sourceSnapshot'],
     provides: ['source', 'sourceSnapshot'],
   },
   'host-ports': {
     slot: 'host-ports',
-    owner: 'W11-03（原生网络 / 密钥 / 文件端口）',
-    deliverable: 'apps/mobile/src/platform/host/（W11-03 交付：network / secureStore / files）',
+    owner: 'W11-03（原生网络 / 密钥 / 文件端口）—— 已合入的真实实现',
+    deliverable:
+      'packages/infrastructure/src/filesystem/native.ts + packages/infrastructure/src/security/native.ts' +
+      ' + src/infrastructure/platform/native/（network / secureStore / files）',
     members: ['network', 'secureStore', 'files'],
     provides: ['network', 'secureStore', 'files'],
   },
   'native-adapters': {
     slot: 'native-adapters',
-    owner: 'W11-04（四个原生模块适配器）',
-    deliverable: 'apps/mobile/src/platform/adapters/（W11-04 交付：lifecycle / clipboardAudio / checkout / deviceIdentity / appUpdate）',
+    owner: 'W11-04（四个原生模块适配器）—— 已合入的真实实现（未迁入的端口自报 blocked）',
+    deliverable:
+      'apps/mobile/src/shell/adapters/productionPorts.ts（createProductionPlatformPorts：' +
+      'lifecycle 接 RN AppState；clipboardAudio / checkout / deviceIdentity / appUpdate 未迁入 ⇒ 自报 blocked，方法抛 CapabilityError）',
     members: ['adapters'],
     provides: ['adapters'],
   },

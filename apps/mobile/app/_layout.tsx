@@ -58,7 +58,11 @@ import { ChatScreenPortsProvider } from '../src/presentation/chat/chatScreenPort
 import { restoreAccountSession } from '../src/presentation/accounts/sessionRestore.js'
 import { attachSettingsPersistence, useSettingsStore } from '../src/presentation/settings/settingsStore.js'
 import { createChatScreenPorts, recoverInterruptedReplies } from '../src/presentation/chat/chatScreenWiring.js'
-import { assembleFullMobileEnvironment } from '../src/shell/adapters/productionAssembly.js'
+import {
+  assembleFullMobileEnvironment,
+  createAbsentLegacyIdbSlotPorts,
+} from '../src/shell/adapters/productionAssembly.js'
+import type { LegacyIdbSlotPorts } from '../src/shell/featureWiring.js'
 import {
   BootDatabaseRefusedError,
   createBootPorts,
@@ -83,7 +87,12 @@ import { startShell } from '../src/shell/bootController'
 import type { ShellEnvironmentLoader, ShellResult, ShellState } from '../src/shell/bootController'
 import type { BootPhase } from '../src/shell/bootstrap'
 import type { MobilePlatform, PlatformPorts } from '../src/shell/composeRoot'
-import { createMobileEnvironmentLoader, describePortSlots } from '../src/shell/featureWiring'
+import {
+  createMobileEnvironmentLoader,
+  createPortRegistry,
+  describeAssembly,
+  describePortSlots,
+} from '../src/shell/featureWiring'
 import { ForcedUpdateDialog } from '../src/shell/ForcedUpdateDialog'
 import { MobileProviders, MOBILE_THEME, ShellRuntimeProvider } from '../src/shell/providers'
 import type { ShellRuntime } from '../src/shell/providers'
@@ -103,6 +112,38 @@ const resolveMobilePlatform = (): MobilePlatform => {
   }
   return 'android'
 }
+
+/**
+ * 装配注册表：**根布局与装配函数共用同一份**。
+ *
+ * 为什么要提到模块级：救生页要回答「哪个端口没接上、等谁」。以前它读的是
+ * `featureWiring` 的**进程级默认表**（生产从不往里写，`assembleFullMobileEnvironment` 自己
+ * `createPortRegistry()`），于是界面恒列四个「等 W11-0x 的 apps/mobile/src/platform/*」——
+ * 那是 W11-01~04 时代的目录契约，和真实实现早就不是一回事，真机上还会把一处完全无关的
+ * 装配失败（加密闸门）误读成「端口目录缺失」。现在装配把真实现登记到**这一份**表里，
+ * 界面读同一份：接上了就显示 `origin`，没接上才显示 `等谁的什么`。
+ */
+const productionPortRegistry = createPortRegistry()
+
+/**
+ * 「确认本机没有旧数据」的那条证据从哪来 —— 不靠探测（WebView 探测路线已整套删除，
+ * `legacyProbe` 恒 `capability-blocked`），靠**用户/历史提交过的标记**：
+ *   · `already-migrated`          迁移完成标记命中（我迁过）；
+ *   · `fresh-install-confirmed`   用户此前显式确认过「这台设备上没有旧数据」；
+ *   · `explicit-choice-confirmed` 用户刚刚在这次首启选择里点下①。
+ *
+ * 这三种情况下「旧库里已经没有需要迁的东西」是**已知结论**，不是未知。把它如实交给 F15 判定，
+ * 启动才能到 `migrated` / `confirmed-fresh`；不给的话判定只拿得到 `capability-blocked`
+ * ⇒ `unknown` ⇒ 进恢复入口 —— 首启选择就白点了（真机现场：选完①仍然「装配失败」）。
+ * `legacy-data-found`（真探测到旧库）不给，走探测端口 → 有旧库就必须迁，绝不建空库。
+ *
+ * 版本号只用于启动判定的版本兼容闸门（`SUPPORTED_SOURCE_VERSIONS` 的下限），
+ * `absent` 语义下它**不**代表「真的读到过这个版本的旧库」。
+ */
+const LEGACY_ABSENT_SOURCE_VERSION = 12
+
+const legacyEvidenceForBootPath = (path: string): LegacyIdbSlotPorts | undefined =>
+  path === 'legacy-data-found' ? undefined : createAbsentLegacyIdbSlotPorts(LEGACY_ABSENT_SOURCE_VERSION)
 
 /**
  * 生产加载器。第二个参数是「用户这一次的首启选择」的**读口**（`null` = 还没选）：
@@ -207,6 +248,14 @@ const createProductionHostLoader = (
   const adapters: PlatformPorts = createProductionPlatformPorts({ appState: adapterAppState })
   const environment = await assembleFullMobileEnvironment({
     platform: resolveMobilePlatform(),
+    // 与救生页共用同一份注册表：装配登记的就是界面读的（诊断不会各说一套）。
+    registry: productionPortRegistry,
+    // 旧库这一段**结论优先**：标记命中 ⇒ 结论是「没有需要迁的」，探测能力缺失不再是启动阻塞；
+    // 只有真探测到旧库（legacy-data-found）才不给结论，交给探测端口判「必须迁」。
+    ...(() => {
+      const evidence = legacyEvidenceForBootPath(gate.path)
+      return evidence === undefined ? {} : { legacySource: evidence }
+    })(),
     driver,
     network,
     secureStore,
@@ -409,7 +458,8 @@ const RescueScreen = ({
     }
   }
   // 「本机还没接上哪些端口」—— 未接线的槽位逐个点名（等谁、交付物），不让用户对着空白猜。
-  const missing = describePortSlots().filter((slot) => slot.state === 'missing')
+  const wired = describeAssembly(productionPortRegistry).filter((row) => row.wired)
+  const missing = describePortSlots(productionPortRegistry).filter((slot) => slot.state === 'missing')
   return (
     <ScrollView contentContainerStyle={styles.container}>
       <Text style={styles.title}>
@@ -437,6 +487,16 @@ const RescueScreen = ({
           <Text style={styles.line}>1. 本机暂时无法确认旧数据是否存在（旧库读取通道未接入），应用因此拒绝新建空库。</Text>
           <Text style={styles.line}>2. 请勿卸载重装：卸载会一并清掉旧库，之后再也读不回来。</Text>
           <Text style={styles.line}>3. 请带着本页原因联系支持，按「导出旧数据」流程处理。</Text>
+        </View>
+      ) : null}
+      {wired.length > 0 && missing.length === 0 ? (
+        <View>
+          <Text style={styles.subtitle}>已接上的端口（装配契约）</Text>
+          {wired.map((slot) => (
+            <Text style={styles.line} key={slot.slot}>
+              · {slot.slot}：{slot.origin ?? '（来源未声明）'}
+            </Text>
+          ))}
         </View>
       ) : null}
       {missing.length > 0 ? (

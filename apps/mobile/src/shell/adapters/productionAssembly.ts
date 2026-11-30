@@ -60,6 +60,7 @@ import {
   type EnvironmentSeed,
   type LegacyIdbSlotPorts,
   type PortRegistry,
+  type PortSlot,
   type SqliteSlotPorts,
 } from '../featureWiring.js'
 import { createAccountScopeHandles, createScopedSessionStore, requireAccountScopeStorage } from '../accountScopeGuard.js'
@@ -576,17 +577,48 @@ const fromHex = (hex: string): Uint8Array | null => {
   return out
 }
 
-/** CSPRNG 随机字节（十六进制）。拿不到宿主随机源就**抛**：不许用固定值/时间戳凑一把钥匙（P0-04）。 */
-const randomHex = (byteLength: number, purpose: string): string => {
+/** 宿主 `crypto.getRandomValues`（缺省随机源；WebCrypto / Web 宿主就是它）。 */
+const hostRandomBytes = (byteLength: number): Uint8Array => {
   const host = (globalThis as { crypto?: { getRandomValues?: (target: Uint8Array) => Uint8Array } }).crypto
   if (host === undefined || typeof host.getRandomValues !== 'function') {
-    throw new Error(
-      `备份加密密钥生成失败（${purpose}）：宿主没有 crypto.getRandomValues，` +
-        '拒绝用非随机值凑密钥，也拒绝降级为明文备份（P0-04）',
-    )
+    throw new Error('宿主没有 crypto.getRandomValues')
   }
   const bytes = new Uint8Array(byteLength)
   host.getRandomValues(bytes)
+  return bytes
+}
+
+/**
+ * CSPRNG 随机字节（十六进制）。拿不到随机源就**抛**：不许用固定值/时间戳凑一把钥匙（P0-04）。
+ *
+ * 随机源**由调用方给**（`randomSource`），生产注入的是**本次选中的加密引擎**的 `randomBytes`
+ * （原生 `react-native-quick-crypto` / 已自检过的 WebCrypto）。为什么不能只认宿主
+ * `globalThis.crypto`：Hermes 上没有这个全局对象，于是「引擎自检通过、密钥却造不出来」——
+ * 真机现场（2026-11-30，emulator-5570 / API 30，release 包）表现为
+ * `备份加密密钥生成失败（口令）：宿主没有 crypto.getRandomValues` ⇒ 装配失败关闭 ⇒
+ * 首启选择之后仍停在救生页。引擎的 CSPRNG 已经在能力自检里验过（两次取样必须不同），
+ * 用它生成口令/盐与用它生成 nonce 是同一份可信随机源。
+ */
+const randomHex = (
+  byteLength: number,
+  purpose: string,
+  randomSource: (length: number) => Uint8Array = hostRandomBytes,
+): string => {
+  let bytes: Uint8Array
+  try {
+    bytes = randomSource(byteLength)
+  } catch (error) {
+    throw new Error(
+      `备份加密密钥生成失败（${purpose}）：拿不到 CSPRNG 随机源（${reasonOf(error)}），` +
+        '拒绝用非随机值凑密钥，也拒绝降级为明文备份（P0-04）',
+    )
+  }
+  if (bytes.length !== byteLength) {
+    throw new Error(
+      `备份加密密钥生成失败（${purpose}）：随机源返回 ${bytes.length} 字节（期望 ${byteLength}），` +
+        '拒绝截断或补齐（P0-04）',
+    )
+  }
   return toHex(bytes)
 }
 
@@ -619,6 +651,13 @@ export type BackupKeyResolveDeps = {
    * 给「特殊装机 / 用例显式给密钥」留口，避免出现「绕开闸门」的第二条装配路。
    */
   readonly injected?: BackupKeyRef
+  /**
+   * CSPRNG 随机源（首次生成口令 / 盐时用）。生产装配注入**本次选中的加密引擎**的`randomBytes`
+   * （原生 quick-crypto / 已自检的 WebCrypto）：Hermes 没有 `globalThis.crypto`，
+   * 只认宿主 `getRandomValues` 会让「引擎可用、密钥却造不出来」把启动卡在救生页。
+   * 缺省 = 宿主 `crypto.getRandomValues`（与引入本字段之前逐字相同的 WebCrypto 行为）。
+   */
+  readonly randomBytes?: (length: number) => Uint8Array
 }
 
 /**
@@ -674,8 +713,9 @@ const readOrProvisionBackupKeyRef = async (deps: BackupKeyResolveDeps): Promise<
   }
   if (stored.issue.code === 'missing') {
     // 只有「存储真的为空」才允许首次生成（`provisionFirstRun` 语义：这不是 ensure）。
-    const passphrase = randomHex(BACKUP_KEY_PASSPHRASE_BYTES, '口令')
-    const saltHex = randomHex(BACKUP_KEY_SALT_BYTES, '盐')
+    const randomSource = deps.randomBytes
+    const passphrase = randomHex(BACKUP_KEY_PASSPHRASE_BYTES, '口令', randomSource ?? hostRandomBytes)
+    const saltHex = randomHex(BACKUP_KEY_SALT_BYTES, '盐', randomSource ?? hostRandomBytes)
     const salt = fromHex(saltHex)
     if (salt === null) {
       throw new Error('备份密钥盐编码失败（内部错误）：拒绝带着坏盐继续装配')
@@ -2489,6 +2529,53 @@ export const assembleFullMobileEnvironment = async (
 ): Promise<RootEnvironment> => {
   const registry = input.registry ?? createPortRegistry()
   /**
+   * **先登记、后解析**（顺序是语义，不是风格）：登记只声明「这四个槽位由本函数提供」，
+   * 工厂要等到最后的 `assembleMobilePorts(registry, seed)` 才被调用。
+   *
+   * 为什么提前：诊断页 / 救生页读的必须是**这一份**注册表（装配用的就是它）。以前登记写在
+   * 函数末尾，而 `_layout` 的救生页读的是**进程级默认表**（生产从不往里写）——于是`sqlite` /
+   * `legacy-idb` / `host-ports` / `native-adapters` 四行永远显示「等 W11-0x 的 apps/mobile/src/platform/*」，
+   * 哪怕装配其实已经把真实现接上了；真机上还会把「加密闸门失败」误读成「端口目录缺失」。
+   * 提前登记之后：装配在哪一步失败，界面就报那一步的真实原因，端口该显示「已接」就显示已接。
+   */
+  const pending: { sqlite?: SqliteSlotPorts; legacy?: LegacyIdbSlotPorts } = {}
+  const requirePending = <T>(value: T | undefined, slot: PortSlot): T => {
+    if (value === undefined) {
+      throw new Error(`装配顺序错误：槽位 ${slot} 的工厂在它被赋值之前就被调用了`)
+    }
+    return value
+  }
+  registry.register('sqlite', () => requirePending(pending.sqlite, 'sqlite'), {
+    origin: 'w15-02:productionAssembly:sqlite',
+    replace: true,
+  })
+  registry.register('legacy-idb', () => requirePending(pending.legacy, 'legacy-idb'), {
+    origin: 'w15-02:productionAssembly:legacy-idb',
+    replace: true,
+  })
+  registry.register(
+    'host-ports',
+    () => ({
+      network: input.network,
+      secureStore: input.secureStore,
+      files: input.files,
+    }),
+    {
+      origin: 'w15-02:productionAssembly:host-ports',
+      replace: true,
+    },
+  )
+  registry.register(
+    'native-adapters',
+    () => ({
+      adapters: input.adapters,
+    }),
+    {
+      origin: 'w15-02:productionAssembly:native-adapters',
+      replace: true,
+    },
+  )
+  /**
    * P0-05 复审第 1 条：revision 存储必须在**任何读写之前**建好（建表幂等），
    * 并且全进程只有一个包装驱动 —— 下面的设置预热、装配出来的各 feature 都用它。
    */
@@ -2516,10 +2603,20 @@ export const assembleFullMobileEnvironment = async (
   const backupCrypto =
     input.backupCrypto ??
     createMobileBackupCrypto(input.backupCryptoHost == null ? {} : { nativeHost: input.backupCryptoHost })
+  /**
+   * 口令 / 盐的随机源 = **本次选中的加密引擎**的 `randomBytes`。
+   *
+   * 这一条是真机硬阻塞的修复：Hermes 没有 `globalThis.crypto`，以前只认宿主 `getRandomValues`，
+   * 于是「引擎自检通过（原生 quick-crypto 可用）、密钥却生成失败」⇒ 首启选择之后仍然装配失败。
+   * 引擎的 CSPRNG 已在自检里验过（两次取样必须不同），用它造口令/盐与造 nonce 是同一份随机源；
+   * WebCrypto 引擎那条路的 `randomBytes` 同样走宿主 `getRandomValues`，行为逐字不变。
+   */
+  const cryptoEngine = backupCrypto.engine
   const backupKeyRef = await resolveBackupKeyRefAtBoot({
     secureStore: input.secureStore,
     // 原生引擎自检走引擎本身（Hermes 没有 subtle 也能过）；WebCrypto 路径仍按宿主 subtle 自检。
     probe: backupCrypto.probe,
+    ...(cryptoEngine === undefined ? {} : { randomBytes: (length: number) => cryptoEngine.randomBytes(length) }),
     ...(input.backupKeyRef === undefined ? {} : { injected: input.backupKeyRef }),
   })
   const built = assembleFullFeaturePorts({ ...input, storage, backupKeyRef, revision, backupCrypto })
@@ -2596,36 +2693,9 @@ export const assembleFullMobileEnvironment = async (
     })
   }
 
-  registry.register('sqlite', () => sqliteSlot, {
-    origin: 'w15-02:productionAssembly:sqlite',
-    replace: true,
-  })
-  registry.register('legacy-idb', () => legacySlot, {
-    origin: 'w15-02:productionAssembly:legacy-idb',
-    replace: true,
-  })
-  registry.register(
-    'host-ports',
-    () => ({
-      network: input.network,
-      secureStore: input.secureStore,
-      files: input.files,
-    }),
-    {
-      origin: 'w15-02:productionAssembly:host-ports',
-      replace: true,
-    },
-  )
-  registry.register(
-    'native-adapters',
-    () => ({
-      adapters: input.adapters,
-    }),
-    {
-      origin: 'w15-02:productionAssembly:native-adapters',
-      replace: true,
-    },
-  )
+  // 槽位工厂在 `assembleMobilePorts()` 里才被调用，这里只把「解析好的实现」放进去。
+  pending.sqlite = sqliteSlot
+  pending.legacy = legacySlot
 
   const seed: EnvironmentSeed = {
     platform: input.platform,
