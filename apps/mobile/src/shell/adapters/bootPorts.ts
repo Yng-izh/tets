@@ -389,6 +389,33 @@ export const toAssemblyTombstones = (
     objectId: typeof row.objectId === 'string' && row.objectId !== '' ? row.objectId : null,
   }))
 
+/**
+ * 旧墓碑源（IndexedDB 后端）在**没有 IndexedDB 的宿主**上的读法。
+ *
+ * 真机实测（release、API 30）：点「立即备份」被 `旧墓碑迁移未完成（… indexeddb-unavailable …）`
+ * 永久拒绝 —— 原生 RN 宿主根本没有 IDB，旧源读第一条语句就抛，迁移于是永远「未完成」，
+ * 失败关闭把**每一次备份**都挡死。
+ *
+ * 口径（只放行一种情况）：错误码**恰好**是 `indexeddb-unavailable`（宿主没有这种存储）⇒
+ * 这台宿主上不可能存在没迁走的旧墓碑 ⇒ 旧源按「空」处理。真正的墓碑在 SQLite 墓碑表里，
+ * 恢复判定照常读它。其余一切错误（IDB 在但读坏、记录不合法……）**原样抛出**，仍然失败关闭。
+ */
+export const readLegacyTombstonesForHost = async <Row>(
+  read: () => Promise<readonly Row[]>,
+  warn: (message: string) => void = (message) => console.warn(message),
+): Promise<readonly Row[]> => {
+  try {
+    return await read()
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code
+    if (code === 'indexeddb-unavailable') {
+      warn('[protection] 宿主没有 IndexedDB：旧墓碑源按空处理（原生墓碑读 SQLite 墓碑表，不受影响）')
+      return []
+    }
+    throw error
+  }
+}
+
 // ───────────────────────────── ③ legacyProbe（P0-02） ─────────────────────────────
 
 /** 宿主把探测桥注册到哪（壳 / 原生桥接层只需要放一个 `{ request }` 在这里）。 */

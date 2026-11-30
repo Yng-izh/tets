@@ -1,18 +1,15 @@
 /**
- * F15 数据保护屏路由（W15-05 子项 C）—— `/data-protection`。
+ * 「聊天记录与备份」页路由 —— `/data-protection`（深链 `jingluo://data-protection` 保持可达）。
  *
- * 正式切换到 W14-05 的 `ProtectionScreen` + `protectionRuntime` 架构：
- *   1. 四级写盘空间判断（`planBackupSpace` / `judgeWriteSpace`）：「无法确认」与「空间不足」严格分流；
- *   2. 受保护恢复点（`protectIds`）+ 恢复写回闭环（`executeRestoreFlow`）：确认 → 安全备份 →
- *      读回备份集并通过 `writeBackRestoredData` / `sessionStore` 真正写回存储 → 回读校验 →
- *      将目标恢复点加入 `protectIds` 豁免保留策略清理；
- *   3. **L4 加密归档入口（用户主动）**：导出 = 当场输入口令 → AES-256-GCM 加密 → 系统分享面板；
- *      导入 = 选文件 → 口令解密 → 六类逐类诊断（`inspectArchiveImport`，与 `protectionRuntime`
- *      的 `executeArchiveImport` 同一套口径）→ core `inspectArchive` → 全量摘要核对 → 预览 →
- *      用户确认 → 既有事务写库。非 ZIP / 空包 / 清单不在首位 / 截断 / 路径穿越 `../evil.json` /
- *      同名条目逐类给结论；明文归档的同一套诊断仍走 `executeArchiveImport`（设置页入口）；
- *   4. 保留启动恢复报告（`runtime.startupRecovery`）与安全模式横幅（`view.safeMode`）组合展示，
- *      确保与 W11-08 启动闭环完全兼容。
+ * 页面按 `docs/product/FILE-STORAGE-UX-SPEC.md` §2 重排：
+ *   卡片一「本机自动保护」→ 卡片二「换机与导入导出」→ 卡片三「存储空间」→ 折叠区「查看技术与诊断信息」。
+ *
+ * 底层机制一个没少（四级写盘空间判断 / 加密备份 / 受保护恢复点 / 恢复写回闭环 / 加密归档 / 只读安全模式），
+ * 只是默认界面只讲人话：
+ *   · 失败一律经 `toUserMessage`（规格 §3）；原始原因只进折叠区与 console；
+ *   · 导入是**统一入口**：选一个文件，按文件头自动识别「鲸落备份文件」或「DeepSeek 导出 ZIP」；
+ *   · 存储卡片只读 `container.ports.storageSummary`（装配层注入）；没注入就置灰说明「暂不可用」，不编数据；
+ *   · 恢复点列表与恢复流程在折叠区里，行为不变。
  */
 import { SettingsPageFrame } from '../../src/presentation/settings/SettingsPageFrame.js'
 import type { ReactNode } from 'react'
@@ -22,10 +19,8 @@ import { ActivityIndicator, StyleSheet, Text, View } from 'react-native'
 import { readAvailableDiskSpaceBytes } from '@jingluo/infrastructure/filesystem/native'
 import { translateUntrusted } from '../../../../src/i18n/index.js'
 import { ProtectionScreen } from '../../src/presentation/data-protection/ProtectionScreen.js'
-import type {
-  ProtectionArchiveView,
-  ProtectionRestoreView,
-} from '../../src/presentation/data-protection/ProtectionScreen.js'
+import type { ProtectionRestoreView, ScreenNotice } from '../../src/presentation/data-protection/ProtectionScreen.js'
+import type { CopyDiagnosticsState } from '../../src/presentation/data-protection/DiagnosticsPanel.js'
 import {
   buildProtectionScreenBundle,
   executeBackupNow,
@@ -34,10 +29,19 @@ import {
   toDataVolume,
 } from '../../src/presentation/data-protection/protectionRuntime.js'
 import type { DataVolumeReading } from '../../src/presentation/data-protection/protectionRuntime.js'
-import {
-  describeProtectionArchiveWiring,
-  useProtectionArchive,
-} from '../../src/presentation/data-protection/useProtectionArchive.js'
+import { runBackupWithFeedback, spaceInputOf } from '../../src/presentation/data-protection/backupFeedback.js'
+import { buildDiagnosticsReport, KEY_SLOT_PROBING_TEXT } from '../../src/presentation/data-protection/diagnosticsReport.js'
+import type { EncryptionState } from '../../src/presentation/data-protection/protectionStatusCard.js'
+import { buildUserProtectionCard } from '../../src/presentation/data-protection/protectionStatusCard.js'
+import type { StorageReading } from '../../src/presentation/data-protection/storageCardView.js'
+import { buildStorageCardView, describeClearResult } from '../../src/presentation/data-protection/storageCardView.js'
+import type { StorageSummaryPort } from '../../src/presentation/data-protection/storageSummaryPort.js'
+import { COPY, rawReasonOf, toUserMessage } from '../../src/presentation/data-protection/userMessages.js'
+import type { UserMessage } from '../../src/presentation/data-protection/userMessages.js'
+import type { BackupKeySlotReading } from '../../src/shell/adapters/backupKeySlot.js'
+import { probeBackupKeySlot } from '../../src/shell/adapters/backupKeySlot.js'
+import { loadExpoClipboardModule } from '../../src/shell/adapters/productionPorts.js'
+import { useProtectionArchive } from '../../src/presentation/data-protection/useProtectionArchive.js'
 import type { RecoveryPointInput } from '../../src/presentation/data-protection/recoveryPointsView.js'
 import type { RestoreResultView } from '../../src/presentation/data-protection/restoreFlow.js'
 import { planRestore } from '../../src/presentation/data-protection/restoreFlow.js'
@@ -53,9 +57,6 @@ import { useTokens } from '@jingluo/ui-native'
 
 /**
  * 尽力而为地探测设备剩余空间；读不到就返回 `null`（**不编数字**）。
- *
- * 真正的原生读取在 `filePortNative`（全仓只有那一处 import `expo-file-system`），这里只兜底：
- * 万一宿主上取余量抛错，页面不能跟着崩，只能如实落到「系统没有返回剩余空间」的文案。
  */
 const probeFreeBytes = (): number | null => {
   try {
@@ -67,13 +68,7 @@ const probeFreeBytes = (): number | null => {
 
 /**
  * S08：探测**真实数据体积**（主库正文 + 附件/素材实际字节）。
- *
- * 之前这里是 `payloadBytes: 0` —— 零负载永远放行，等于没做预算。现在从会话仓储里逐条读回
- * 会话与消息里的附件元数据（`files[].size`，附件 id 内容寻址、按 id 去重），算出真实字节数。
- *
- * 读不到就如实返回失败（`not-wired` / `unreadable` / `invalid-measurement`），
- * **不**回落成 0：0 的意思是「库里没有数据」，这和「量不出来」是两件事。
- * 失败时下游空间判断得到「无法确认」，备份 / 恢复这类高风险操作会被拒绝执行。
+ * 读不到就如实返回失败，**不**回落成 0：0 的意思是「库里没有数据」，和「量不出来」是两件事。
  */
 const probeVolume = async (
   features: { sessions?: { list?: unknown; open?: unknown } } | null | undefined,
@@ -101,8 +96,17 @@ const probeVolume = async (
   })
 }
 
-/** 一次动作的可见反馈（成功/失败都要有，绝不「点了什么都不发生」） */
-type ActionNotice = { readonly ok: boolean; readonly text: string }
+/** 「存储空间」数据口：只取装配层注入的 `container.ports.storageSummary`；没注入 = null（页面置灰，不编数据）。 */
+const storagePortOf = (container: unknown): StorageSummaryPort | null => {
+  const slot = (container as { ports?: { storageSummary?: Partial<StorageSummaryPort> | null } } | null)?.ports
+    ?.storageSummary
+  if (slot === undefined || slot === null) {
+    return null
+  }
+  return typeof slot.readSummary === 'function' && typeof slot.clearTempCache === 'function'
+    ? (slot as StorageSummaryPort)
+    : null
+}
 
 const toRecoveryPointInputs = (view: DataProtectionView): readonly RecoveryPointInput[] => {
   if (!view.points.ok) {
@@ -125,7 +129,6 @@ const toRecoveryPointInputs = (view: DataProtectionView): readonly RecoveryPoint
 export default function DataProtectionRoute(): ReactNode {
   const runtime = useShellRuntime()
   const tokens = useTokens()
-  /** 状态栏 / 导航条让位：全站唯一入口见 `src/shell/screenInsets.ts` */
   const [view, setView] = useState<DataProtectionView | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [protectIds, setProtectIds] = useState<readonly string[]>([])
@@ -133,35 +136,61 @@ export default function DataProtectionRoute(): ReactNode {
   const [freeBytes, setFreeBytes] = useState<number | null>(null)
   /** 真实数据体积（会话正文 + 附件/素材）；失败态如实保留，界面据此显示「无法确认」 */
   const [volume, setVolume] = useState<DataVolumeReading | null>(null)
-  const [actionNotice, setActionNotice] = useState<ActionNotice | null>(null)
   /** 恢复进行中：确认按钮置灰，避免重复点出两轮写回 */
   const [restoreBusy, setRestoreBusy] = useState(false)
+  const [restoreNotice, setRestoreNotice] = useState<ScreenNotice | null>(null)
+  const [restoreRaw, setRestoreRaw] = useState<string | null>(null)
+  /** 备份进行中：挡住连点，同时让卡片立刻显示「正在备份…」 */
+  const [backupBusy, setBackupBusy] = useState(false)
+  const [backupNotice, setBackupNotice] = useState<ScreenNotice | null>(null)
+  /** 最近一次备份失败的人话结论（成功后清空）；非 null = 卡片一进入「备份暂时不可用」 */
+  const [backupFailure, setBackupFailure] = useState<UserMessage | null>(null)
+  const [backupRaw, setBackupRaw] = useState<string | null>(null)
+  /** 本页刚刚备份成功的时刻：让副标题立刻有具体时间，不用等恢复点目录重读 */
+  const [lastSuccessAtMs, setLastSuccessAtMs] = useState<number | null>(null)
+  /** 密钥槽的真实读数；`null` = 还没探到（首次渲染） */
+  const [keySlot, setKeySlot] = useState<BackupKeySlotReading | null>(null)
+  const [storageReading, setStorageReading] = useState<StorageReading>({ phase: 'loading' })
+  const [clearing, setClearing] = useState(false)
+  const [storageNotice, setStorageNotice] = useState<ScreenNotice | null>(null)
+  const [storageRaw, setStorageRaw] = useState<string | null>(null)
+  const [copyState, setCopyState] = useState<CopyDiagnosticsState>('idle')
 
-  /**
-   * 归档入口的接线状态。**由真实端口算出来**（history 用例 + 宿主 WebCrypto + ZIP + 分享出口），
-   * 不是常量：缺一项就报未接线，界面同步禁用按钮并逐条说明缺什么。
-   * 明文归档在本屏没有入口（在「设置 → 数据管理」），所以那一项如实是 false。
-   */
-  const archiveWiring = useMemo(
-    () => describeProtectionArchiveWiring(runtime.container),
-    [runtime.container],
-  )
+  const storagePort = useMemo(() => storagePortOf(runtime.container), [runtime.container])
 
   const deps: ScreenDeps = useMemo(
     () => ({
       surface: runtime.container === null ? null : runtime.container.features.dataProtection,
       readOnly: runtime.readOnly,
       now: () => Date.now(),
-      archives: { encryptedWired: archiveWiring.wired, plaintextWired: false },
+      // 本屏的导出 / 导入是否可点由 `useProtectionArchive` 的真实接线状态决定；这里只告诉视图层「加密归档入口存在」
+      archives: { encryptedWired: true, plaintextWired: false },
     }),
-    [runtime.container, runtime.readOnly, archiveWiring.wired],
+    [runtime.container, runtime.readOnly],
   )
+
+  /** 读存储占用：读不到 = `unreadable`（不显示 0）；端口没注入 = `unavailable`（按钮置灰） */
+  const readStorage = useCallback(() => {
+    if (storagePort === null) {
+      setStorageReading({ phase: 'unavailable' })
+      return
+    }
+    void storagePort
+      .readSummary()
+      .then((summary) => {
+        setStorageReading({ phase: 'ready', summary })
+      })
+      .catch((error: unknown) => {
+        console.warn(`[protection] 存储占用读不出来：${rawReasonOf(error)}`)
+        setStorageRaw(`storage-read | ${rawReasonOf(error)}`)
+        setStorageReading({ phase: 'unreadable' })
+      })
+  }, [storagePort])
 
   const reload = useCallback(() => {
     let alive = true
     // 每次重读都重新探一次余量：备份 / 恢复之后真实余量变了，缓存旧值等于报假数
     setFreeBytes(probeFreeBytes())
-    // 体积同理：备份 / 恢复之后库里的字节数也变了，不能沿用上一次的量
     void probeVolume(runtime.container?.features).then((next) => {
       if (alive) {
         setVolume(next)
@@ -172,26 +201,46 @@ export default function DataProtectionRoute(): ReactNode {
         setView(next)
       }
     })
+    // 密钥槽：读不出来时**必须**把具体原因写进日志：release 包上这是唯一的现场证据。
+    void probeBackupKeySlot(runtime.container?.ports.secureStore ?? null).then((reading) => {
+      if (!alive) {
+        return
+      }
+      if (reading.state === 'unreadable') {
+        console.warn(`[protection] 密钥槽状态读不出来：${reading.detail}`)
+      } else {
+        console.warn(`[protection] 密钥槽状态：${reading.state}（${reading.detail}）`)
+      }
+      setKeySlot(reading)
+    })
+    readStorage()
     return () => {
       alive = false
     }
-  }, [deps, runtime.container])
+  }, [deps, runtime.container, readStorage])
 
   useEffect(() => reload(), [reload])
 
   const pointsInput = useMemo(() => (view === null ? [] : toRecoveryPointInputs(view)), [view])
   const unreadable = view !== null && !view.points.ok && runtime.container !== null
 
+  const encryptionState: EncryptionState =
+    keySlot === null
+      ? 'unknown'
+      : keySlot.state === 'established'
+        ? 'on'
+        : keySlot.state === 'absent'
+          ? 'absent'
+          : 'unknown'
+
+  const encryptionDetail = keySlot === null ? KEY_SLOT_PROBING_TEXT : keySlot.detail
+
   const bundle = useMemo(
     () =>
       buildProtectionScreenBundle({
-        // 本版没有落地加密归档的密钥槽：这一行保持 unknown（读不到 ≠ 未开启），
-        // 文案仍是「未知（读不到密钥槽状态）」，换口径要改 i18n，不在本包白名单内。
-        encryption: 'unknown',
-        // 真实剩余空间；读不到才是 null（界面如实说「系统没有返回剩余空间」）
+        encryption: encryptionState,
+        encryptionDetail,
         freeBytes,
-        // S08：真实数据体积（主库 + 附件/素材）。读不到就是 null → 空间判断落「无法确认」，
-        // 而不是 0 →「不需要空间」。备份页看的是「备份」这一操作的预算。
         volume: toDataVolume(volume),
         operation: 'backup',
         points: pointsInput,
@@ -199,7 +248,7 @@ export default function DataProtectionRoute(): ReactNode {
         protectIds,
         selectedId,
       }),
-    [pointsInput, unreadable, protectIds, selectedId, freeBytes, volume],
+    [pointsInput, unreadable, protectIds, selectedId, freeBytes, volume, encryptionState, encryptionDetail],
   )
 
   const restoreView: ProtectionRestoreView = useMemo(() => {
@@ -227,72 +276,55 @@ export default function DataProtectionRoute(): ReactNode {
     }
   }, [selectedId, pointsInput, unreadable, protectIds, restoreResult])
 
-
-
+  /**
+   * 立即备份：**点一次必有一条可见结论**。
+   * 回调**进门就**让卡片显示「正在备份…」；结论（成功 / 被拒 / 抛错）一律由 `runBackupWithFeedback`
+   * 给出人话：成功 =「备份完成」，失败 = 规格 §3 的翻译句（卡片进入「备份暂时不可用」）。
+   */
   const onBackupNow = useCallback(() => {
-    setActionNotice(null)
-    void executeBackupNow({
-      freeBytes,
-      // 真实体积（读不到 = null → 空间判断「无法确认」→ 拒绝备份，不按 0 放行）
-      volume: toDataVolume(volume),
-      readOnly: view?.readOnly ?? runtime.readOnly,
-      feature: runtime.container?.features.dataProtection ?? null,
+    if (backupBusy) {
+      return
+    }
+    setBackupBusy(true)
+    setBackupNotice(null)
+    void runBackupWithFeedback({
+      runtime: {
+        freeBytes,
+        // 真实体积（读不到 = null → 空间判断「无法确认」→ 拒绝备份，不按 0 放行）
+        volume: toDataVolume(volume),
+        readOnly: view?.readOnly ?? runtime.readOnly,
+        feature: runtime.container?.features.dataProtection ?? null,
+      },
+      space: bundle.space,
+      probeKeySlot: () => probeBackupKeySlot(runtime.container?.ports.secureStore ?? null),
+      execute: executeBackupNow,
+      now: () => Date.now(),
+      warn: (message) => console.warn(message),
     })
-      .then((outcome) => {
-        setActionNotice(
-          outcome.ok
-            ? {
-                ok: true,
-                text: translateUntrusted('protection.backup.done', {
-                  generation: outcome.generation,
-                  sessions: outcome.sessions,
-                  files: outcome.files,
-                }),
-              }
-            : {
-                ok: false,
-                text: translateUntrusted('protection.backup.failed', {
-                  detail: outcome.detailText ?? translateUntrusted(outcome.detailKey),
-                }),
-              },
-        )
+      .then((feedback) => {
+        console.warn(`[protection] 立即备份结论 ${feedback.code}：${feedback.text}`)
+        if (feedback.ok) {
+          setBackupFailure(null)
+          setBackupRaw(null)
+          setLastSuccessAtMs(feedback.doneAtMs)
+          setBackupNotice({ ok: true, text: feedback.text })
+        } else {
+          setBackupFailure({ text: feedback.text })
+          setBackupRaw(feedback.raw)
+        }
         reload()
       })
       .catch((error: unknown) => {
-        // 端口抛错（写不动 / 读不回）必须变成一条看得见的失败提示，不能只在控制台留一声
-        setActionNotice({
-          ok: false,
-          text: translateUntrusted('protection.backup.failed', {
-            detail: error instanceof Error ? error.message : String(error),
-          }),
-        })
+        // 兜底：结论函数本身炸了也不能静默 —— 卡片上必须出现一句话
+        console.warn(`[protection] 立即备份结论生成失败：${rawReasonOf(error)}`)
+        setBackupFailure(toUserMessage({ code: 'backup-failed' }, 'backup'))
+        setBackupRaw(rawReasonOf(error))
         reload()
       })
-  }, [freeBytes, volume, view?.readOnly, runtime.readOnly, runtime.container, reload])
-
-  /** 恢复失败码 → 人话：界面上只讲「哪一步没成、现场动没动」，错误码留在 resultView 明细里 */
-  const restoreFailureText = (code: string): string => {
-    switch (code) {
-      case 'read-only':
-        return '只读安全模式下不能恢复'
-      case 'space-blocked':
-        return '空间不够或无法确认剩余空间：恢复没有开始，现场未被改动'
-      case 'not-found':
-        return '这一代恢复点已经不在了'
-      case 'not-usable':
-        return '这一代恢复点不可用（校验没通过或还没写完）'
-      case 'safety-backup-failed':
-        return '恢复前的安全备份没做成功，现场没有改动'
-      case 'read-failed':
-        return '读不出这一代备份的数据，现场没有改动'
-      case 'writeback-failed':
-        return '写回本机时失败，现场已回滚'
-      case 'verify-failed':
-        return '写回后回读校验没通过，现场已回滚'
-      default:
-        return '恢复没有完成，现场已回滚'
-    }
-  }
+      .finally(() => {
+        setBackupBusy(false)
+      })
+  }, [backupBusy, freeBytes, volume, view?.readOnly, runtime.readOnly, runtime.container, bundle.space, reload])
 
   const onConfirmRestore = useCallback(() => {
     if (selectedId === null || restoreBusy) {
@@ -302,8 +334,8 @@ export default function DataProtectionRoute(): ReactNode {
     const targetLabel = restoreView.plan === null ? '目标代' : `第 ${String(restoreView.plan.targetGeneration)} 代`
     setSelectedId(null)
     setRestoreBusy(true)
-    // 先盖掉上一次的「备份完成」：否则用户点完恢复看到的还是备份的旧结论
-    setActionNotice({ ok: true, text: `正在恢复${targetLabel}…` })
+    setRestoreRaw(null)
+    setRestoreNotice({ ok: true, text: `正在恢复${targetLabel}…` })
     void executeRestoreFlow({
       points: pointsInput,
       targetId,
@@ -326,112 +358,197 @@ export default function DataProtectionRoute(): ReactNode {
       writeBackRestoredData: async () => {
         // 容器 restorePoint 原子恢复已落库；若有额外会话写回在此闭环
       },
-    }).then((outcome) => {
-      setProtectIds(outcome.protectIds)
-      setRestoreResult(outcome.resultView)
-      setActionNotice(
-        outcome.ok
-          ? {
-              ok: true,
-              text: `恢复完成：已回到${targetLabel}，${String(outcome.resultView.sessions ?? 0)} 个会话 / ${String(outcome.resultView.files ?? 0)} 个对象`,
-            }
-          : { ok: false, text: `恢复失败：${restoreFailureText(outcome.code)}` },
-      )
-      reload()
-    }).catch((error: unknown) => {
-      // 端口抛错不能只在控制台留一声：用户点了「开始恢复」必须拿到结论
-      setActionNotice({
-        ok: false,
-        text: `恢复失败：${error instanceof Error ? error.message : String(error)}`,
-      })
-      reload()
-    }).finally(() => {
-      setRestoreBusy(false)
     })
-  }, [selectedId, restoreBusy, restoreView.plan, pointsInput, unreadable, protectIds, view?.readOnly, runtime.readOnly, runtime.container, reload, volume, freeBytes])
+      .then((outcome) => {
+        setProtectIds(outcome.protectIds)
+        setRestoreResult(outcome.resultView)
+        if (outcome.ok) {
+          setRestoreNotice({
+            ok: true,
+            text: `恢复完成：已回到${targetLabel}，${String(outcome.resultView.sessions ?? 0)} 个会话 / ${String(outcome.resultView.files ?? 0)} 个对象`,
+          })
+        } else {
+          setRestoreRaw(`restore | ${outcome.code}`)
+          setRestoreNotice({
+            ok: false,
+            text: toUserMessage(outcome.code === 'space-blocked' ? spaceInputOf(bundle.space) : { code: outcome.code }, 'restore').text,
+          })
+        }
+        reload()
+      })
+      .catch((error: unknown) => {
+        console.warn(`[protection] 恢复抛错：${rawReasonOf(error)}`)
+        setRestoreRaw(`restore | ${rawReasonOf(error)}`)
+        setRestoreNotice({ ok: false, text: toUserMessage({ code: 'restore-failed' }, 'restore').text })
+        reload()
+      })
+      .finally(() => {
+        setRestoreBusy(false)
+      })
+  }, [
+    selectedId,
+    restoreBusy,
+    restoreView.plan,
+    pointsInput,
+    unreadable,
+    protectIds,
+    view?.readOnly,
+    runtime.readOnly,
+    runtime.container,
+    reload,
+    volume,
+    freeBytes,
+    bundle.space,
+  ])
 
-  /**
-   * L4 加密归档：口令 → 加密 → 系统分享（导出）/ 选文件 → 口令 → 预览 → 确认（导入）。
-   * 状态机与端口全在 `useProtectionArchive`，这里只把它的出口接到屏幕上。
-   * `onImported` 传 `reload`：导入改了会话数，保护状态必须重算。
-   */
+  /** 统一导入 / 导出：状态机与端口全在 `useProtectionArchive`；导入成功后保护状态与占用都要重读。 */
   const archive = useProtectionArchive({
     readOnly: runtime.readOnly,
-    translate: (key) => translateUntrusted(key),
     onImported: reload,
   })
 
-  const archiveView: ProtectionArchiveView = {
-    exportHintKey: 'protection.archive.export.hint',
-    importHintKey: 'protection.archive.import.hint',
-    wired: archive.state.wired,
-    missing: archive.state.missing,
-    busyText: archive.state.busyText,
-    prompt: archive.state.prompt,
-    previewText: archive.state.previewText,
-    previewWarnings: archive.state.previewWarnings,
-    receipt: archive.state.receipt,
-    notice: archive.state.notice,
-  }
+  /** 清理临时缓存：只清可重建缓存，成败都给一句人话。 */
+  const onClearCache = useCallback(() => {
+    if (storagePort === null || clearing) {
+      return
+    }
+    setClearing(true)
+    setStorageNotice(null)
+    void storagePort
+      .clearTempCache()
+      .then((result) => {
+        setStorageNotice({ ok: true, text: describeClearResult(result.freedBytes) })
+        readStorage()
+      })
+      .catch((error: unknown) => {
+        console.warn(`[protection] 清理临时缓存失败：${rawReasonOf(error)}`)
+        setStorageRaw(`storage-clear | ${rawReasonOf(error)}`)
+        setStorageNotice({ ok: false, text: toUserMessage({ code: 'clear-failed' }, 'storage').text })
+      })
+      .finally(() => {
+        setClearing(false)
+      })
+  }, [storagePort, clearing, readStorage])
+
+  const rawErrorText = useMemo(() => {
+    const lines = [
+      backupRaw === null ? null : `backup | ${backupRaw}`,
+      archive.state.rawError === null ? null : `transfer | ${archive.state.rawError}`,
+      storageRaw,
+      restoreRaw,
+    ].filter((line): line is string => line !== null)
+    return lines.length === 0 ? null : lines.join('\n')
+  }, [backupRaw, archive.state.rawError, storageRaw, restoreRaw])
+
+  const t = useCallback((key: string) => translateUntrusted(key), [])
+
+  const onCopyDiagnostics = useCallback(() => {
+    const report = buildDiagnosticsReport(Date.now(), {
+      cardRows: bundle.card.rows.map((row) => ({
+        label: t(row.labelKey),
+        value: row.valueText ?? (typeof row.valueMs === 'number' ? String(row.valueMs) : row.valueKey ?? '—'),
+        detail: row.detailText,
+      })),
+      keySlot,
+      space: bundle.space,
+      points: bundle.points.items.map(
+        (item) =>
+          `#${String(item.generation)} ${item.operationText} sessions=${String(item.sessions)} objects=${String(item.objects)} valid=${String(item.valid)}`,
+      ),
+      storage:
+        storageReading.phase === 'ready'
+          ? [`used=${String(storageReading.summary.usedBytes)}`, `dedupeSaved=${String(storageReading.summary.dedupeSavedBytes)}`]
+          : [`phase=${storageReading.phase}`],
+      archiveMissing: archive.state.missing,
+      rawError: rawErrorText,
+      previewDetail: archive.state.previewDetail,
+    })
+    void loadExpoClipboardModule()
+      .then((clipboard) => clipboard.setStringAsync(report))
+      .then((written) => {
+        setCopyState(written === false ? 'failed' : 'done')
+      })
+      .catch((error: unknown) => {
+        console.warn(`[protection] 复制诊断信息失败：${rawReasonOf(error)}`)
+        setCopyState('failed')
+      })
+  }, [bundle, keySlot, storageReading, archive.state.missing, archive.state.previewDetail, rawErrorText, t])
 
   if (view === null) {
     return (
-      <SettingsPageFrame title={translateUntrusted('protection.title')}>
-      <View style={[styles.centered, { backgroundColor: tokens.color.sidebarFill }]}>
-        <ActivityIndicator />
-        <Text style={[styles.body, { color: tokens.color.text }]}>正在读取本机保护状态…</Text>
-      </View>
+      <SettingsPageFrame title={COPY.pageTitle}>
+        <View style={[styles.centered, { backgroundColor: tokens.color.sidebarFill }]}>
+          <ActivityIndicator />
+          <Text style={[styles.body, { color: tokens.color.text }]}>{COPY.loading}</Text>
+        </View>
       </SettingsPageFrame>
     )
   }
 
+  const rowOfLastBackup = bundle.card.rows.find((row) => row.id === 'lastBackup')
+  const pointsLastBackupMs = typeof rowOfLastBackup?.valueMs === 'number' ? rowOfLastBackup.valueMs : null
+  const lastBackupAtMs =
+    pointsLastBackupMs === null
+      ? lastSuccessAtMs
+      : lastSuccessAtMs === null
+        ? pointsLastBackupMs
+        : Math.max(pointsLastBackupMs, lastSuccessAtMs)
+
+  const userCard = buildUserProtectionCard({
+    busy: backupBusy,
+    lastBackupAtMs,
+    nowMs: Date.now(),
+    failure: backupFailure,
+    encryptionUnreadable: keySlot !== null && keySlot.state === 'unreadable',
+  })
+
   return (
-    <SettingsPageFrame title={translateUntrusted('protection.title')}>
-    <View style={[styles.flex, { backgroundColor: tokens.color.sidebarFill }]}>
-      {view.safeMode.active ? (
-        <View style={[styles.banner, styles.bannerWarn, { backgroundColor: tokens.color.dangerBg, borderColor: tokens.color.danger }]}>
-          <Text style={[styles.subtitle, { color: tokens.color.danger }]}>{view.readOnly ? '只读安全模式' : '安全模式提示'}</Text>
-          <Text style={[styles.line, { color: tokens.color.text }]}>{view.safeMode.message}</Text>
-          {view.safeMode.reasons.map((reason) => (
-            <Text style={[styles.line, { color: tokens.color.text }]} key={reason}>
-              · {reason}
-            </Text>
-          ))}
-        </View>
-      ) : null}
-
-      {/* 启动恢复报告由根布局 `_layout.tsx` 统一渲染一次；这里再渲染一次就是同一横幅出现两遍 */}
-      {actionNotice === null ? null : (
-        <View style={[styles.banner, actionNotice.ok ? { backgroundColor: tokens.color.bgElevated } : [styles.bannerWarn, { backgroundColor: tokens.color.dangerBg, borderColor: tokens.color.danger }]]}>
-          <Text style={[styles.line, { color: tokens.color.text }]}>{actionNotice.text}</Text>
-        </View>
-      )}
-
-      <ProtectionScreen
-        card={bundle.card}
-        space={bundle.space}
-        points={bundle.points}
-        restore={restoreView}
-        restoreBusy={restoreBusy}
-        archive={archiveView}
-        t={(key) => translateUntrusted(key)}
-        insets={{ top: 0, bottom: 0 }}
-        onBackupNow={onBackupNow}
-        onExport={archive.onExport}
-        onImport={archive.onImport}
-        onArchivePassphraseChange={archive.onChangePassphrase}
-        onArchivePassphraseSubmit={archive.onSubmitPassphrase}
-        onArchiveConfirmImport={archive.onConfirmImport}
-        onArchiveCancel={archive.onCancel}
-        onSelectPoint={(id) => {
-          setRestoreResult(null)
-          setSelectedId(id)
-        }}
-        onConfirmRestore={onConfirmRestore}
-        onCancelRestore={() => setSelectedId(null)}
-        onDismissResult={() => setRestoreResult(null)}
-      />
-    </View>
+    <SettingsPageFrame title={COPY.pageTitle}>
+      <View style={[styles.flex, { backgroundColor: tokens.color.sidebarFill }]}>
+        <ProtectionScreen
+          card={userCard}
+          backupBusy={backupBusy}
+          backupNotice={backupNotice}
+          safeModeActive={view.safeMode.active}
+          transfer={archive.state}
+          storage={buildStorageCardView(storageReading, clearing)}
+          storageNotice={storageNotice}
+          insets={{ top: 0, bottom: 0 }}
+          onBackupNow={onBackupNow}
+          onExport={archive.onExport}
+          onImport={archive.onImport}
+          onImportFromLink={archive.onImportFromLink}
+          onPassphraseChange={archive.onChangePassphrase}
+          onPassphraseSubmit={archive.onSubmitPassphrase}
+          onConfirmImport={archive.onConfirmImport}
+          onCancelImport={archive.onCancel}
+          onClearCache={onClearCache}
+          diagnostics={{
+            card: bundle.card,
+            space: bundle.space,
+            points: bundle.points,
+            restore: restoreView,
+            restoreBusy,
+            restoreNotice,
+            safeMode: view.safeMode,
+            archiveMissing: archive.state.missing,
+            rawError: rawErrorText,
+            receipt: archive.state.receipt,
+            previewDetail: archive.state.previewDetail,
+            copyAvailable: true,
+            copyState,
+            t,
+            onCopy: onCopyDiagnostics,
+            onSelectPoint: (id) => {
+              setRestoreResult(null)
+              setSelectedId(id)
+            },
+            onConfirmRestore,
+            onCancelRestore: () => setSelectedId(null),
+            onDismissResult: () => setRestoreResult(null),
+          }}
+        />
+      </View>
     </SettingsPageFrame>
   )
 }
@@ -439,9 +556,5 @@ export default function DataProtectionRoute(): ReactNode {
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   centered: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 12 },
-  subtitle: { fontSize: 15, fontWeight: '600' },
   body: { fontSize: 14 },
-  line: { fontSize: 13, lineHeight: 18 },
-  banner: { padding: 12, gap: 6, borderRadius: 12, marginHorizontal: 16, marginTop: 8 },
-  bannerWarn: { borderWidth: 1 },
 })

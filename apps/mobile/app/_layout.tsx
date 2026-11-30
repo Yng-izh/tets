@@ -7,7 +7,7 @@
  *      `assemble → read-persistence → migrate → enter-ui`）与 `startShell()`（src/shell/bootController.ts）；
  *   2. 按 `mayRenderMainUi(bootState)` 选界面：
  *      · `version-too-new` —— 渲染版本过新拦截页（展示 `foundVersion` / `supportedVersion` 及
- *        「数据比应用新，请升级 App，数据没有丢失」），绝不清库、绝不静默进主界面；
+ *        「你的聊天记录来自更新的版本，请先升级应用再打开。记录没有丢失。」（文案在 rescueCopy.ts）），绝不清库、绝不静默进主界面；
  *      · `blocked` / `recovering`（即 `result.state !== 'ready'`）—— 一律给 `RescueScreen`
  *        （列出全部 `gaps` 与恢复选项，可重试 / 可进只读安全模式）；
  *      · **只有 `mayRenderMainUi(bootState)` 为真（即 `ready`）**（或用户显式点击进入只读安全模式）时，
@@ -16,11 +16,12 @@
  *      `createChatScreenPorts(result.container, { sessionId: activeSessionId })` 构造聊天工作台端口，
  *      并用 `<ChatScreenPortsProvider ports={chatPorts}>` 包裹 `<Slot />`（只读安全模式或非 ready 态
  *      绝不暴露可写聊天端口）；
- *   4. 把 `unavailable` / `blocked` 的原因**原样**显示出来（缺哪个端口、等谁、为什么装配失败），
- *      不换成「加载失败，请重试」这种既不真也没用的话；
+ *   4. 把 `unavailable` / `blocked` 的原因**原样**交给救援页的折叠区「查看技术与诊断信息」（缺哪个端口、
+ *      等谁、为什么装配失败，可一键复制）；默认可见的只有人话（`presentation/rescue/rescueCopy.ts`），
+ *      不换成「加载失败，请重试」这种既不真也没用的话，也不把内部词摆给普通用户；
  *   5. 挂 `runStartupRecovery()`（src/shell/startupRecovery.ts）—— 把上次中断的流式回复恢复成中断态，
- *      并把「恢复了几条、每条多少字」交给界面。它**失败也不阻塞启动**，但必须把那句
- *      「未保存内容可能丢失」显示出来；
+ *      并把「恢复了几条」交给界面。它**失败也不阻塞启动**，但必须提示一句人话
+ *      「上次操作没有完全结束，应用会自动处理，请先不要卸载应用」（原始错误进折叠区）；
  *   6. 首启闭环（S01-3 + 首启显式选择，见 `src/shell/firstRunChoice.ts`）—— **顺序不许颠倒**：
  *      先 `preflightLegacyStore()` 问两条标记（迁移完成标记 / 「全新安装」标记），命中就直接建库进
  *      ready（零探测、零阻塞）；都不命中就**不自动建库、不自动判全新**，落「首启显式选择」
@@ -47,7 +48,6 @@ import { applySqliteSchema } from '../../../src/infrastructure/storage/sqlite/sc
 import { translateUntrusted } from '../../../src/i18n/index.js'
 import { readPersistedTombstones } from '../../../src/services/chat/protection/tombstoneStore.js'
 import {
-  describeBootState,
   mayRenderMainUi,
   runStartupSequence,
   type BootState,
@@ -67,6 +67,7 @@ import {
   BootDatabaseRefusedError,
   createBootPorts,
   describeBootPortDecisions,
+  readLegacyTombstonesForHost,
   resolveLegacyProbeBridge,
 } from '../src/shell/adapters/bootPorts.js'
 import { createLegacyMigrationMarkerStore, LEGACY_MIGRATION_MARKER_KEY } from '../src/shell/adapters/legacyMigrationBridge.js'
@@ -82,6 +83,10 @@ import {
 } from '../src/shell/firstRunChoice.js'
 import type { FirstRunChoice } from '../src/shell/firstRunChoice.js'
 import { FirstRunChoiceScreen, FirstRunImportScreen } from '../src/presentation/rescue/FirstRunChoiceScreen.js'
+import { DiagnosticsFold, buildVersionTooNewLines } from '../src/presentation/rescue/RescueDiagnostics.js'
+import type { RescuePortRows } from '../src/presentation/rescue/RescueDiagnostics.js'
+import { RecoveryNotice, RescueScreen } from '../src/presentation/rescue/RescueScreen.js'
+import { RESCUE_COPY } from '../src/presentation/rescue/rescueCopy.js'
 import { createProductionPlatformPorts } from '../src/shell/adapters/productionPorts.js'
 import { startShell } from '../src/shell/bootController'
 import type { ShellEnvironmentLoader, ShellResult, ShellState } from '../src/shell/bootController'
@@ -188,7 +193,7 @@ const createProductionHostLoader = (
     legacyProbeChannel: resolveLegacyProbeBridge(),
     // 墓碑：直接给 `tombstoneStore` 的持久化读。读不出来它就抛，装配层的保护操作据此拒绝；
     // 这里**不**包成 `async () => []` —— 那等于替用户回答「本机没删过东西」。
-    readTombstones: () => readPersistedTombstones(),
+    readTombstones: () => readLegacyTombstonesForHost(() => readPersistedTombstones()),
     // S01-3 的落地点：此前 `preflightLegacyStore()` 已实现但**没接进这里**，于是「迁完的机器」也要
     // 走一次已经不存在的探测 ⇒ 新老用户一起卡在救急页。现在交给 `firstRunChoice` 的闸门。
     legacyMigrationMarker,
@@ -347,31 +352,9 @@ export const resolveChatScreenPorts = (
 }
 
 /**
- * 启动恢复报告的横幅。三种状态各说各的话：
- *   · `recovered` —— 恢复了几条、每条多少字（用户能对上「那条被截断的回复」）；
- *   · `failed` / `not-wired` —— **原样**显示「未保存内容可能丢失」，不做安慰性改写；
- *   · `clear` —— 什么都不说（没东西可恢复不是需要打扰用户的事）。
- */
-const RecoveryNotice = ({ report }: { readonly report: StartupRecoveryReport | null }): ReactNode => {
-  if (report === null || report.notice === null) {
-    return null
-  }
-  const warning = report.notice.level === 'warning'
-  return (
-    <View style={[styles.banner, warning ? styles.bannerWarn : styles.bannerInfo]}>
-      <Text style={styles.line}>{report.notice.text}</Text>
-      {report.recovered.length > 0 ? (
-        <Text style={styles.line}>
-          逐条：{report.recovered.map((entry) => `${entry.messageId}（${entry.savedChars} 字）`).join('、')}
-        </Text>
-      ) : null}
-    </View>
-  )
-}
-
-/**
  * 版本过新拦截页（`version-too-new`）：
  * 存储里的 schema 版本高于当前应用支持的版本。绝不清库、绝不迁移、绝不静默进主界面。
+ * 默认可见只说人话（文案见 `rescueCopy.ts`）；原因与两个版本号收进折叠区。
  */
 const VersionTooNewScreen = ({
   state,
@@ -382,148 +365,39 @@ const VersionTooNewScreen = ({
   readonly report: StartupRecoveryReport | null
   readonly onRetry: () => void
 }): ReactNode => {
-  const summary = describeBootState(state)
+  const diagnosticLines = buildVersionTooNewLines({
+    reason: state.reason,
+    foundVersion: state.foundVersion,
+    supportedVersion: state.supportedVersion,
+  })
   return (
     <ScrollView contentContainerStyle={styles.container}>
-      <Text style={styles.title}>{summary.title}</Text>
-      <Text style={styles.body}>数据比应用新，请升级 App，数据没有丢失。</Text>
+      <Text style={styles.title}>{RESCUE_COPY.versionTooNew.title}</Text>
+      <Text style={styles.body}>{RESCUE_COPY.versionTooNew.body}</Text>
       <RecoveryNotice report={report} />
-      <Text style={styles.line}>原因：{state.reason}</Text>
-      <Text style={styles.line}>
-        检测到的数据版本（foundVersion）：{state.foundVersion === null ? '未知' : String(state.foundVersion)}
-      </Text>
-      <Text style={styles.line}>当前应用支持版本（supportedVersion）：{String(state.supportedVersion)}</Text>
-      <Text style={styles.hint}>
-        为保护你的聊天记录，当前版本已拒绝写入与迁移，不会清空或覆盖任何已有数据。请升级到新版本后再打开。
-      </Text>
+      <Text style={styles.hint}>{RESCUE_COPY.versionTooNew.hint}</Text>
+      <Text style={styles.hint}>{RESCUE_COPY.keepInstalled}</Text>
       <Pressable style={styles.button} onPress={onRetry}>
-        <Text style={styles.buttonText}>升级后重新检查（不会清库）</Text>
+        <Text style={styles.buttonText}>{RESCUE_COPY.versionTooNew.retry}</Text>
       </Pressable>
+      <Text style={styles.hint}>{RESCUE_COPY.retryHint}</Text>
+      <DiagnosticsFold lines={diagnosticLines} />
     </ScrollView>
   )
 }
 
 /**
- * 救急页：把「事实」摆出来（阶段 / 原因码 / 可走的路径 / 缺哪个端口），不做任何自动动作。
- * 两个按钮的语义不同，别混：「重试」= 再跑一次启动序列（用户主动）；「只读安全模式」= 进壳但不许写。
+ * 装配登记表快照（装配契约）：只进救援页的折叠区。
+ * 「已接上 / 还没接上」两张表照旧读同一份 `productionPortRegistry`，诊断不会各说一套。
  */
-const RescueScreen = ({
-  result,
-  bootState,
-  report,
-  phases,
-  onRetry,
-  onEnterReadOnly,
-}: {
-  readonly result: ShellResult
-  readonly bootState: BootState | null
-  readonly report: StartupRecoveryReport | null
-  readonly phases: readonly BootPhase[]
-  readonly onRetry: () => void
-  readonly onEnterReadOnly: () => void
-}): ReactNode => {
-  const bootstrap = result.bootstrap
-  const lines: string[] = []
-  if (result.failure !== null) {
-    lines.push(`原因：${result.failure.message}（${result.failure.code}）`)
-  }
-  if (bootState !== null && bootState.kind === 'blocked' && bootState.gaps.length > 0) {
-    for (const gap of bootState.gaps) {
-      lines.push(`缺口 [${gap.kind}] ${gap.name}：${gap.detail}`)
-    }
-  }
-  if (bootState !== null && bootState.kind === 'recovering') {
-    lines.push(`恢复阶段：${bootState.phase}`)
-    if (bootState.recoveryOptions.length > 0) {
-      lines.push(`恢复选项：${bootState.recoveryOptions.join(' / ')}`)
-    }
-  }
-  if (phases.length > 0) {
-    lines.push(`已走流程：${phases.join(' → ')}`)
-  }
-  if (bootstrap !== null) {
-    lines.push(`阶段：${bootstrap.phase}`)
-    lines.push(`判定：${bootstrap.decision.state}`)
-    if (bootstrap.failure !== undefined) {
-      lines.push(`迁移失败：${bootstrap.failure.message}（${bootstrap.failure.code}）`)
-    }
-    for (const reason of bootstrap.decision.reasons) {
-      lines.push(`- ${reason}`)
-    }
-    lines.push(`可走的恢复路径：${bootstrap.recoveryOptions.join(' / ') || '（无）'}`)
-    if (bootstrap.safeMode !== undefined) {
-      for (const reason of bootstrap.safeMode.reasons) {
-        lines.push(`安全模式证据：${reason}`)
-      }
-    }
-  }
-  // 「本机还没接上哪些端口」—— 未接线的槽位逐个点名（等谁、交付物），不让用户对着空白猜。
-  const wired = describeAssembly(productionPortRegistry).filter((row) => row.wired)
-  const missing = describePortSlots(productionPortRegistry).filter((slot) => slot.state === 'missing')
-  return (
-    <ScrollView contentContainerStyle={styles.container}>
-      <Text style={styles.title}>
-        {result.state === 'unavailable' ? '本机装配失败，无法进入应用' : '数据恢复入口'}
-      </Text>
-      <Text style={styles.body}>
-        {result.state === 'unavailable'
-          ? '这台机器缺少运行所需的端口，应用不会以「看起来正常」的状态启动。'
-          : '数据保持原样：本页不重试迁移、不清理、不写入。请按下面列出的路径处理。'}
-      </Text>
-      <RecoveryNotice report={report} />
-      {lines.map((line) => (
-        <Text style={styles.line} key={line}>
-          {line}
-        </Text>
-      ))}
-      {/*
-        旧库探测通道缺失时的**可操作提示**（S01-1；WebView 探测路线已整套删除，本机没有任何探测能力）：
-        这种情况是 fail-closed（拒绝打开新库），所以必须说清「卡在哪一步、能做三件事」，
-        而不是让用户对着原因码干瞪眼，更不许暗示「重启一次通常就好了」。
-      */}
-      {result.failure !== null && result.failure.code.startsWith('legacy-store-') ? (
-        <View>
-          <Text style={styles.subtitle}>可以这样处理</Text>
-          <Text style={styles.line}>1. 本机暂时无法确认旧数据是否存在（旧库读取通道未接入），应用因此拒绝新建空库。</Text>
-          <Text style={styles.line}>2. 请勿卸载重装：卸载会一并清掉旧库，之后再也读不回来。</Text>
-          <Text style={styles.line}>3. 请带着本页原因联系支持，按「导出旧数据」流程处理。</Text>
-        </View>
-      ) : null}
-      {wired.length > 0 && missing.length === 0 ? (
-        <View>
-          <Text style={styles.subtitle}>已接上的端口（装配契约）</Text>
-          {wired.map((slot) => (
-            <Text style={styles.line} key={slot.slot}>
-              · {slot.slot}：{slot.origin ?? '（来源未声明）'}
-            </Text>
-          ))}
-        </View>
-      ) : null}
-      {missing.length > 0 ? (
-        <View>
-          <Text style={styles.subtitle}>还没接上的端口（装配契约）</Text>
-          {missing.map((slot) => (
-            <Text style={styles.line} key={slot.slot}>
-              · {slot.slot}：等 {slot.owner} 的 {slot.deliverable}
-            </Text>
-          ))}
-        </View>
-      ) : null}
-      <Pressable style={styles.button} onPress={onRetry}>
-        <Text style={styles.buttonText}>重试启动（不会清库、不会重跑已完成的迁移）</Text>
-      </Pressable>
-      {bootstrap !== null || (bootState !== null && bootState.kind === 'recovering' && result.container !== null) ? (
-        <Pressable style={styles.button} onPress={onEnterReadOnly}>
-          <Text style={styles.buttonText}>进入只读安全模式（禁止写入，只能查看与导出）</Text>
-        </Pressable>
-      ) : (
-        <Text style={styles.hint}>
-          没有可用的用例容器，只读安全模式也不可用：这种情况下连「读」都没有可信来源。
-        </Text>
-      )}
-    </ScrollView>
-  )
-}
+const readPortDiagnostics = (): RescuePortRows => ({
+  wired: describeAssembly(productionPortRegistry)
+    .filter((row) => row.wired)
+    .map((row) => ({ slot: row.slot, origin: row.origin })),
+  missing: describePortSlots(productionPortRegistry)
+    .filter((slot) => slot.state === 'missing')
+    .map((slot) => ({ slot: slot.slot, owner: slot.owner, deliverable: slot.deliverable })),
+})
 
 const SESSION_EXPIRED_NOTICE = '登录已过期，请重新登录'
 
@@ -569,11 +443,11 @@ const ReadOnlyBanner = ({
   readonly onExit: () => void
 }): ReactNode => (
   <View style={[styles.banner, styles.bannerWarn]}>
-    <Text style={styles.line}>只读安全模式：壳不执行任何写入动作，恢复 / 导入 / 删除全部禁用。</Text>
+    <Text style={styles.line}>{RESCUE_COPY.readOnly.banner}</Text>
     <RecoveryNotice report={report} />
-    <Link href="/data-protection">打开数据保护（只读）</Link>
+    <Link href="/data-protection">{RESCUE_COPY.readOnly.openBackup}</Link>
     <Pressable onPress={onExit}>
-      <Text style={styles.link}>重新启动以退出只读模式</Text>
+      <Text style={styles.link}>{RESCUE_COPY.readOnly.exit}</Text>
     </Pressable>
   </View>
 )
@@ -864,6 +738,7 @@ export default function RootLayout(): ReactNode {
             bootState={bootState}
             report={report}
             phases={phases}
+            ports={readPortDiagnostics()}
             onRetry={retry}
             onEnterReadOnly={() => setReadOnlyMode(true)}
           />

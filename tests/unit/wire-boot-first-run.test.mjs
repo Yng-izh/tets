@@ -238,6 +238,8 @@ test('WIRE-BOOT ⑤：unreadable / version-unknown / probe-failed ⇒ 用户选�
     assert.deepEqual(io.calls, [], `${status} 时 open / initSchema 一次都不许调`)
     assert.equal(kv.map.has(firstRun.FRESH_INSTALL_MARKER_KEY), false, `${status} 时不许写「全新安装」标记`)
     assert.match(outcome.reason, /旧数据可能还在/)
+    assert.match(outcome.reason, /请先导入旧版备份，或重启应用后再试/, '拒绝提示必须是人话并给出下一步')
+    assert.doesNotMatch(outcome.reason, /legacy|probe|capability|预检|unreadable|version-unknown|probe-failed/i)
   }
 })
 

@@ -15,7 +15,8 @@
  *   1. **密钥注入，不推导。** 密钥材料经 {@link BackupKeyRef} 由装配层给出。本文件不读设备安全存储、
  *      不 import 任何平台库、**不得**把「设备绑定密钥」硬推成可移植归档的唯一解密方式
  *      （§4.5 明确禁止：设备丢了就等于备份永久打不开，且换机无法恢复）。
- *   2. **nonce 只来自 CSPRNG。** `crypto.getRandomValues(12 字节)`，一个 nonce 只配一把密钥用一次。
+ *   2. **nonce 只来自 CSPRNG。** `engine.randomBytes(12 字节)`（与口令/盐同一份随机源；WebCrypto 引擎
+ *      底下才是宿主 `crypto.getRandomValues`），一个 nonce 只配一把密钥用一次。
  *      禁止 `Math.random`（与 MONO-CORE-PURE 同类纪律：随机数来源必须密码学安全且不可预测，
  *      否则 GCM 的 nonce 复用会直接摧毁认证性 —— 两次加密的 keystream 相同，明文可被异或还原）。
  *   3. **不可用时 fail-closed，而且要先**证明**可用。** Chrome 83 有 `crypto.subtle`，WebView 79 没有。
@@ -668,6 +669,34 @@ export const assertNonce = (nonce: Uint8Array): Uint8Array => {
 }
 
 /**
+ * 取一个 nonce：**只从注入引擎的 CSPRNG**（`engine.randomBytes`）。
+ *
+ * 为什么必须是引擎而不是宿主 `globalThis.crypto`（真机现场，2026-11-30 emulator-5570 release 包）：
+ * Hermes 没有 `globalThis.crypto`，`createNativeBackupCrypto` 只换了 engine、没换随机源，
+ * 于是「引擎自检通过（原生 quick-crypto 可用）、点备份却抛
+ * `backup crypto (unavailable): 宿主没有 crypto.getRandomValues`」。
+ * 口令/盐那条已经改成注入 `engine.randomBytes`，nonce 必须同口径 —— 否则同一份备份里
+ * 的随机性有两个来源。
+ *
+ * 这里**没有**「引擎没有 randomBytes 就退回宿主」的分支：降级分支会让「哪一份随机源在用」
+ * 有两个答案，而且在 Hermes 上退回去就是个运行期 TypeError。引擎抛错 ⇒ `unavailable`（失败关闭），
+ * 绝不换成弱随机、绝不换成明文。
+ */
+const nonceFromEngine = (engine: BackupCryptoEngine): Uint8Array => {
+  let bytes: Uint8Array
+  try {
+    bytes = new Uint8Array(engine.randomBytes(BACKUP_NONCE_BYTES))
+  } catch (error) {
+    throw new BackupCryptoError(
+      'unavailable',
+      `引擎 ${engine.id} 的 randomBytes 抛错：无法生成 nonce（${describeError(error)}）；` +
+        '拒绝用非 CSPRNG 的字节加密，也拒绝降级为明文',
+    )
+  }
+  return assertNonce(bytes)
+}
+
+/**
  * AAD：把「算法 + 密钥版本 + KDF 版本（v2 起再加容器版本与 createdAt）」绑进 GCM 的附加认证数据。
  *
  * 作用：把 A 代备份的密文搬到 B 代、把旧密钥版本的文件挂到新版本名下、给容器头换个创建时间，
@@ -869,8 +898,8 @@ export const createBackupCrypto = (options: BackupCryptoOptions = {}): BackupCry
     await engine.ensureAvailable()
     const createdAt = containerVersion >= 2 ? assertCreatedAt(now()) : undefined
     // 每次加密一个新 nonce：**唯一的随机性来源**，不缓存、不计数器、不可预测。
-    const nonce = randomBytes(BACKUP_NONCE_BYTES)
-    assertNonce(nonce)
+    // 取自**注入引擎**的 CSPRNG（与口令/盐同一口径）；不再直读宿主 `crypto.getRandomValues`。
+    const nonce = nonceFromEngine(engine)
     const aes = await engine.deriveAesKey(key.passphrase, key.salt, kdf, 'encrypt')
     const cipherBytes = await engine.seal(
       aes,

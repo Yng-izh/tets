@@ -382,7 +382,7 @@ const SUBPAGE_TITLES: Record<Exclude<SettingsPage, 'home'>, string> = {
   profile: '账户',
   appearance: '外观',
   voice: '语音',
-  data: '数据管理',
+  data: '反馈与日志',
   announce: '公告栏',
 }
 

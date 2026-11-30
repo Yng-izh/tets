@@ -25,7 +25,10 @@ import { readUriBytes, writeCacheBytes } from '@jingluo/infrastructure/filesyste
 import { createQuickCryptoHost } from '../../infrastructure/platform/native/quickCryptoNative.js'
 import { createMobileBackupCrypto } from '../../shell/adapters/dataProtectionDeps.js'
 import { useShellRuntime } from '../../shell/providers.js'
+import type { ArchiveInspection, ImportPlan } from '@jingluo/core/history'
+
 import { unzipArchive, zipArchive } from '../settings/archiveZip.js'
+import { detectImportFormat } from './importDetect.js'
 import type {
   PortableCryptoSelection,
   PortableFailure,
@@ -41,11 +44,11 @@ import {
   exportPortableArchive,
   formatExportReceipt,
   formatImportPreview,
-  formatImportReceipt,
   PORTABLE_MIME_TYPE,
   preparePortableImport,
-  resolvePortableFailure,
 } from './portableArchive.js'
+import type { UserMessageContext } from './userMessages.js'
+import { COPY, IMPORT_MESSAGES, joinUserMessage, rawReasonOf, toUserMessage } from './userMessages.js'
 
 /** 容器形状（鸭子类型）：只认本面板真正用到的两口。 */
 type ContainerLike = {
@@ -171,12 +174,13 @@ const sessionIdsOf = (value: unknown): readonly string[] => {
 
 export interface ProtectionArchiveNotice {
   readonly tone: 'ok' | 'error'
+  /** 已经是人话（经过 `toUserMessage`），可直接显示 */
   readonly text: string
-  /** 失败时的可执行建议（成功态为 null） */
+  /** 补充一句；规格表里的句子已自带「怎么办」，通常为 null */
   readonly hint: string | null
 }
 
-/** 口令输入阶段。`picked` 只有导入方向有（先选文件再要口令）。 */
+/** 口令输入阶段。`import` 方向是先选文件、识别成鲸落备份文件后才要口令。 */
 export interface ProtectionArchivePrompt {
   readonly purpose: 'export' | 'import'
   readonly value: string
@@ -184,22 +188,39 @@ export interface ProtectionArchivePrompt {
   readonly error: string | null
 }
 
+/** 确认弹窗的两个数字：**来自真实 preview / inspect 结果**，不写死。 */
+export interface ImportConfirmView {
+  readonly conversations: number
+  readonly attachments: number
+}
+
 export interface ProtectionArchiveState {
-  /** 真实接线状态（由端口算出来，不是常量） */
+  /** 导出链路是否接线（加密引擎 + history + 分享出口，由真实端口算出来） */
   readonly wired: boolean
+  /** 导入入口是否可用（只需要 history 用例；加密引擎缺失只影响鲸落备份文件，不影响 DeepSeek ZIP） */
+  readonly importWired: boolean
+  /** 缺哪几项（只进诊断区） */
   readonly missing: readonly string[]
   readonly busyText: string | null
   readonly prompt: ProtectionArchivePrompt | null
-  readonly previewText: string | null
-  readonly previewWarnings: readonly string[]
-  readonly receipt: string | null
+  /** 非 null = 应当显示确认弹窗 */
+  readonly confirm: ImportConfirmView | null
   readonly notice: ProtectionArchiveNotice | null
+  /** 最近一次失败的原始原因（只进诊断区与 console） */
+  readonly rawError: string | null
+  /** 最近一次导出回执（含技术参数，只进诊断区） */
+  readonly receipt: string | null
+  /** 最近一次导入预览明细（含技术参数，只进诊断区） */
+  readonly previewDetail: string | null
 }
 
 export interface ProtectionArchiveApi {
   readonly state: ProtectionArchiveState
   readonly onExport: () => void
+  /** 统一导入入口：选一个文件 → 按文件头自动识别 → 走对应链路 */
   readonly onImport: () => void
+  /** 从链接导入：下载后走同一条识别链路 */
+  readonly onImportFromLink: (url: string) => void
   readonly onChangePassphrase: (text: string) => void
   readonly onSubmitPassphrase: () => void
   readonly onConfirmImport: () => void
@@ -207,19 +228,37 @@ export interface ProtectionArchiveApi {
   readonly dismissNotice: () => void
 }
 
-const translateFailure = (failure: PortableFailure, translate: (key: string) => string): ProtectionArchiveNotice => {
-  const resolved = resolvePortableFailure(failure, translate)
-  return {
-    tone: 'error',
-    text: failure.detail === undefined ? resolved.title : `${resolved.title}（${failure.detail}）`,
-    hint: resolved.hint,
+/** 导出口令的最短长度（规格 §2）。 */
+export const EXPORT_PASSPHRASE_MIN_LENGTH = 6
+
+/** DeepSeek ZIP 一路的错误 → 结论码（再交给 `toUserMessage`；原始原因另存诊断区）。 */
+const importFailureCodeOf = (error: unknown): string => {
+  const name = error instanceof Error ? error.name : ''
+  const message = error instanceof Error ? error.message : String(error)
+  const code = (error as { code?: unknown } | null)?.code
+  if (name === 'ArchiveZipError') {
+    if (message.includes('not-zip')) {
+      return 'not-zip'
+    }
+    return message.includes('too-many-entries') || message.includes('too-large') ? 'too-large' : 'corrupt-container'
   }
+  if (message.includes('historyImportUnprotected')) {
+    // 保护点没建成：导入没有开始，本机数据未动 —— 与「已回滚」同一句人话
+    return 'commit-failed'
+  }
+  if (name === 'HistoryError') {
+    return code === 'archiveFormatUnsupported' ? 'unsupported-version' : 'corrupt-container'
+  }
+  return 'import-failed'
 }
+
+type PendingImport =
+  | { readonly kind: 'backup'; readonly prepared: PortablePreparedImport }
+  | { readonly kind: 'zip'; readonly inspection: ArchiveInspection; readonly plan: ImportPlan }
 
 export interface UseProtectionArchiveOptions {
   /** 当前是否只读安全模式（只读时禁止导入，导出不受影响） */
   readonly readOnly: boolean
-  readonly translate: (key: string) => string
   /** 导入成功后的重读钩子（会话数变了，保护状态要重算） */
   readonly onImported: () => void
 }
@@ -228,23 +267,28 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
   const runtime = useShellRuntime()
   const [busyText, setBusyText] = useState<string | null>(null)
   const [prompt, setPrompt] = useState<ProtectionArchivePrompt | null>(null)
-  const [prepared, setPrepared] = useState<PortablePreparedImport | null>(null)
+  const [pending, setPending] = useState<PendingImport | null>(null)
   const [receipt, setReceipt] = useState<string | null>(null)
   const [notice, setNotice] = useState<ProtectionArchiveNotice | null>(null)
+  const [rawError, setRawError] = useState<string | null>(null)
+  const [previewDetail, setPreviewDetail] = useState<string | null>(null)
   const [picked, setPicked] = useState<{ readonly name: string; readonly bytes: Uint8Array } | null>(null)
 
-  /** 装配真实端口；任何一项缺失都不塞假实现（缺就是缺，界面照实说） */
+  /** 装配真实端口；任何一项缺失都不塞假实现（缺就是缺，界面照实禁用，原因进诊断区） */
   const ports = useMemo(() => {
     const history = asHistory(runtime.container)
     // 加密端口来自「与本地备份同一个引擎选择」：有原生宿主就走原生（Hermes 上这是唯一能跑的路），
-    // 否则走 WebCrypto；两边都拿不到就是 null —— 此时不接线，界面如实禁用并说明原因。
+    // 否则走 WebCrypto；两边都拿不到就是 null —— 此时导出不接线，鲸落备份文件也无法解密。
     const selected = resolvePortableCryptoSelection(archiveCryptoSelection())
     const wiring = describeProtectionArchiveWiring(runtime.container)
+    const listSessions = async (): Promise<unknown> => runtime.container?.features.sessions.list()
     if (history === null || selected.crypto === null) {
-      return { wiring, value: null }
+      return { wiring, history, value: null, listSessions }
     }
     return {
       wiring,
+      history,
+      listSessions,
       value: {
         history,
         crypto: selected.crypto,
@@ -253,7 +297,7 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
         sha256: async (bytes: Uint8Array) => sha256Hex(bytes),
         newSalt: selected.newSalt ?? newSalt,
         existing: async () => ({
-          sessionIds: sessionIdsOf(await runtime.container?.features.sessions.list()),
+          sessionIds: sessionIdsOf(await listSessions()),
           // 本机没有「附件摘要」查询端口：附件按新增处理（commit 端口按 id upsert，不会写重复行）
           attachments: [],
         }),
@@ -264,7 +308,7 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
           if (!available) {
             return { ok: false as const, reason: `本机没有系统分享面板；字节只落在应用缓存 ${fileName}（会被系统清理）` }
           }
-          await Sharing.shareAsync(uri, { mimeType: PORTABLE_MIME_TYPE, dialogTitle: '导出加密归档' })
+          await Sharing.shareAsync(uri, { mimeType: PORTABLE_MIME_TYPE, dialogTitle: '导出备份文件' })
           return { ok: true as const, uri }
         },
       },
@@ -272,57 +316,112 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
   }, [runtime.container])
 
   const wired = ports.wiring.wired
+  const importWired = ports.history !== null
 
   const resetFlow = useCallback(() => {
     setPrompt(null)
-    setPrepared(null)
+    setPending(null)
     setPicked(null)
   }, [])
 
-  const fail = useCallback(
-    (failure: PortableFailure) => {
-      setNotice(translateFailure(failure, options.translate))
+  /** 一条失败 → 人话进 notice，原始原因进诊断区与 console（默认可见文案里没有它）。 */
+  const reportFailure = useCallback(
+    (code: string, context: UserMessageContext, raw: unknown) => {
+      const rawText = rawReasonOf(raw)
+      console.warn(`[protection] ${context} 失败 code=${code}：${rawText}`)
+      setRawError(`${code}${rawText === '' ? '' : ` | ${rawText}`}`)
+      setNotice({ tone: 'error', text: joinUserMessage(toUserMessage({ code, reason: rawText }, context)), hint: null })
       setReceipt(null)
     },
-    [options.translate],
+    [],
+  )
+
+  const reportPortableFailure = useCallback(
+    (failure: PortableFailure, context: UserMessageContext) => {
+      reportFailure(
+        failure.code,
+        context,
+        `${failure.title}${failure.detail === undefined ? '' : `（${failure.detail}）`}`,
+      )
+    },
+    [reportFailure],
   )
 
   const onExport = useCallback(() => {
     setNotice(null)
     setReceipt(null)
+    setRawError(null)
     if (!wired || ports.value === null) {
-      setNotice({
-        tone: 'error',
-        text: '加密归档导出没有接线，本版不会假装导出成功。',
-        hint: ports.wiring.missing.join('；'),
-      })
+      reportFailure('crypto-unavailable', 'export', ports.wiring.missing.join('；'))
       return
     }
-    setPrepared(null)
+    setPending(null)
     setPicked(null)
     setPrompt({ purpose: 'export', value: '', fileName: null, error: null })
-  }, [wired, ports])
+  }, [wired, ports, reportFailure])
+
+  /** 拿到字节之后的统一处理：按文件头识别，再分别走鲸落备份文件 / DeepSeek ZIP 两条链路。 */
+  const importBytes = useCallback(
+    (name: string, bytes: Uint8Array) => {
+      const format = detectImportFormat(bytes)
+      if (format === 'unknown') {
+        reportFailure('unrecognized', 'import', `文件头不是 JLPK1 / ZIP（${String(bytes.length)} 字节）：${name}`)
+        return
+      }
+      if (format === 'jlpk') {
+        if (ports.value === null) {
+          reportFailure('crypto-unavailable', 'import', ports.wiring.missing.join('；'))
+          return
+        }
+        setPicked({ name, bytes })
+        setPrompt({ purpose: 'import', value: '', fileName: name, error: null })
+        return
+      }
+      // DeepSeek 导出的 ZIP：不需要口令，直接解包、校验、生成计划，然后等用户确认
+      const history = ports.history
+      if (history === null) {
+        reportFailure('import-failed', 'import', 'history 用例没装配')
+        return
+      }
+      setBusyText(COPY.busyChecking)
+      void (async () => {
+        try {
+          const entries = await unzipArchive(bytes)
+          const inspection = history.inspect(entries)
+          const existing = { sessionIds: sessionIdsOf(await ports.listSessions()), attachments: [] }
+          const plan = history.plan(inspection, existing, { strategy: 'merge' })
+          setPreviewDetail(
+            `ZIP 导入预览：${String(inspection.stats.sessions)} 个会话 / ${String(inspection.stats.messages)} 条消息 / ` +
+              `${String(inspection.stats.attachments)} 个附件（原件 ${String(inspection.stats.originals)} 个，缺原件 ${String(inspection.stats.missingOriginals)} 个）；策略 merge`,
+          )
+          setPending({ kind: 'zip', inspection, plan })
+        } catch (error) {
+          reportFailure(importFailureCodeOf(error), 'import', error)
+        } finally {
+          setBusyText(null)
+        }
+      })()
+    },
+    [ports, reportFailure],
+  )
 
   const onImport = useCallback(() => {
     setNotice(null)
     setReceipt(null)
-    if (!wired || ports.value === null) {
-      setNotice({
-        tone: 'error',
-        text: '加密归档导入没有接线，本版不会跑一次注定失败的校验。',
-        hint: ports.wiring.missing.join('；'),
-      })
+    setRawError(null)
+    if (!importWired) {
+      reportFailure('import-failed', 'import', ports.wiring.missing.join('；'))
       return
     }
     if (options.readOnly) {
-      setNotice({ tone: 'error', text: '只读安全模式下不能导入：导入会覆盖现场。', hint: '先退出安全模式（重启应用、修好存储问题）再试；本机数据没有被改动。' })
+      reportFailure('read-only', 'import', '只读安全模式下不能导入')
       return
     }
-    setBusyText('正在打开文件选择器…')
+    setBusyText(COPY.busyReading)
     void (async () => {
       try {
         const result = await DocumentPicker.getDocumentAsync({
-          // 不按扩展名过滤：用户可能把 .jlpk 改名，容器校验会给出「不是本 App 的加密归档」
+          // 不按扩展名过滤，也不看扩展名：识别只看文件头（改名后缀照样认得出来）
           type: '*/*',
           copyToCacheDirectory: true,
           multiple: false,
@@ -335,19 +434,57 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
           return
         }
         const bytes = await readUriBytes(asset.uri)
-        setPicked({ name: asset.name, bytes })
-        setPrompt({ purpose: 'import', value: '', fileName: asset.name, error: null })
+        setBusyText(null)
+        importBytes(asset.name, bytes)
       } catch (error) {
-        setNotice({
-          tone: 'error',
-          text: `读取文件失败：${error instanceof Error ? error.message : String(error)}`,
-          hint: '文件可能不在本地了（或被系统清理），重新选一次。本机数据没有被改动。',
-        })
+        console.warn(`[protection] 读取文件失败：${rawReasonOf(error)}`)
+        setRawError(`read-file | ${rawReasonOf(error)}`)
+        setNotice({ tone: 'error', text: COPY.readFileFailed, hint: null })
       } finally {
         setBusyText(null)
       }
     })()
-  }, [wired, ports, options.readOnly])
+  }, [importWired, ports, options.readOnly, importBytes, reportFailure])
+
+  const onImportFromLink = useCallback(
+    (url: string) => {
+      setNotice(null)
+      setRawError(null)
+      if (!importWired || busyText !== null) {
+        return
+      }
+      if (options.readOnly) {
+        reportFailure('read-only', 'import', '只读安全模式下不能导入')
+        return
+      }
+      const trimmed = url.trim()
+      if (!/^https?:\/\//i.test(trimmed)) {
+        setNotice({ tone: 'error', text: COPY.linkInvalid, hint: null })
+        return
+      }
+      setBusyText(COPY.busyDownloading)
+      void (async () => {
+        try {
+          const response = await fetch(trimmed)
+          if (!response.ok) {
+            setRawError(`download | HTTP ${String(response.status)}`)
+            setNotice({ tone: 'error', text: COPY.linkDownloadFailed, hint: null })
+            return
+          }
+          const bytes = new Uint8Array(await response.arrayBuffer())
+          setBusyText(null)
+          importBytes('链接下载', bytes)
+        } catch (error) {
+          console.warn(`[protection] 下载失败：${rawReasonOf(error)}`)
+          setRawError(`download | ${rawReasonOf(error)}`)
+          setNotice({ tone: 'error', text: COPY.linkDownloadFailed, hint: null })
+        } finally {
+          setBusyText(null)
+        }
+      })()
+    },
+    [importWired, busyText, options.readOnly, importBytes, reportFailure],
+  )
 
   const onChangePassphrase = useCallback((text: string) => {
     setPrompt((current) => (current === null ? null : { ...current, value: text, error: null }))
@@ -359,34 +496,27 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
     }
     const active = ports.value
     const passphrase = prompt.value
-    if (passphrase.trim() === '') {
-      setPrompt({ ...prompt, error: '口令不能为空' })
-      return
-    }
     setNotice(null)
     setReceipt(null)
 
     if (prompt.purpose === 'export') {
-      setBusyText('正在打包并加密…（PBKDF2 派生需要一点时间）')
+      if (passphrase.length < EXPORT_PASSPHRASE_MIN_LENGTH) {
+        setPrompt({ ...prompt, error: COPY.exportPassphraseTooShort })
+        return
+      }
+      setBusyText(COPY.busyExporting)
       void exportPortableArchive({ ports: active, passphrase })
         .then((result) => {
           if (!result.ok) {
-            fail(result.failure)
+            reportPortableFailure(result.failure, 'export')
             return
           }
+          setRawError(null)
           setReceipt(formatExportReceipt(result.receipt))
-          setNotice({
-            tone: 'ok',
-            text: `已交给系统分享面板：${result.receipt.fileName}`,
-            hint: '是否保存成功、保存在哪里由系统面板与你决定；本机没有上传任何内容。',
-          })
+          setNotice({ tone: 'ok', text: COPY.exportDone, hint: null })
         })
         .catch((error: unknown) => {
-          setNotice({
-            tone: 'error',
-            text: `导出失败：${error instanceof Error ? error.message : String(error)}`,
-            hint: '本机数据没有被改动；可以再试一次。',
-          })
+          reportFailure('export-failed', 'export', error)
         })
         .finally(() => {
           setBusyText(null)
@@ -395,11 +525,15 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
       return
     }
 
-    if (picked === null) {
-      setPrompt({ ...prompt, error: '还没有选中文件' })
+    if (passphrase.trim() === '') {
+      setPrompt({ ...prompt, error: COPY.importPassphraseRequired })
       return
     }
-    setBusyText('正在校验容器、解密并核对摘要…（PBKDF2 派生需要一点时间）')
+    if (picked === null) {
+      setPrompt(null)
+      return
+    }
+    setBusyText(COPY.busyChecking)
     void preparePortableImport({
       ports: active,
       bytes: picked.bytes,
@@ -409,58 +543,94 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
     })
       .then((result) => {
         if (!result.ok) {
-          fail(result.failure)
+          if (result.failure.code === 'passphrase-or-tamper') {
+            // 口令错：留在口令框里重试（不丢掉已选的文件），原始原因进诊断区
+            setRawError(`${result.failure.code} | ${result.failure.title}`)
+            setPrompt({ ...prompt, error: IMPORT_MESSAGES.wrongPassphrase })
+            return
+          }
+          reportPortableFailure(result.failure, 'import')
           resetFlow()
           return
         }
-        setPrepared(result.prepared)
+        const warnings = result.prepared.preview.warnings.map((warning) => `${warning.code}: ${warning.name}`)
+        setPreviewDetail([formatImportPreview(result.prepared.preview), ...warnings].join('\n'))
+        setPending({ kind: 'backup', prepared: result.prepared })
         setPrompt(null)
       })
       .catch((error: unknown) => {
-        setNotice({
-          tone: 'error',
-          text: `校验失败：${error instanceof Error ? error.message : String(error)}`,
-          hint: '本机数据没有被改动。',
-        })
+        reportFailure(importFailureCodeOf(error), 'import', error)
         resetFlow()
       })
       .finally(() => {
         setBusyText(null)
       })
-  }, [prompt, ports, busyText, picked, options.readOnly, fail, resetFlow])
+  }, [prompt, ports, busyText, picked, options.readOnly, reportFailure, reportPortableFailure, resetFlow])
 
   const onConfirmImport = useCallback(() => {
-    if (prepared === null || ports.value === null || busyText !== null) {
+    if (pending === null || busyText !== null) {
       return
     }
-    setBusyText('正在写入本机（事务提交，失败会整体回滚）…')
-    void commitPortableImport({
-      ports: ports.value,
-      prepared,
-      // 唯一执行点：点过「确认导入」才构造这个凭据；没确认就没有它
-      confirm: { confirmed: true },
-    })
-      .then((result) => {
-        if (!result.ok) {
-          fail(result.failure)
-          return
-        }
-        setNotice({ tone: 'ok', text: formatImportReceipt(result), hint: null })
-        setReceipt(null)
-        options.onImported()
+    setBusyText(COPY.busyImporting)
+
+    const done = (added: number, merged: number): void => {
+      setRawError(null)
+      setNotice({ tone: 'ok', text: COPY.importDone(added, merged), hint: null })
+      setReceipt(null)
+      options.onImported()
+    }
+
+    if (pending.kind === 'backup') {
+      if (ports.value === null) {
+        setBusyText(null)
+        return
+      }
+      void commitPortableImport({
+        ports: ports.value,
+        prepared: pending.prepared,
+        // 唯一执行点：点过「确认导入」才构造这个凭据；没确认就没有它
+        confirm: { confirmed: true },
+      })
+        .then((result) => {
+          if (!result.ok) {
+            reportPortableFailure(result.failure, 'import')
+            return
+          }
+          done(result.added, result.merged)
+        })
+        .catch((error: unknown) => {
+          reportFailure('commit-failed', 'import', error)
+        })
+        .finally(() => {
+          setBusyText(null)
+          resetFlow()
+        })
+      return
+    }
+
+    const history = ports.history
+    if (history === null) {
+      setBusyText(null)
+      return
+    }
+    const { plan, inspection } = pending
+    void history
+      .commit({ plan, document: inspection.document, originals: inspection.originals })
+      .then(() => {
+        done(
+          plan.sessions.filter((session) => session.action === 'insert').length,
+          plan.sessions.filter((session) => session.action === 'merge').length,
+        )
       })
       .catch((error: unknown) => {
-        setNotice({
-          tone: 'error',
-          text: `导入失败：${error instanceof Error ? error.message : String(error)}`,
-          hint: '事务已回滚，本机数据没有被改动。',
-        })
+        // 提交是单个事务：抛错 = 已整体回滚
+        reportFailure('commit-failed', 'import', error)
       })
       .finally(() => {
         setBusyText(null)
         resetFlow()
       })
-  }, [prepared, ports, busyText, options, fail, resetFlow])
+  }, [pending, busyText, ports, options, reportFailure, reportPortableFailure, resetFlow])
 
   const onCancel = useCallback(() => {
     resetFlow()
@@ -469,29 +639,32 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
 
   const dismissNotice = useCallback(() => setNotice(null), [])
 
-  const previewText = prepared === null ? null : formatImportPreview(prepared.preview)
-  const previewWarnings =
-    prepared === null
-      ? []
-      : prepared.preview.warnings.map((warning) =>
-          warning.code === 'original-missing'
-            ? `附件「${warning.name}」没有带原件：导入后只写元数据（不伪造字节）`
-            : `附件「${warning.name}」没有记录摘要：导入后无法校验（不现编摘要）`,
-        )
+  const confirm: ImportConfirmView | null =
+    pending === null
+      ? null
+      : pending.kind === 'backup'
+        ? {
+            conversations: pending.prepared.preview.stats.sessions,
+            attachments: pending.prepared.preview.stats.attachments,
+          }
+        : { conversations: pending.inspection.stats.sessions, attachments: pending.inspection.stats.attachments }
 
   return {
     state: {
       wired,
+      importWired,
       missing: ports.wiring.missing,
       busyText,
       prompt,
-      previewText,
-      previewWarnings,
-      receipt,
+      confirm,
       notice,
+      rawError,
+      receipt,
+      previewDetail,
     },
     onExport,
     onImport,
+    onImportFromLink,
     onChangePassphrase,
     onSubmitPassphrase,
     onConfirmImport,

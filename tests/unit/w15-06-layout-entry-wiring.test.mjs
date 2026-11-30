@@ -152,12 +152,16 @@ test('1. app/_layout.tsx 接入 runStartupSequence / mayRenderMainUi 与 ChatScr
   assert.match(source, /<ChatScreenPortsProvider\s+ports=\{chatPorts\}>/, 'ready 分支必须用 ChatScreenPortsProvider 注入 chatPorts')
   assert.match(source, /<ChatScreenPortsProvider\s+ports=\{null\}>/, '只读安全模式分支必须显式向 ChatScreenPortsProvider 传 null')
 
-  // 版本过新拦截页必须展示 foundVersion / supportedVersion 与「数据比应用新，请升级 App，数据没有丢失」
+  // 版本过新拦截页必须展示 foundVersion / supportedVersion 与「请先升级应用再打开。记录没有丢失。」
+  // （默认可见文案改成人话，来自 rescueCopy.ts；版本号进折叠区「查看技术与诊断信息」）
   assert.match(source, /bootState\.kind === 'version-too-new'/, '必须单列 version-too-new 分支')
   assert.match(source, /VersionTooNewScreen/, '必须渲染 VersionTooNewScreen 拦截页')
   assert.match(source, /foundVersion/, '必须展示 foundVersion')
   assert.match(source, /supportedVersion/, '必须展示 supportedVersion')
-  assert.ok(source.includes('数据比应用新，请升级 App，数据没有丢失'), '必须包含不丢数据升级提示文案')
+  assert.ok(source.includes('RESCUE_COPY.versionTooNew.body'), '拦截页必须渲染不丢数据的升级提示文案')
+  const copySource = readFileSync(path.join(REPO, 'apps/mobile/src/presentation/rescue/rescueCopy.ts'), 'utf8')
+  assert.ok(copySource.includes('请先升级应用再打开。记录没有丢失。'), '升级提示必须同时说明「记录没有丢失」')
+  assert.ok(!source.includes('数据比应用新，请升级 App'), '旧文案不得残留（含注释，避免断言被注释蒙混）')
 
   // 负向对照：一段没有挂载 ChatScreenPortsProvider 的旧版 _layout，上述断言必须能抓出缺失
   const legacySource = source.replace(/<ChatScreenPortsProvider[^>]*>/g, '<View>')

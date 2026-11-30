@@ -11,12 +11,28 @@
  * 本文件纯函数：时间与字节数都由调用方给，不读 Date、不读 navigator.storage。
  */
 import { formatBytes } from '../../../../../src/features/data-protection/writeSpaceJudge.js'
+import type { UserMessage } from './userMessages.js'
+import { COPY, formatFriendlyTime, joinUserMessage, toUserMessage } from './userMessages.js'
 
-/** 加密开关的三态：`unknown` 是正确答案的一半（读不到密钥槽状态时不许写成「未开启」）。 */
-export type EncryptionState = 'on' | 'off' | 'unknown'
+/**
+ * 加密开关的四态：
+ *   · `on`      密钥槽里有合法记录；
+ *   · `absent`  密钥槽**真的是空的**（尚未建立）—— 明确状态，不是「未知」；
+ *   · `off`     确认没有加密；
+ *   · `unknown` 只留给「真的读失败」（读不到密钥槽状态时不许写成「未开启」）。
+ */
+export type EncryptionState = 'on' | 'off' | 'absent' | 'unknown'
 
 export interface ProtectionCardFacts {
   readonly encryption: EncryptionState
+  /**
+   * 加密这一行的**具体原因**（已建立/未建立/读失败分别是什么，含端口与错误）。
+   *
+   * 为什么必须有它：`unknown` 只说明「没读到」，用户与排查者都需要知道**卡在哪一步**
+   * ——「未知（读不到密钥槽状态）」这句笼统的话曾原样出现在设备上，等于把问题丢给用户。
+   * 有内容就渲染成该行的弱化小字；null 表示调用方没有补充说明（不编）。
+   */
+  readonly encryptionDetail?: string | null
   /** 最近一次**校验通过**的备份时刻；没有备份过为 null */
   readonly lastBackupAtMs: number | null
   /** 最新一代的代数；没有恢复点为 null */
@@ -90,7 +106,9 @@ export const buildProtectionStatusCard = (facts: ProtectionCardFacts): Protectio
       ? 'protection.card.encryption.on'
       : facts.encryption === 'off'
         ? 'protection.card.encryption.off'
-        : 'protection.card.encryption.unknown'
+        : facts.encryption === 'absent'
+          ? 'protection.card.encryption.absent'
+          : 'protection.card.encryption.unknown'
 
   const hasGeneration = typeof facts.generation === 'number' && Number.isFinite(facts.generation)
   const freeKnown = typeof facts.freeBytes === 'number' && Number.isFinite(facts.freeBytes) && facts.freeBytes >= 0
@@ -104,8 +122,14 @@ export const buildProtectionStatusCard = (facts: ProtectionCardFacts): Protectio
       labelKey: 'protection.card.encryption',
       valueKey: encryptionKey,
       valueText: null,
-      detailText: null,
-      tone: facts.encryption === 'on' ? 'ok' : facts.encryption === 'off' ? 'warning' : 'warning',
+      // 具体原因（哪个端口/哪一步/什么错误）就写在这一行下面：只给一句「未知」等于没回答。
+      detailText: facts.encryptionDetail ?? null,
+      tone:
+        facts.encryption === 'on'
+          ? 'ok'
+          : facts.encryption === 'off' || facts.encryption === 'absent'
+            ? 'warning'
+            : 'danger',
     },
     {
       // 「上次备份」的值必须是**时间**：值列只给时间戳（屏幕侧按设备时区格式化），
@@ -163,4 +187,44 @@ export const buildProtectionStatusCard = (facts: ProtectionCardFacts): Protectio
     freeSpaceKey: freeKnown ? 'protection.card.freeSpace.value' : 'protection.card.freeSpace.unknown',
     freeSpaceUnknown: !freeKnown,
   }
+}
+
+// ───────────────────────────────────────────────────────── 面向普通用户的「本机自动保护」卡（规格 §2 卡片一）
+
+export type UserCardState = 'ok' | 'none' | 'busy' | 'error'
+
+export interface UserProtectionCard {
+  readonly state: UserCardState
+  readonly title: string
+  readonly subtitle: string
+  readonly tone: ProtectionCardTone | 'secondary'
+}
+
+export interface UserProtectionCardInput {
+  /** 正在备份（点「立即备份」到落定之间） */
+  readonly busy: boolean
+  /** 最近一次校验通过的备份时刻；没有为 null */
+  readonly lastBackupAtMs: number | null
+  readonly nowMs: number
+  /** 最近一次备份失败的人话结论（成功后调用方清为 null）；有值 = 异常态 */
+  readonly failure: UserMessage | null
+  /** 密钥槽读不出来（备份会被拒绝，不降级明文）：也算异常态 */
+  readonly encryptionUnreadable: boolean
+}
+
+/** 四态：备份中 > 异常 > 正常 > 未备份。副标题的时间一律是人话（今天 14:30 / 昨天 09:12 / 12月3日）。 */
+export const buildUserProtectionCard = (input: UserProtectionCardInput): UserProtectionCard => {
+  if (input.busy) {
+    return { state: 'busy', title: COPY.backingUpTitle, subtitle: COPY.backingUpSubtitle, tone: 'secondary' }
+  }
+  const failure =
+    input.failure ?? (input.encryptionUnreadable ? toUserMessage({ code: 'crypto-unavailable' }, 'backup') : null)
+  if (failure !== null) {
+    return { state: 'error', title: COPY.errorTitle, subtitle: joinUserMessage(failure), tone: 'danger' }
+  }
+  const when = formatFriendlyTime(input.lastBackupAtMs, input.nowMs)
+  if (input.lastBackupAtMs !== null && when !== '') {
+    return { state: 'ok', title: COPY.protectedTitle, subtitle: COPY.protectedSubtitle(when), tone: 'ok' }
+  }
+  return { state: 'none', title: COPY.noBackupTitle, subtitle: COPY.noBackupSubtitle, tone: 'warning' }
 }

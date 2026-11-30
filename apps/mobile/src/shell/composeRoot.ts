@@ -187,6 +187,14 @@ export type MobilePorts = {
    * 空串表示这条文本没有可用文字（例如只发了附件），调用方保持「新对话」不动。
    */
   readonly generateSessionTitle?: (text: string) => Promise<string>
+  /**
+   * 「存储空间」卡片数据口（形状 = presentation/data-protection/storageSummaryPort.ts 的 `StorageSummaryPort`）：
+   * 读占用与去重节省；只清缓存/临时文件/超保留旧备份。读不到会抛错（不返回 0）。
+   */
+  readonly storageSummary?: {
+    readSummary(): Promise<{ readonly usedBytes: number; readonly dedupeSavedBytes: number }>
+    clearTempCache(): Promise<{ readonly freedBytes: number }>
+  }
 }
 
 export type RootEnvironment = {

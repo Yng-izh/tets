@@ -49,24 +49,48 @@ export type FirstRunOption = {
 }
 
 /**
- * 两个选项的文案口径：**说清后果，不许含糊**。
- * 「全新开始」是唯一会建空库的动作，所以它必须自带「确认设备上确实没有旧数据」这句话；
- * 「从旧版本导入」不建库，只是把用户引到加密归档的导入入口。
+ * 两个选项的面向用户文案（页面上直接显示，规格 `docs/product/FILE-STORAGE-UX-SPEC.md` §1）。
+ * 底层语义不变：「直接开始使用」是唯一会建空库的动作，必须经过二次确认（见 {@link FIRST_RUN_CONFIRM_COPY}）；
+ * 「导入旧版聊天记录」不建库，只是把用户引到导入入口。
  */
 export const FIRST_RUN_OPTIONS: readonly FirstRunOption[] = Object.freeze([
   {
     id: 'start-fresh',
-    label: '全新开始',
-    detail:
-      '请先确认这台设备上确实没有旧版本的数据（旧版本的聊天记录不在这台机器上，或已经不需要）。' +
-      '确认之后才会创建新库；卸载重装不会帮你挽回任何旧数据。',
+    label: '直接开始使用',
+    detail: '如果是第一次使用，直接开始即可。',
   },
   {
     id: 'import-from-old-version',
-    label: '从旧版本导入',
-    detail: '不创建任何新库。先去「数据保护 → 导入加密归档」把旧版本的备份导进来，导完再回到这里继续启动。',
+    label: '导入旧版聊天记录',
+    detail: '如果你之前用过旧版本，建议先导入旧版的备份。',
   },
 ])
+
+/** 首启页的固定文案（规格 §1）。页面只读这里，测试逐字钉住。 */
+export const FIRST_RUN_COPY = Object.freeze({
+  title: '欢迎使用鲸落',
+  intro: '如果你之前用过旧版本，建议先导入旧版的备份；如果是第一次使用，直接开始即可。',
+})
+
+/** 点「直接开始使用」后的二次确认（规格 §1）：确认前不写标记、不建库。 */
+export const FIRST_RUN_CONFIRM_COPY = Object.freeze({
+  title: '确认这台手机上没有旧版聊天记录吗？',
+  message: '确认后将开始全新使用，旧记录无法自动找回。',
+  confirmLabel: '确认开始',
+  cancelLabel: '再想想',
+})
+
+/** 导入旧版聊天记录页的固定文案。 */
+export const FIRST_RUN_IMPORT_COPY = Object.freeze({
+  title: '导入旧版聊天记录',
+  body: '请先在「聊天记录与备份」里导入旧版的备份文件，导入完成后回到这里继续。',
+  openLabel: '打开聊天记录与备份',
+  retryLabel: '我已导入，继续',
+})
+
+/** 探测结论不可信而被拒绝时给用户看的话（不含技术字样；仍然不许建库）。 */
+export const FIRST_RUN_UNSURE_MESSAGE =
+  '暂时无法确认这台手机上有没有旧记录，旧数据可能还在。请先导入旧版备份，或重启应用后再试。'
 
 /** 「从旧版本导入」的落点（数据保护屏的导入入口）。 */
 export const FIRST_RUN_IMPORT_ENTRY = '/data-protection' as const
@@ -295,10 +319,7 @@ export const decideFirstRunBoot = (input: {
     return {
       kind: 'refused',
       code: `legacy-store-${preflight.status}`,
-      reason:
-        `旧库状态是 ${preflight.status}` +
-        `${preflight.reason === null ? '' : `（${preflight.reason}）`}：` +
-        '探测跑了但结论不可信，旧数据可能还在 —— 用户的选择也不能据此建空库',
+      reason: FIRST_RUN_UNSURE_MESSAGE,
     }
   }
   // 到这里只剩 EXPLICIT_CHOICE_OVERRIDABLE：自动判定不可用，只有用户的显式选择能接管。

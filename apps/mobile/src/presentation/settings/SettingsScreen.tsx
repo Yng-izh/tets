@@ -9,7 +9,7 @@
  *   · 组标题 12/16/500、字距 0.24、色 `tokens.color.groupTitle`、`margin: 0 0 7px 4px`、组间距 22。
  *
  * 主页 = 5 组（账户 / 应用 / 数据 / 公告 / 关于）+ 7 个一级行，行高 56：
- *   账户与消费 ›｜外观（当前值）›｜通用 · 语音｜数据管理｜公告栏（● 未读数）｜开发团队社媒（值 + 卡内第二行灰字）。
+ *   账户与消费 ›｜外观（当前值）›｜通用 · 语音｜聊天记录与备份｜公告栏（● 未读数）｜开发团队社媒（值 + 卡内第二行灰字）。
  * 子页 = 外壳 + 各自的内容块，路由见 `apps/mobile/app/(main)/settings/*.tsx`。
  *
  * 数据与事件一律来自 `SettingsPanelsView` 与调用方回调（`settings.tsx` 装配）：
@@ -19,7 +19,7 @@ import { useRouter } from 'expo-router'
 import { presentation } from '@jingluo/design-tokens/presentation'
 import type { ReactNode } from 'react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Alert, Pressable, Share, StyleSheet, Text as RNText, TextInput, View } from 'react-native'
+import { Alert, Pressable, Share, StyleSheet, Text as RNText, View } from 'react-native'
 
 import type { TextTone, Tokens } from '@jingluo/ui-native'
 import {
@@ -54,7 +54,6 @@ import { SETTINGS_CONTENT_PADDING_H, SettingsDialogShell } from '@jingluo/ui-nat
 import { useShellRuntime } from '../../shell/providers.js'
 
 import { useAccountEntry } from './useAccountEntry.js'
-import { useDataManagement } from './useDataManagement.js'
 import { FeedbackSheet } from './FeedbackSheet.js'
 import { readFeedbackPorts } from './feedbackRuntime.js'
 import type { DangerousActionId } from './dangerousAction.js'
@@ -652,6 +651,14 @@ export function SettingsHomePage(props: SettingsScreenProps): ReactNode {
   const themeRow = view.preferenceRows.find((row) => row.id === 'theme') ?? null
   const announcements = useAnnouncements()
   const openSettingsPage = useOpenSettingsPage()
+  const router = useRouter()
+  const nav = useSettingsNav()
+  const runRouteAction = useRouteAction()
+  /** 「聊天记录与备份」= `/data-protection` 页（唯一的数据入口；深链仍可直达同一页） */
+  const openBackupPage = () => {
+    if (nav) nav.openRoute('/data-protection')
+    else runRouteAction(() => router.push('/data-protection'))
+  }
 
   return (
     <>
@@ -721,11 +728,9 @@ export function SettingsHomePage(props: SettingsScreenProps): ReactNode {
         <SettingsRow
           testID={testId('settings', 'homeData')}
           icon={renderRowIcon(IconDataOutline16, tokens)}
-          label="数据管理"
+          label="聊天记录与备份"
           chevron
-          onPress={() => {
-            openSettingsPage('data')
-          }}
+          onPress={openBackupPage}
         />
       </SettingsGroup>
 
@@ -751,8 +756,18 @@ export function SettingsHomePage(props: SettingsScreenProps): ReactNode {
 
       <SettingsGroup title="关于" last>
         <SettingsRow
+          testID={testId('settings', 'homeFeedback')}
+          icon={renderRowIcon(IconSettingsOutline16, tokens)}
+          label="反馈与日志"
+          chevron
+          onPress={() => {
+            openSettingsPage('data')
+          }}
+        />
+        <SettingsRow
           testID={testId('settings', 'homeSocial')}
           icon={renderRowIcon(IconSocialOutline16, tokens)}
+          dividerBefore
           label="开发团队社媒"
           valueNode={
             <View style={styles.socialSlot}>
@@ -828,7 +843,7 @@ export function SettingsAccountPage(props: SettingsScreenProps): ReactNode {
    * 旧版这一页只有一张卡、三行：模型来源 / 我的钱包 / 账号。
    * 以前这里还塞了「模型与 API Key」「额度与卡密」两整段 —— 旧版没有，那两段的内容各有归属：
    *   · 卡密兑换 / 流水 / 订单 → 「我的钱包」页（`/wallet`，WalletScreen 已有这些 Tab）；
-   *   · 重置 API Key（危险动作）→ 「数据管理」页的危险区（旧版所有「清除类」动作都在那里）。
+   *   · 重置 API Key（危险动作）→ 经 `onArmDangerous` 触发的确认弹窗（`DangerConfirmDialog`）。
    * 已登录点「账号」进账户详情页（`/settings/profile`），退出登录也在那一页，不再堆在这里。
    */
   return (
@@ -1214,9 +1229,9 @@ export function SettingsVoicePage(_props: SettingsScreenProps): ReactNode {
   )
 }
 
-/* ── 子页：数据管理 ───────────────────────────────────────────────────────── */
+/* ── 子页：反馈与日志（+ 存储状态；导入 / 导出已并入「聊天记录与备份」）────────────────────────────────────────────────────────── */
 
-/** 数据管理里那几颗「导入 / 导出 / 反馈」按钮的统一说明：能力没接，按钮置灰但说清原因 */
+/** 反馈按钮的统一说明：能力没接，按钮置灰但说清原因 */
 const DATA_ACTION_HINT = '本版未接入该通道，暂不可用'
 
 export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
@@ -1224,13 +1239,6 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
   const { view, t } = props
   const blockOf = (id: SettingsBlockId): SettingsPanelBlock | null => view.blocks.find((block) => block.id === id) ?? null
   const feedback = blockOf('feedback')
-  /**
-   * 导入 / 导出这四颗按钮以前是硬编码 `disabled` —— 能力早就装好了（`features.history`），
-   * 只是没人接线，所以整块「点不动」。现在经 `useDataManagement` 走真实链路：
-   * 选文件 → 解压 → inspect → plan → commit（写入带 data-protection 保护点）。
-   */
-  const data = useDataManagement()
-  const [linkText, setLinkText] = useState('')
   /**
    * 反馈：`features.feedback.preview/submit` 已在容器里装配（assembleFeatures），
    * 之前只是没人接。`integrity` 为 true 时同一个弹层直接展开「日志完整性自检」。
@@ -1241,32 +1249,6 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
 
   return (
     <>
-      {data.status === null ? null : (
-        <View
-          testID={testId('settings', 'dataActionStatus')}
-          style={[
-            styles.dataStatus,
-            {
-              backgroundColor:
-                data.status.tone === 'ok'
-                  ? tokens.color.selectorFill
-                  : data.status.tone === 'busy'
-                    ? tokens.color.selectorFill
-                    : tokens.color.dangerBg,
-            },
-          ]}
-        >
-          <RNText
-            selectable
-            style={[
-              styles.note,
-              { color: data.status.tone === 'error' ? tokens.color.danger : tokens.color.text },
-            ]}
-          >
-            {data.status.text}
-          </RNText>
-        </View>
-      )}
       {/* 存储被阻止 / 版本过新：标题 + 说明 + 「数据没有丢失」。诊断信息，放在数据页最上面 */}
       {view.storage.block === null ? null : (
         <SettingsGroup>
@@ -1285,101 +1267,6 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
       )}
 
       <SettingsGroup>
-        {/* 导入历史会话 */}
-        <View style={styles.block}>
-          <RNText style={[styles.blockTitle, { color: tokens.color.text }]}>导入历史会话</RNText>
-          <RNText selectable style={[styles.note, { color: tokens.color.textMuted }]}>
-            导入历史会话时会先选择导入方式（合并 / 跳过已存在 / 整包覆盖），支持 DeepSeek 导出的 ZIP 文件。
-          </RNText>
-          <View style={styles.actionsRow}>
-            <Button
-              testID={testId('settings', 'importZipButton')}
-              label={data.busy ? '处理中…' : '上传'}
-              variant="secondary"
-              size="l"
-              disabled={!data.ready || data.busy}
-              accessibilityHint={data.ready ? undefined : DATA_ACTION_HINT}
-              onPress={data.importFromFile}
-            />
-          </View>
-        </View>
-
-        <CardDivider inset={0} />
-
-        {/* 从链接导入 */}
-        <View style={styles.block}>
-          <RNText style={[styles.blockTitle, { color: tokens.color.text }]}>从链接导入</RNText>
-          <RNText selectable style={[styles.note, { color: tokens.color.textMuted }]}>
-            粘贴 DeepSeek 导出的 ZIP 下载链接，由 App 直接下载后导入（仅 Android App 支持）。
-          </RNText>
-          <TextInput
-            testID={testId('settings', 'importLinkInput')}
-            value={linkText}
-            onChangeText={setLinkText}
-            placeholder="https://…/history.zip"
-            placeholderTextColor={tokens.color.labelCaption}
-            autoCapitalize="none"
-            autoCorrect={false}
-            keyboardType="url"
-            style={[styles.linkInput, { color: tokens.color.text, borderColor: tokens.color.border }]}
-          />
-          <View style={styles.actionsRow}>
-            <Button
-              testID={testId('settings', 'importLinkButton')}
-              label={data.busy ? '处理中…' : '导入'}
-              variant="secondary"
-              size="l"
-              disabled={!data.ready || data.busy || linkText.trim().length === 0}
-              accessibilityHint={data.ready ? undefined : DATA_ACTION_HINT}
-              onPress={() => data.importFromLink(linkText)}
-            />
-          </View>
-        </View>
-
-        <CardDivider inset={0} />
-
-        {/* 导入分享会话 */}
-        <View style={styles.block}>
-          <RNText style={[styles.blockTitle, { color: tokens.color.text }]}>导入分享会话</RNText>
-          <RNText selectable style={[styles.note, { color: tokens.color.textMuted }]}>
-            粘贴 DeepSeek 官方分享链接，导入后可在本机继续编辑
-          </RNText>
-          <View style={styles.actionsRow}>
-            <Button
-              testID={testId('settings', 'importShareButton')}
-              label="导入"
-              variant="secondary"
-              size="l"
-              disabled
-              accessibilityHint="本版未内置 DeepSeek 分享链接解析，暂不可用；可改用上面的「上传」或「从链接导入」"
-              onPress={() => undefined}
-            />
-          </View>
-        </View>
-
-        <CardDivider inset={0} />
-
-        {/* 导出所有历史对话 */}
-        <View style={styles.block}>
-          <RNText style={[styles.blockTitle, { color: tokens.color.text }]}>导出所有历史对话</RNText>
-          <RNText selectable style={[styles.note, { color: tokens.color.textMuted }]}>
-            当前没有可导出的对话
-          </RNText>
-          <View style={styles.actionsRow}>
-            <Button
-              testID={testId('settings', 'exportAllButton')}
-              label={data.busy ? '打包中…' : '下载'}
-              variant="secondary"
-              size="l"
-              disabled={!data.ready || data.busy}
-              accessibilityHint={data.ready ? undefined : DATA_ACTION_HINT}
-              onPress={data.exportAll}
-            />
-          </View>
-        </View>
-
-        <CardDivider inset={0} />
-
         {/* 反馈与日志 */}
         <View style={styles.block}>
           <RNText style={[styles.blockTitle, { color: tokens.color.text }]}>反馈与日志</RNText>
@@ -1415,19 +1302,6 @@ export function SettingsDataPage(props: SettingsScreenProps): ReactNode {
               onPress={() => setFeedbackOpen({ open: true, integrity: true })}
             />
           </View>
-        </View>
-      </SettingsGroup>
-
-      {/* 数据保护（本地恢复点）*/}
-      <SettingsGroup title={t('settings.block.dataProtection.label')} testID={itemTestId('settings', 'block', 'dataProtection')}>
-        <View style={styles.cellActionsBlock}>
-          <Button
-            testID={itemTestId('settings', 'open', 'dataProtection')}
-            label={t('settings.action.openProtection')}
-            variant="secondary"
-            size="m"
-            onPress={props.onOpenDataProtection}
-          />
         </View>
       </SettingsGroup>
 

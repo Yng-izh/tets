@@ -38,6 +38,7 @@ import type { RootContainer } from '../../src/shell/composeRoot.js'
 import { SHELL_DEVICE_SCOPE_ID } from '../../src/shell/deletionTombstoneWiring.js'
 import { useShellRuntime } from '../../src/shell/providers.js'
 import { useScreenInsets } from '../../src/shell/screenInsets.js'
+import { withDeleteSessionBackupNote } from '../../src/presentation/chat/deleteSessionCopy.js'
 
 /**
  * 分组标签走**主词典**：key 名与旧版逐字一致（`sessionHistoryTimelineLabelToday` / `Yesterday` /
@@ -262,7 +263,7 @@ export default function SessionsScreen(): ReactNode {
   const confirmDeleteSession = (session: SessionSummary): void => {
     Alert.alert(
       translateUntrusted('deleteSessionModalContentTitle'),
-      translateUntrusted('deleteSessionWithFilesDescription'),
+      withDeleteSessionBackupNote(translateUntrusted('deleteSessionWithFilesDescription')),
       [
         { text: translateUntrusted('cancel'), style: 'cancel' },
         {

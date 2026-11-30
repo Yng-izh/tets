@@ -107,6 +107,8 @@ import { createMobileModelsDeps } from './modelsDeps.js'
 import { createMobilePurchasesDeps } from './purchasesDeps.js'
 import { createMobileSessionStore } from './sessionStore.js'
 import { createMobileSettingsDeps, createSqlSettingsStore } from './settingsDeps.js'
+import { createMobileStorageSummaryDeps } from './storageSummaryDeps.js'
+import type { StorageSummaryPort } from '../../presentation/data-protection/storageSummaryPort.js'
 import { createMemoryStorage, createWriteThroughStorage, type StorageLike } from './storage.js'
 import { GATE_BOOK_STORAGE_KEY } from '../../../../../src/features/announcements/index.js'
 import { createReleaseManifestPort } from './updates.js'
@@ -1105,6 +1107,8 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
   }>
   /** 托管 Key 读口（内置 / 自有来源只认账号的托管 Key） */
   readonly readModelApiKey: () => Promise<string | null>
+  /** 「存储空间」卡片数据口（页面取用：`container.ports.storageSummary`）。 */
+  readonly storageSummary: StorageSummaryPort
   /**
    * 启动闸门（P0-05 复审第 2 条）：**在开放任何业务写入之前**结清上次停在 `applying` 的导入事务。
    * 结清失败就抛错 —— 调用方必须因此拒绝进入正常模式（不静默继续）。
@@ -1743,6 +1747,20 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     },
   }
 
+  // 「存储空间」卡片：读占用 / 去重节省 / 安全清理临时缓存。缺 driver/store/files 时槽位自己报 capability-blocked。
+  const storageSummary = createMobileStorageSummaryDeps({
+    driver,
+    sessionStore,
+    files: input.files,
+    ...(input.durableFiles === undefined ? {} : { durableFiles: input.durableFiles }),
+    backup: {
+      adapter: dataProtectionWiring.adapter,
+      dir: backupFiles.legacyDir,
+      scopedDir: backupFiles.currentScopedDir,
+    },
+    now: nowMs,
+  })
+
   const features: FeaturePorts = {
     accounts,
     announcements,
@@ -1952,6 +1970,7 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     // 端点 / Key 解析口一并交出去：会话自动标题要在同一份来源口径下再发一次很小的请求
     resolveModelEndpoint,
     readModelApiKey,
+    storageSummary,
   }
 }
 
@@ -2716,6 +2735,7 @@ export const assembleFullMobileEnvironment = async (
       ...ports,
       readDatabaseVersion: () => readSqliteUserVersion(driver),
       generateSessionTitle,
+      storageSummary: built.storageSummary,
     },
     ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
   }

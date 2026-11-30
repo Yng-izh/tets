@@ -115,6 +115,7 @@ import {
   type ChatScreenPortsWithExtras,
 } from '../src/presentation/chat/chatScreenPortsContext.js'
 import { useChatScreen } from '../src/presentation/chat/useChatScreen.js'
+import { withDeleteSessionBackupNote } from '../src/presentation/chat/deleteSessionCopy.js'
 import { useShellRuntime } from '../src/shell/providers.js'
 
 /**
@@ -1875,7 +1876,7 @@ export default function ChatWorkbenchRoute(): ReactNode {
         }}
       >
         <Text style={[styles.dialogBody, { color: tokens.color.textSecondary }]}>
-          {translateUntrusted('deleteSessionWithFilesDescription')}
+          {withDeleteSessionBackupNote(translateUntrusted('deleteSessionWithFilesDescription'))}
         </Text>
       </Modal>
 

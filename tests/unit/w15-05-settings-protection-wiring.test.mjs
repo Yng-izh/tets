@@ -469,7 +469,19 @@ test('§4 路由接线：app/(main)/settings.tsx 与 app/(main)/data-protection.
   assert.ok(
     protectionRouteSource.includes('executeRestoreFlow') &&
       protectionRouteSource.includes('executeBackupNow') &&
-      protectionRouteSource.includes('executeArchiveImport'),
-    'data-protection.tsx 必须接入 protectionRuntime 的备份/恢复写回/导入校验闭环',
+      protectionRouteSource.includes('useProtectionArchive'),
+    'data-protection.tsx 必须接入 protectionRuntime 的备份/恢复写回闭环与统一导入链路（useProtectionArchive）',
   )
+  // 「聊天记录与备份」页改版后，导入校验闭环由统一入口 `useProtectionArchive` 承担（原先路由里只在注释里提到
+  // `executeArchiveImport`，并没有真的调用它）：这里改为钉住这条链路本身 —— 按文件头识别 → 鲸落备份文件走
+  // 预校验 + 确认后才提交，DeepSeek ZIP 走 inspect + plan，确认后才 commit；未确认不写库。
+  const archiveHookSource = readFileSync(
+    path.join(ROOT, 'apps/mobile/src/presentation/data-protection/useProtectionArchive.ts'),
+    'utf8',
+  )
+  for (const needle of ['detectImportFormat', 'preparePortableImport', 'commitPortableImport', 'history.inspect', 'history.plan', '.commit({ plan, document: inspection.document']) {
+    assert.ok(archiveHookSource.includes(needle), `useProtectionArchive 必须接入 ${needle}`)
+  }
+  assert.ok(archiveHookSource.includes('confirm: { confirmed: true }'), '鲸落备份文件导入必须带确认凭据才写库')
+  assert.equal(protectionRouteSource.includes("title={translateUntrusted('protection.title')}"), false, '页面标题已改为「聊天记录与备份」')
 })

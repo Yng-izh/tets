@@ -915,6 +915,8 @@ export interface ProtectionScreenViewBundle {
  */
 export const buildProtectionScreenBundle = (input: {
   readonly encryption?: EncryptionState
+  /** 「加密归档」这一行的具体原因（端口 / 步骤 / 错误）。缺省 = 不显示补充说明。 */
+  readonly encryptionDetail?: string | null
   readonly freeBytes?: number | null
   readonly payloadBytes?: number | null
   /**
@@ -957,6 +959,7 @@ export const buildProtectionScreenBundle = (input: {
 
   const card = buildProtectionStatusCard({
     encryption: input.encryption ?? 'unknown',
+    encryptionDetail: input.encryptionDetail ?? null,
     lastBackupAtMs: latest ? latest.createdAtMs : null,
     generation: latest ? latest.generation : null,
     points: input.unreadable ? 0 : input.points.length,

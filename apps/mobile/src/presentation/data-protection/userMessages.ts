@@ -1,0 +1,327 @@
+/**
+ * 「聊天记录与备份」页的**用户可见文案**与**错误翻译表**（规格 §2 / §3 / §6）。
+ *
+ * 两条纪律：
+ *   1. 默认可见界面上的每一句话都来自本文件的 `COPY` 或 `toUserMessage`，页面组件里不再散写长句；
+ *      这样 `ux-page-no-jargon` 只需要扫「本文件 + 页面组件」就能证明没有禁用词。
+ *   2. 原始原因（错误码、底层报错、端口名）**只**进「技术与诊断信息」折叠区与 console，
+ *      绝不进 `toUserMessage` 的返回值。
+ *
+ * 纯函数、无 RN 依赖：`node --test` 可直接加载。
+ */
+import { formatBytesHuman } from './storageSummaryPort.js'
+
+export interface UserMessage {
+  /** 直接显示给用户的整句话（保证非空，不含技术词） */
+  readonly text: string
+  /** 可选的补充一句（怎么办）；规格表里的行已把「怎么办」写进 text，通常为空 */
+  readonly hint?: string
+}
+
+/** 失败发生在哪个动作里：只影响「其它未归类」兜底句的动词，以及导入回滚的措辞。 */
+export type UserMessageContext = 'backup' | 'restore' | 'import' | 'export' | 'storage'
+
+export interface UserMessageInput {
+  /** 稳定的结论码（如 `crypto-unavailable` / `commit-failed` / `passphrase-or-tamper`） */
+  readonly code?: string | null
+  /** 底层原始原因（报错信息）。只用于归类，不会出现在返回值里 */
+  readonly reason?: string | null
+  /** 空间预算的拦截原因 */
+  readonly blockedBy?: 'insufficient' | 'unknown' | null
+  /** 还差多少字节才够（空间不足时用来写「至少需要腾出 X」） */
+  readonly shortfallBytes?: number | null
+}
+
+// ───────────────────────────────────────────────────────── 文案表
+
+export const COPY = Object.freeze({
+  pageTitle: '聊天记录与备份',
+  loading: '正在读取…',
+
+  // 卡片一：本机自动保护
+  protectedTitle: '聊天记录已加密保护',
+  protectedSubtitle: (when: string): string => `上次备份：${when}`,
+  noBackupTitle: '尚未备份',
+  noBackupSubtitle: '点击下方按钮，立即为聊天记录生成一份本机保护',
+  backingUpTitle: '正在备份…',
+  backingUpSubtitle: '请稍候，期间可以继续使用',
+  errorTitle: '备份暂时不可用',
+  backupButton: '立即备份',
+  backupFootnote: '卸载应用会清除本机数据。换手机请使用下方「导出备份文件」。',
+  backupDone: '备份完成',
+
+  // 卡片二：换机与导入导出
+  transferTitle: '换机与导入导出',
+  exportButton: '导出备份文件',
+  exportHint: '生成一个备份文件，换手机或留底时使用。',
+  exportPassphraseNote: '请设置口令（至少 6 位）。忘记口令将无法打开备份文件。',
+  exportPassphraseLabel: '备份口令',
+  exportPassphrasePlaceholder: '至少 6 位',
+  exportPassphraseTooShort: '口令至少需要 6 位',
+  exportSubmit: '生成备份文件',
+  exportDone: '备份文件已生成，请妥善保管口令',
+  importButton: '导入聊天记录',
+  importHint: '选择鲸落备份文件或 DeepSeek 导出的 ZIP，会自动识别。',
+  importPassphraseNote: (fileName: string | null): string =>
+    `请输入导出这份备份文件时设置的口令${fileName === null ? '' : `（文件：${fileName}）`}。`,
+  importPassphraseLabel: '备份口令',
+  importPassphrasePlaceholder: '输入口令',
+  importPassphraseRequired: '请输入口令',
+  importSubmit: '继续',
+  cancel: '取消',
+  confirmImport: '确认导入',
+  confirmImportTitle: '导入聊天记录',
+  confirmImportBody: (conversations: number, attachments: number): string =>
+    `识别到 ${String(conversations)} 个对话、${String(attachments)} 个附件。导入后将与现有记录合并，不会覆盖当前对话。`,
+  importDone: (added: number, merged: number): string =>
+    merged > 0
+      ? `导入完成，新增 ${String(added)} 个对话，合并 ${String(merged)} 个已有对话`
+      : `导入完成，新增 ${String(added)} 个对话`,
+  linkImportButton: '从链接导入',
+  linkImportNote: '粘贴 DeepSeek 导出 ZIP 或鲸落备份文件的下载链接。',
+  linkImportLabel: '文件链接',
+  linkImportPlaceholder: 'https://',
+  linkImportSubmit: '下载并导入',
+  linkInvalid: '请输入以 http:// 或 https:// 开头的链接',
+  linkDownloadFailed: '下载没有成功，请检查网络和链接后重试',
+  busyExporting: '正在生成备份文件…',
+  busyReading: '正在读取文件…',
+  busyDownloading: '正在下载文件…',
+  busyChecking: '正在检查文件…',
+  busyImporting: '正在导入…',
+  readFileFailed: '读取文件没有成功，请重新选择文件后重试',
+  unavailable: '暂不可用',
+
+  // 卡片三：存储空间
+  storageTitle: '存储空间',
+  storageUsed: (size: string): string => `已使用 ${size}（聊天记录与图片附件）`,
+  storageUnreadable: '暂时无法读取占用情况',
+  storageDedupe: (size: string): string => `已自动合并重复文件，节省 ${size}`,
+  clearCacheButton: '清理临时缓存',
+  clearCachePromise: '仅清理缓存，不会删除聊天记录和附件',
+  clearCacheFreed: (size: string): string => `已清理 ${size}`,
+  clearCacheNothing: '没有需要清理的内容',
+
+  // 折叠区
+  diagnosticsToggleOpen: '查看技术与诊断信息',
+  diagnosticsToggleClose: '收起技术与诊断信息',
+  copyDiagnostics: '复制诊断信息',
+  copyDiagnosticsDone: '诊断信息已复制',
+  copyDiagnosticsFailed: '复制没有成功，请稍后重试',
+  copyDiagnosticsUnavailable: '暂不可用',
+
+  // 安全模式（页面顶部的一句话；细节进折叠区）
+  safeModeBanner: '应用目前处于安全模式，暂时只能查看，不能导入或恢复。',
+})
+
+/** 规格 §3 的七行文案（`ux-page-user-messages` 逐行钉住；不要在别处复述这些句子）。 */
+export const MESSAGES = Object.freeze({
+  spaceInsufficient: (shortfall: string | null): string =>
+    shortfall === null
+      ? '手机剩余空间不足，请先腾出一些空间后再试'
+      : `手机剩余空间不足，至少需要腾出 ${shortfall} 后再试`,
+  spaceUnknown: '暂时无法确认剩余空间，请稍后重试；仍失败请先清理手机存储',
+  cryptoUnavailable: '加密环境异常，已为你暂停备份（不会生成未加密的备份）。请重启应用后重试',
+  rollbackDone: '操作未完成，你的聊天记录保持原样，没有受到影响',
+  rollbackResidue: '上次操作没有完全结束，应用会在下次启动时自动处理，请先不要卸载应用',
+  notOwned: '这条记录不属于当前账号，已跳过',
+  fallback: '备份暂时没有成功。请重试；仍失败请在下方复制诊断信息反馈给我们',
+})
+
+/** 规格 §2 的导入类文案。 */
+export const IMPORT_MESSAGES = Object.freeze({
+  wrongPassphrase: '口令不正确，请重试',
+  unrecognized: '这个文件无法识别，请确认选择的是鲸落备份文件或 DeepSeek 导出的 ZIP',
+  rolledBack: '导入未完成，你原来的聊天记录没有受到任何影响，可以重试。',
+})
+
+const FALLBACK_BY_CONTEXT: Readonly<Record<UserMessageContext, string>> = Object.freeze({
+  backup: MESSAGES.fallback,
+  restore: '恢复暂时没有成功。请重试；仍失败请在下方复制诊断信息反馈给我们',
+  import: '导入暂时没有成功。请重试；仍失败请在下方复制诊断信息反馈给我们',
+  export: '导出暂时没有成功。请重试；仍失败请在下方复制诊断信息反馈给我们',
+  storage: '清理暂时没有成功。请重试；仍失败请在下方复制诊断信息反馈给我们',
+})
+
+// ───────────────────────────────────────────────────────── 归类
+
+const CODE_SHAPE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/
+
+/** 「文件无法识别 / 损坏 / 不是备份」类结论码（写成正则：码名里的 manifest 之类不是界面文案）。 */
+const UNRECOGNIZED_CODE_PATTERN =
+  /^(?:not-archive|not-zip|corrupt-container|empty|manifest-not-first|truncated|path-traversal|duplicate-entry|too-large|hash-mismatch|invalid-input|unrecognized)$/
+
+const ROLLBACK_DONE_CODES: ReadonlySet<string> = new Set([
+  'rolled-back',
+  'rollback-complete',
+  'commit-failed',
+  'writeback-failed',
+  'verify-failed',
+  'apply-failed',
+  'safety-backup-failed',
+])
+
+const RESIDUE_CODES: ReadonlySet<string> = new Set(['applying', 'rollback-residue', 'rollback-residual', 'residual'])
+
+const CRYPTO_CODES: ReadonlySet<string> = new Set([
+  'crypto-unavailable',
+  'key-slot-unreadable',
+  'key-slot-absent',
+  'encryption-unavailable',
+])
+
+const SPACE_INSUFFICIENT_PATTERN = /space[-_ ]?insufficient|insufficient|空间不足/i
+const SPACE_UNKNOWN_PATTERN = /space[-_ ]?unknown|无法确认.*空间|free[-_ ]?bytes.*unknown/i
+const CRYPTO_PATTERN = /crypto[-_ ]?unavailable|密钥槽|密钥|加密环境|encryption[-_ ]?unavailable|keyslot|key[-_ ]?slot|keyRef/i
+const RESIDUE_PATTERN = /applying|回滚.{0,6}残留|残留|rollback[-_ ]?(?:residu|incomplete)/i
+const ROLLBACK_DONE_PATTERN = /已回滚|回滚完成|rolled[-_ ]?back|rollback[-_ ]?(?:done|complete)/i
+const NOT_OWNED_PATTERN = /墓碑|tombstone|权限|permission|scope|越权|forbidden|not[-_ ]?owned|不属于/i
+
+const normalizeInput = (input: unknown): UserMessageInput => {
+  if (typeof input === 'string') {
+    return CODE_SHAPE.test(input) ? { code: input } : { reason: input }
+  }
+  if (input instanceof Error) {
+    return { reason: input.message }
+  }
+  if (typeof input === 'object' && input !== null) {
+    return input as UserMessageInput
+  }
+  return {}
+}
+
+/**
+ * 原始原因 / 错误码 / 拦截原因 → 用户看到的话（规格 §3 全表 + §2 的导入文案 + 兜底）。
+ * 永不抛、永不返回空串；返回值里不含原始原因。
+ */
+export const toUserMessage = (input: unknown, context: UserMessageContext = 'backup'): UserMessage => {
+  const parsed = normalizeInput(input)
+  const code = typeof parsed.code === 'string' ? parsed.code : ''
+  const reason = typeof parsed.reason === 'string' ? parsed.reason : ''
+  const haystack = `${code} ${reason}`
+
+  // ① 导入口令 / 文件类（精确码，优先于模糊匹配）
+  if (code === 'passphrase-or-tamper') {
+    return { text: IMPORT_MESSAGES.wrongPassphrase }
+  }
+  if (code === 'passphrase-required') {
+    return { text: COPY.importPassphraseRequired }
+  }
+  if (code === 'unsupported-version') {
+    return { text: '这个备份来自更新版本的鲸落，请先升级应用后再导入' }
+  }
+  if (UNRECOGNIZED_CODE_PATTERN.test(code)) {
+    return { text: IMPORT_MESSAGES.unrecognized }
+  }
+  if (code === 'read-only') {
+    return { text: COPY.safeModeBanner }
+  }
+  if (code === 'empty-export') {
+    return { text: '现在还没有可以导出的聊天记录' }
+  }
+  if (code === 'share-unavailable') {
+    return { text: '这台手机没有可用的分享面板，备份文件没有保存成功，请换一种方式重试' }
+  }
+  if (code === 'not-confirmed') {
+    return { text: '请先确认后再导入' }
+  }
+
+  // ② 空间（§3 前两行）
+  if (parsed.blockedBy === 'insufficient' || code === 'insufficient' || code === 'space-insufficient') {
+    const shortfall =
+      typeof parsed.shortfallBytes === 'number' && Number.isFinite(parsed.shortfallBytes) && parsed.shortfallBytes > 0
+        ? formatBytesHuman(parsed.shortfallBytes)
+        : null
+    return { text: MESSAGES.spaceInsufficient(shortfall) }
+  }
+  if (parsed.blockedBy === 'unknown' || code === 'unknown' || code === 'space-unknown') {
+    return { text: MESSAGES.spaceUnknown }
+  }
+
+  // ③ 加密环境
+  if (CRYPTO_CODES.has(code)) {
+    return { text: MESSAGES.cryptoUnavailable }
+  }
+
+  // ④ 回滚：残留要先于「已回滚」判断（残留句里没有「已回滚」，但 `applying` 与回滚码可能同现）
+  if (RESIDUE_CODES.has(code) || RESIDUE_PATTERN.test(reason)) {
+    return { text: MESSAGES.rollbackResidue }
+  }
+  if (ROLLBACK_DONE_CODES.has(code) || ROLLBACK_DONE_PATTERN.test(reason)) {
+    return { text: context === 'import' ? IMPORT_MESSAGES.rolledBack : MESSAGES.rollbackDone }
+  }
+
+  // ⑤ 墓碑 / 权限 / 范围类
+  if (code === 'tombstone-unreadable' || code === 'not-owned') {
+    return code === 'not-owned' ? { text: MESSAGES.notOwned } : { text: FALLBACK_BY_CONTEXT[context] }
+  }
+
+  // ⑥ 其余按原始原因里的字样归类
+  if (SPACE_INSUFFICIENT_PATTERN.test(haystack)) {
+    return { text: MESSAGES.spaceInsufficient(null) }
+  }
+  if (SPACE_UNKNOWN_PATTERN.test(haystack)) {
+    return { text: MESSAGES.spaceUnknown }
+  }
+  if (CRYPTO_PATTERN.test(haystack)) {
+    return { text: MESSAGES.cryptoUnavailable }
+  }
+  if (NOT_OWNED_PATTERN.test(haystack)) {
+    return { text: MESSAGES.notOwned }
+  }
+
+  return { text: FALLBACK_BY_CONTEXT[context] }
+}
+
+/** 把一条 `UserMessage` 拼成一段可直接显示的话（有补充句就接在后面）。 */
+export const joinUserMessage = (message: UserMessage): string =>
+  message.hint === undefined || message.hint === '' ? message.text : `${message.text}。${message.hint}`
+
+/** 任意失败值 → 给诊断区看的原始原因（只进折叠区与 console，不进默认可见文案）。 */
+export const rawReasonOf = (input: unknown): string => {
+  if (typeof input === 'string') {
+    return input
+  }
+  if (input instanceof Error) {
+    return `${input.name}: ${input.message}`
+  }
+  if (typeof input === 'object' && input !== null) {
+    const parsed = input as UserMessageInput
+    const parts = [parsed.code, parsed.reason, parsed.blockedBy].filter(
+      (part): part is string => typeof part === 'string' && part !== '',
+    )
+    return parts.length === 0 ? '' : parts.join(' | ')
+  }
+  return String(input ?? '')
+}
+
+// ───────────────────────────────────────────────────────── 时间
+
+const pad2 = (value: number): string => String(value).padStart(2, '0')
+
+const startOfLocalDay = (date: Date): number => new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
+
+/**
+ * 毫秒 → 人话时间：今天 14:30 / 昨天 09:12 / 12月3日（跨年时带年份）。
+ * `nowMs` 由调用方给（本函数不读时钟）；非法值返回空串，由调用方决定显示什么。
+ */
+export const formatFriendlyTime = (ms: number | null | undefined, nowMs: number): string => {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0 || !Number.isFinite(nowMs)) {
+    return ''
+  }
+  const at = new Date(ms)
+  const now = new Date(nowMs)
+  if (Number.isNaN(at.getTime()) || Number.isNaN(now.getTime())) {
+    return ''
+  }
+  const dayDiff = Math.round((startOfLocalDay(now) - startOfLocalDay(at)) / 86_400_000)
+  const clock = `${pad2(at.getHours())}:${pad2(at.getMinutes())}`
+  if (dayDiff === 0) {
+    return `今天 ${clock}`
+  }
+  if (dayDiff === 1) {
+    return `昨天 ${clock}`
+  }
+  const monthDay = `${String(at.getMonth() + 1)}月${String(at.getDate())}日`
+  return at.getFullYear() === now.getFullYear() ? monthDay : `${String(at.getFullYear())}年${monthDay}`
+}
