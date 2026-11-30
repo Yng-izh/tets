@@ -674,6 +674,12 @@ export class MemorySqliteEngine {
   }
 
   private applyOnDeleteActions(parent: TableState, parentValues: Row): void {
+    if (!this.foreignKeysEnabled) {
+      // 真 SQLite 的口径：外键没开时删父行**不触发**任何 ON DELETE 动作，子行原样留着。
+      // 替身以前不管开关都级联 —— 于是「覆盖写靠级联清子行」这种只在真机上错的写法，
+      // 在内存替身上永远是绿的（真机首条消息 UNIQUE(session_id, ordinal) 就是这么漏过去的）。
+      return
+    }
     const childTables = [...this.tables.values()]
     for (const childTable of childTables) {
       for (const foreignKey of childTable.def.foreignKeys) {

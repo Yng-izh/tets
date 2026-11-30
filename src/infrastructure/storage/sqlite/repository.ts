@@ -578,6 +578,58 @@ export const createSqliteSessionRepository = (
     return prepared
   }
 
+  /**
+   * 覆盖写第一步：把「这份会话里已经不再出现」的消息整条清掉（内容块 / 附件引用 / 主行）。
+   *
+   * 显式 DELETE，而不是指望 `ON DELETE CASCADE`：事务连接上外键可能没开（理由见 `writeSessionsRow`），
+   * 那时级联只是注释 —— 旧行留下来就跟这次写入撞 `UNIQUE (session_id, ordinal)`。
+   */
+  const pruneStaleMessages = async (
+    scope: SqliteTransactionScope,
+    sessionId: string,
+    rawMessages: readonly unknown[],
+  ): Promise<void> => {
+    const keep = new Set<string>()
+    for (let ordinal = 0; ordinal < rawMessages.length; ordinal += 1) {
+      const message = asObject(rawMessages[ordinal], `会话 ${sessionId} 的第 ${ordinal} 条消息`)
+      const id = asText(message.id as SqlValue | undefined, `第 ${ordinal} 条消息 id`)
+      keep.add(messageKeyOf(sessionId, id))
+    }
+    const rows = await all(scope, 'SELECT message_key FROM messages WHERE session_id = ?', [sessionId])
+    for (const row of rows) {
+      const messageKey = asText(row.message_key, 'messages.message_key')
+      if (keep.has(messageKey)) {
+        continue
+      }
+      await run(scope, 'DELETE FROM message_blocks WHERE message_key = ?', [messageKey])
+      await run(scope, 'DELETE FROM message_attachments WHERE message_key = ?', [messageKey])
+      await run(scope, 'DELETE FROM messages WHERE message_key = ?', [messageKey])
+    }
+  }
+
+  /** ordinal 停泊区基址：覆盖写期间把现存行先挪出 `0..n-1`。 */
+  const PARKED_ORDINAL_BASE = 1_000_000
+
+  /**
+   * 覆盖写第二步：把本会话现存消息的 `ordinal` 先搬进停泊区（只在本次事务内）。
+   *
+   * `writeMessage` 随后写回最终 ordinal。没有这一步，一次「消息重排」会在逐条 UPDATE 的中途
+   * 撞 `UNIQUE (session_id, ordinal)`（A↔B 互换时 A 还没让出位置）。
+   */
+  const parkOrdinals = async (scope: SqliteTransactionScope, sessionId: string): Promise<void> => {
+    const rows = await all(
+      scope,
+      'SELECT message_key FROM messages WHERE session_id = ? ORDER BY ordinal ASC',
+      [sessionId],
+    )
+    for (let index = 0; index < rows.length; index += 1) {
+      await run(scope, 'UPDATE messages SET ordinal = ? WHERE message_key = ?', [
+        PARKED_ORDINAL_BASE + index,
+        asText(rows[index]?.message_key, 'messages.message_key'),
+      ])
+    }
+  }
+
   const writeSessionsRow = async (
     scope: SqliteTransactionScope,
     sessionId: string,
@@ -592,26 +644,46 @@ export const createSqliteSessionRepository = (
     // W14-08：分支来源**既进 payload 也进具名列**（双写）。列是查询投影（会话列表按分支分组），
     // payload 里那份保证老读路径与「未知字段不丢」的口径不变。
     const branch = branchColumnsOf(envelope.branchOf)
-    // `INSERT OR REPLACE`：整会话覆盖写（能力声明 writeConflict='last-write-wins'）。
-    // REPLACE 先删旧行，外键级联把旧消息/块/引用一起带走 —— 这正是「不留残余旧消息」的保证。
+    // **幂等写入**（能力声明 writeConflict='last-write-wins'，整会话覆盖写）。
+    //
+    // 为什么不再用 `INSERT OR REPLACE`：REPLACE 的「覆盖」= 先删旧行、再靠外键级联删子行、最后插新行，
+    // 前提是**这条语句所在连接上 `PRAGMA foreign_keys = ON`**。而 expo-sqlite 的
+    // `withExclusiveTransactionAsync` 是在**一条新连接**上开事务（`useNewConnection: true`），
+    // 那条连接没跑过打开阶段的 PRAGMA，且 `foreign_keys` 在事务内设置是 no-op —— 于是 REPLACE 删掉了
+    // `sessions` 行却**没有**级联删 `messages`，紧接着的 `INSERT INTO messages` 就撞
+    // `UNIQUE (session_id, ordinal)`（现场报错：`UNIQUE constraint failed: messages.session_id, messages.ordinal`）。
+    //
+    // 现在的写法不删行、不依赖级联：主行原地 upsert，子行由 `pruneStaleMessages` /
+    // `writeMessage` 显式覆盖。同一条路径在「外键开着」与「外键没开」的连接上结果一致。
+    const projection: SqlParams = [
+      title,
+      createdAt,
+      updatedAt,
+      pinnedAtColumn(pinnedAt, 'sessions.pinnedAt'),
+      typeof rootMessageId === 'string' ? rootMessageId : null,
+      branch.sessionId,
+      branch.messageId,
+      messageCount,
+      sessionsVersion,
+      jsonText(envelope),
+    ]
+    const existingRow = await get(scope, 'SELECT id FROM sessions WHERE id = ?', [sessionId])
+    if (existingRow === undefined) {
+      await run(
+        scope,
+        `INSERT INTO sessions
+          (id, title, created_at, updated_at, pinned_at, root_message_id, branch_of_session_id, branch_of_message_id, message_count, schema_version, payload)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [sessionId, ...projection],
+      )
+      return
+    }
     await run(
       scope,
-      `INSERT OR REPLACE INTO sessions
-        (id, title, created_at, updated_at, pinned_at, root_message_id, branch_of_session_id, branch_of_message_id, message_count, schema_version, payload)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        sessionId,
-        title,
-        createdAt,
-        updatedAt,
-        pinnedAtColumn(pinnedAt, 'sessions.pinnedAt'),
-        typeof rootMessageId === 'string' ? rootMessageId : null,
-        branch.sessionId,
-        branch.messageId,
-        messageCount,
-        sessionsVersion,
-        jsonText(envelope),
-      ],
+      `UPDATE sessions
+          SET title = ?, created_at = ?, updated_at = ?, pinned_at = ?, root_message_id = ?, branch_of_session_id = ?, branch_of_message_id = ?, message_count = ?, schema_version = ?, payload = ?
+        WHERE id = ?`,
+      [...projection, sessionId],
     )
   }
 
@@ -706,27 +778,43 @@ export const createSqliteSessionRepository = (
       }
     }
 
-    await run(
-      scope,
-      `INSERT INTO messages
-        (message_key, id, session_id, ordinal, role, parent_key, selected_child_id, created_at, content, status, blocks_count, schema_version, payload)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        messageKey,
-        id,
-        sessionId,
-        ordinal,
-        role,
-        parentKey,
-        selectedChildId,
-        createdAt,
-        content,
-        status,
-        blocks.length,
-        messagesVersion,
-        jsonText(rest),
-      ],
-    )
+    // 派生行（内容块 / 附件引用）先清空再重建：它们完全由这条消息派生，覆盖写必须能把
+    // 「变少的块」「被去掉的附件」也一并抹掉 —— 同样不依赖外键级联。
+    await run(scope, 'DELETE FROM message_blocks WHERE message_key = ?', [messageKey])
+    await run(scope, 'DELETE FROM message_attachments WHERE message_key = ?', [messageKey])
+
+    const projection: SqlParams = [
+      id,
+      sessionId,
+      ordinal,
+      role,
+      parentKey,
+      selectedChildId,
+      createdAt,
+      content,
+      status,
+      blocks.length,
+      messagesVersion,
+      jsonText(rest),
+    ]
+    const present = await get(scope, 'SELECT message_key FROM messages WHERE message_key = ?', [messageKey])
+    if (present === undefined) {
+      await run(
+        scope,
+        `INSERT INTO messages
+          (message_key, id, session_id, ordinal, role, parent_key, selected_child_id, created_at, content, status, blocks_count, schema_version, payload)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [messageKey, ...projection],
+      )
+    } else {
+      await run(
+        scope,
+        `UPDATE messages
+            SET id = ?, session_id = ?, ordinal = ?, role = ?, parent_key = ?, selected_child_id = ?, created_at = ?, content = ?, status = ?, blocks_count = ?, schema_version = ?, payload = ?
+          WHERE message_key = ?`,
+        [...projection, messageKey],
+      )
+    }
 
     for (let blockOrdinal = 0; blockOrdinal < blocks.length; blockOrdinal += 1) {
       const block = asObject(blocks[blockOrdinal], `消息 ${id} 的第 ${blockOrdinal} 个内容块`)
@@ -842,6 +930,8 @@ export const createSqliteSessionRepository = (
       const previousRefs = await collectReferencedIds(scope, sessionId)
       const referenced = new Map<string, Record<string, unknown>>()
 
+      await pruneStaleMessages(scope, sessionId, rawMessages)
+      await parkOrdinals(scope, sessionId)
       await writeSessionsRow(scope, sessionId, envelope, rawMessages.length)
       for (let ordinal = 0; ordinal < rawMessages.length; ordinal += 1) {
         const message = asObject(rawMessages[ordinal], `会话 ${sessionId} 的第 ${ordinal} 条消息`)
