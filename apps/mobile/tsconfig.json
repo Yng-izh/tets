@@ -77,6 +77,10 @@
       // P0-04 复审：备份密钥记录的读/写口径（createBackupKeyStore）。子路径名与文件名一致，
       // 但没有 workspace 链接就没有 node_modules 解析链，必须与上面 crypto 那条一样逐条映射。
       "@jingluo/infrastructure/backup/key-store": ["../../packages/infrastructure/src/backup/key-store.ts"],
+      // S02：原生加密切片（`createNativeBackupCrypto` / `createNativeAesGcmEngine` /
+      // `createMigratingSecureStoreKeyPorts`）。入口是目录（`src/crypto/native/index.ts`），
+      // 所以映射写成 `*/index.ts`，不能靠解析器自己补 —— 没有 workspace 链接就没有 node_modules 解析链。
+      "@jingluo/infrastructure/crypto/native": ["../../packages/infrastructure/src/crypto/native/index.ts"],
       "@jingluo/infrastructure/filesystem/content-store": [
         "../../packages/infrastructure/src/filesystem/content-store.ts"
       ],

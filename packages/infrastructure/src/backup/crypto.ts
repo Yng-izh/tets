@@ -266,6 +266,11 @@ export type BackupCryptoCapability = {
   readonly detail?: string
   /** 自检用的 PBKDF2 迭代次数（只证明「跑得动」，不是生产参数）。 */
   readonly probeIterations?: number
+  /**
+   * 自检用的是哪个引擎（`webcrypto` 时不出现）。诊断要能回答「这台机器最后是靠谁加密的」，
+   * 否则「WebView 79 没有 subtle 但原生引擎可用」这种现场在日志里分不出来。
+   */
+  readonly engine?: string
 }
 
 /** 自检用的迭代次数：只验证 PBKDF2 路径可用，故意远低于生产默认值（600k）。 */
@@ -315,10 +320,142 @@ const unavailable = (
  * 结果默认缓存（见 {@link refreshBackupCryptoCapability}）：自检要跑一次 PBKDF2，
  * 不能放在每次加密里。启动时想重探（例如用户开了某个 polyfill、或壳版本变了）就调 refresh。
  */
+export type BackupCryptoProbeOptions = {
+  readonly iterations?: number
+  /**
+   * 注入**引擎**（生产 = 原生 `react-native-quick-crypto`，见 `crypto/native/nativeGcmEngine.ts`）。
+   *
+   * 为什么探测也要能注入引擎（S02）：Hermes 没有 `crypto.subtle`，只认 WebCrypto 的探测会在
+   * **装配期**把整台机器判成「不能加密」—— 哪怕原生引擎完全可用。给了引擎就按引擎自检：
+   * 同一套真判定（CSPRNG 两次不同 → PBKDF2 真派生 → AES-256-GCM 往返 → 篡改 1 bit 必须失败），
+   * 并且**不再要求**宿主有 `crypto.subtle`。引擎自己不可用 ⇒ 仍然整机 `available:false`：
+   * 失败关闭、绝不降级明文这条口径一个字都没改。
+   */
+  readonly engine?: BackupCryptoEngine
+}
+
+/**
+ * 用**注入引擎**跑同一套自检（S02）。
+ *
+ * 判据与 WebCrypto 那条路径逐条对齐，一条都不放过：
+ *   ① CSPRNG：两次取样必须不同、长度必须是 nonce 长度（防「确定性 randomBytes」的实现）；
+ *   ② PBKDF2：真的派生（encrypt / decrypt 各一次 —— 顺带证明「同一口令 + 同一盐 ⇒ 同一把 KEK」
+ *      是确定性的；派生不确定的实现会在第 ③ 步的解密上失败）；
+ *   ③ AES-256-GCM：往返逐字节还原、密文长度 = 明文 + 16 字节 tag、密文前缀 ≠ 明文；
+ *   ④ 认证性：改 1 个 bit 必须解密失败（不拒篡改 = 无认证加密，比明文更危险）。
+ *
+ * 任何一步不成立都返回 `available:false` 并带具体 reason；调用方（装配闸门）据此失败关闭。
+ */
+const probeEngineCapability = async (
+  engine: BackupCryptoEngine,
+  iterations: number,
+): Promise<BackupCryptoCapability> => {
+  const engineId = engine.id
+  const fail = (reason: BackupCryptoCapabilityReason, detail: string): BackupCryptoCapability => ({
+    ...unavailable(reason, detail, iterations),
+    engine: engineId,
+  })
+
+  // ① CSPRNG
+  let nonce: Uint8Array
+  let nonceAgain: Uint8Array
+  try {
+    nonce = new Uint8Array(engine.randomBytes(BACKUP_NONCE_BYTES))
+    nonceAgain = new Uint8Array(engine.randomBytes(BACKUP_NONCE_BYTES))
+  } catch (error) {
+    return fail('no-getrandomvalues', `引擎 ${engineId} 的 randomBytes 抛错：${describeError(error)}`)
+  }
+  if (nonce.length !== BACKUP_NONCE_BYTES || nonceAgain.length !== BACKUP_NONCE_BYTES) {
+    return fail(
+      'selftest-mismatch',
+      `引擎 ${engineId} 的 randomBytes 长度不对（${nonce.length} / ${nonceAgain.length}，期望 ${BACKUP_NONCE_BYTES}）`,
+    )
+  }
+  if (bytesEqual(nonce, nonceAgain)) {
+    return fail(
+      'selftest-mismatch',
+      `引擎 ${engineId} 的 randomBytes 连续两次返回相同字节：CSPRNG 不可信（nonce 复用会摧毁 GCM 认证性）`,
+    )
+  }
+
+  // ② PBKDF2（自检用低迭代次数；生产参数仍由 KDF 登记表决定）
+  const params: BackupKdfParams = {
+    kdf: BACKUP_KDF,
+    iterations,
+    version: DEFAULT_BACKUP_KDF_VERSION,
+  }
+  const aad = new TextEncoder().encode('jingluo.backup.crypto.selftest.aad')
+  let sealKey: BackupEngineKey
+  let openKey: BackupEngineKey
+  try {
+    sealKey = await engine.deriveAesKey('selftest-passphrase', PROBE_SALT, params, 'encrypt')
+    openKey = await engine.deriveAesKey('selftest-passphrase', PROBE_SALT, params, 'decrypt')
+  } catch (error) {
+    return fail('pbkdf2-unavailable', `引擎 ${engineId} 的 PBKDF2-HMAC-SHA256 自检失败：${describeError(error)}`)
+  }
+
+  // ③ AES-256-GCM 往返
+  let sealed: Uint8Array
+  try {
+    sealed = new Uint8Array(await engine.seal(sealKey, nonce, aad, PROBE_PLAINTEXT))
+  } catch (error) {
+    return fail('aes-gcm-unavailable', `引擎 ${engineId} 的 AES-256-GCM 加密自检失败：${describeError(error)}`)
+  }
+  if (
+    sealed.length !== PROBE_PLAINTEXT.length + PROBE_TAG_BYTES ||
+    bytesEqual(sealed.subarray(0, PROBE_PLAINTEXT.length), PROBE_PLAINTEXT)
+  ) {
+    return fail(
+      'selftest-mismatch',
+      `引擎 ${engineId} 产出的密文形状不对（长度 ${sealed.length}，期望 ${PROBE_PLAINTEXT.length + PROBE_TAG_BYTES}）：` +
+        '不是「加密后带 tag 的密文」，拒绝把它当成加密结果',
+    )
+  }
+  let opened: Uint8Array
+  try {
+    opened = new Uint8Array(await engine.open(openKey, nonce, aad, sealed))
+  } catch (error) {
+    return fail('aes-gcm-unavailable', `引擎 ${engineId} 的 AES-256-GCM 解密自检失败：${describeError(error)}`)
+  }
+  if (!bytesEqual(opened, PROBE_PLAINTEXT)) {
+    return fail(
+      'selftest-mismatch',
+      `引擎 ${engineId} 的 AES-256-GCM 往返明文不一致：实现有缺陷（同一口令派生的两把 KEK 解不开彼此的密文），拒绝使用`,
+    )
+  }
+
+  // ④ 认证性：篡改 1 bit 必须失败
+  const tampered = sealed.slice()
+  tampered[tampered.length - 1] ^= 0x01
+  let tamperRejected = false
+  try {
+    await engine.open(openKey, nonce, aad, tampered)
+  } catch {
+    tamperRejected = true
+  }
+  if (!tamperRejected) {
+    return fail(
+      'selftest-mismatch',
+      `引擎 ${engineId} 没有拒绝被篡改的密文：缺认证性（等价于无认证加密），拒绝使用`,
+    )
+  }
+
+  return {
+    available: true,
+    algorithm: BACKUP_CIPHER_ALGO,
+    kdf: BACKUP_KDF,
+    probeIterations: iterations,
+    engine: engineId,
+  }
+}
+
 export const probeBackupCryptoCapability = async (
-  options: { readonly iterations?: number } = {},
+  options: BackupCryptoProbeOptions = {},
 ): Promise<BackupCryptoCapability> => {
   const iterations = options.iterations ?? PROBE_ITERATIONS
+  if (options.engine !== undefined) {
+    return await probeEngineCapability(options.engine, iterations)
+  }
   const host = (globalThis as { crypto?: Partial<Crypto> }).crypto
   if (host === undefined || typeof host.getRandomValues !== 'function') {
     return unavailable(
@@ -450,7 +587,7 @@ export const readCachedBackupCryptoCapability = (): BackupCryptoCapability | nul
  * 壳升级 / polyfill 注入 / 权限变化之后，上一次的结论不一定还成立。
  */
 export const refreshBackupCryptoCapability = async (
-  options: { readonly iterations?: number } = {},
+  options: BackupCryptoProbeOptions = {},
 ): Promise<BackupCryptoCapability> => {
   cachedCapability = await probeBackupCryptoCapability(options)
   return cachedCapability

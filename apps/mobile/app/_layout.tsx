@@ -73,6 +73,34 @@ import { resolveActiveChatSession } from '../src/shell/chatRouteSession.js'
 import { runStartupRecovery, registerChatRecoveryPort } from '../src/shell/startupRecovery'
 import type { StartupRecoveryReport } from '../src/shell/startupRecovery'
 import { useStartupUpdateGate } from '../src/shell/useStartupUpdateGate'
+import { LEGACY_IDB_ORIGIN, installLegacyProbeBridge } from '../src/shell/adapters/legacyMigrationBridge.js'
+import { LegacyIdbProbeWebViewHost, createLegacyIdbProbeWebViewHost } from '../src/shell/adapters/webViewLegacyIdbHost.js'
+import { createQuickCryptoHost } from '../src/infrastructure/platform/native/quickCryptoNative.js'
+
+/**
+ * 旧库 IDB 所在的 origin（S01-1）。
+ *
+ * IndexedDB 按 origin 分账：探测 WebView 必须用**旧壳当年那个 origin** 打开页面，否则读到的是
+ * 另一个（空的）库，而「空」会被判成「用户没有旧数据」。旧壳是 Capacitor 8 打的本地页面
+ * （仓库根 `capacitor.config.ts` 没有配 `server.origin` ⇒ 走缺省 scheme）：
+ *   · Android：`https://localhost`
+ *   · iOS：`capacitor://localhost`
+ * 两个都登记在 `LEGACY_IDB_ORIGIN_ALTERNATIVES` 里；这里只按平台选缺省值，不猜第三个。
+ */
+const resolveLegacyIdbOrigin = (): string =>
+  Platform.OS === 'ios' ? 'capacitor://localhost' : LEGACY_IDB_ORIGIN
+
+/**
+ * 旧库探测桥的宿主（进程级单例）+ 注册。
+ *
+ * 为什么在**模块顶层**注册而不是在组件 effect 里：`createProductionHostLoader` 是在
+ * `runStartupSequence` 里同步调用的，而 `resolveLegacyProbeBridge()` 只认
+ * `globalThis.__jingluoLegacyIdbProbeBridge`。注册晚一步，探测就只能是 `capability-blocked`
+ * （那就是启动被拒、进不了主界面的老症状）。WebView 本身由下面渲染的
+ * `<LegacyIdbProbeWebViewHost />` 提供 —— 状态源先就位，视图随后挂载，探测会排队等它。
+ */
+const legacyProbeHost = createLegacyIdbProbeWebViewHost()
+installLegacyProbeBridge(legacyProbeHost, { origin: resolveLegacyIdbOrigin() })
 
 const resolveMobilePlatform = (): MobilePlatform => {
   if (Platform.OS === 'ios') {
@@ -94,8 +122,10 @@ const createProductionHostLoader = (onSessionLost: () => void): ShellEnvironment
   //    能拿到真实现就注入；拿不到就显式 blocked + 真实原因（口径见 `src/shell/adapters/bootPorts.ts`）。
   const bootPorts = createBootPorts({
     files,
-    // 旧库探测桥：Expo 侧还没接（`resolveLegacyProbeBridge()` 如实返回 undefined），于是 probe()
-    // 返回 capability-blocked，预检据此拒绝打开新库 —— 不建空库、不把「不知道」说成「全新安装」。
+    // 旧库探测桥（S01-1）：模块顶层已经把 `react-native-webview` 宿主挂到
+    // `__jingluoLegacyIdbProbeBridge`，这里只是把它交出去。仍然保留 fail-closed 语义：
+    // 桥没挂上（例如宿主拿不到 WebView）就返回 undefined ⇒ probe() 报 capability-blocked ⇒
+    // 预检拒绝打开新库（不建空库、不把「不知道」说成「全新安装」），并在救急页给出可操作提示。
     legacyProbeChannel: resolveLegacyProbeBridge(),
     // 墓碑：直接给 `tombstoneStore` 的持久化读。读不出来它就抛，装配层的保护操作据此拒绝；
     // 这里**不**包成 `async () => []` —— 那等于替用户回答「本机没删过东西」。
@@ -141,6 +171,9 @@ const createProductionHostLoader = (onSessionLost: () => void): ShellEnvironment
     secureStore,
     files,
     adapters,
+    // S02-2：Hermes 没有 `crypto.subtle`，备份加密走原生引擎（`react-native-quick-crypto`）。
+    // 取不到宿主 ⇒ 装配走 WebCrypto 并**如实失败关闭**（报 no-subtle），绝不降级明文。
+    backupCryptoHost: createQuickCryptoHost(),
     baseUrl: endpointsConfig.consume.baseUrl,
     // 公告是静态站文件（`/announcements.json`），在分发站（download.*）上，不在消费网关（consume.baseUrl，该主机 404）。
     // 主备按顺序试，第一个回了合法载荷的算成功。
@@ -352,6 +385,18 @@ const RescueScreen = ({
           {line}
         </Text>
       ))}
+      {/*
+        旧库探测通道缺失时的**可操作提示**（S01-1）：这种情况是 fail-closed（拒绝打开新库），
+        所以必须说清「卡在哪一步、能做三件事」，而不是让用户对着原因码干瞪眼。
+      */}
+      {result.failure !== null && result.failure.code.startsWith('legacy-store-') ? (
+        <View>
+          <Text style={styles.subtitle}>可以这样处理</Text>
+          <Text style={styles.line}>1. 完全退出应用后重新打开（旧库探测要等 WebView 内核就绪，冷启动一次通常会成功）。</Text>
+          <Text style={styles.line}>2. 若仍然停在这里：确认是**覆盖安装**同一个包名（WebView 的数据按应用隔离，换包名看不到旧库）。</Text>
+          <Text style={styles.line}>3. 仍不行请勿卸载重装：卸载会一并清掉旧库。请带着本页原因联系支持，按「导出旧数据」流程处理。</Text>
+        </View>
+      ) : null}
       {missing.length > 0 ? (
         <View>
           <Text style={styles.subtitle}>还没接上的端口（装配契约）</Text>
@@ -621,6 +666,8 @@ export default function RootLayout(): ReactNode {
         <Shell />
         {/* 强制更新弹窗挂在根部：不依赖启动四态，救急页 / 只读安全模式下也要能看到；不可关闭 */}
         <ForcedUpdateDialog />
+        {/* 旧库探测桥的离屏 WebView（S01-1）：只在有探测在跑时存在，1×1 透明、不接触摸。 */}
+        <LegacyIdbProbeWebViewHost host={legacyProbeHost} />
         {result === null ? <LoadingScreen phases={phases} /> : null}
         {result !== null && bootState !== null && bootState.kind === 'version-too-new' ? (
           <VersionTooNewScreen state={bootState} report={report} onRetry={retry} />

@@ -29,6 +29,17 @@ const SECURE_FILE = `${NATIVE_DIR}/secureStoreNative.ts`
 const FILE_FILE = 'packages/infrastructure/src/filesystem/native.ts'
 /** 过渡期门面：行为用例也顺带证明「门面对外等价」（同一套替身导向包内实现）。 */
 const FILE_FACADE = `${NATIVE_DIR}/filePortNative.ts`
+/**
+ * `expo-secure-store` 的**第二处**唯一落点：Phase 2 把原生绑定搬进 `@jingluo/infrastructure`，
+ * `createNativeSecureStore()`（`packages/infrastructure/src/security/native.ts`）就是它的新家。
+ *
+ * 为什么期望数组写实成两项、而不是把规则放宽：这条边界钉的是「平台库只出现在少数**登记**文件里」，
+ * 不是「永远只有一个文件」。根 `src` 那份是 Expo 壳的旧路径，包内这份是 Phase 2 的落点 ——
+ * 两份都只做 get / set / remove，都只 import 这一个平台库，其余文件仍然**零引用**
+ * （负向对照照旧注入 `src/rogue.ts`，扫描器必须抓到它）。少登记一项会变成假绿，
+ * 多登记一项等于给第三个落点开门 —— 所以这里逐字列出两处，不写成 startsWith。
+ */
+const SECURITY_FILE = 'packages/infrastructure/src/security/native.ts'
 
 // 原生模块不在本树的 node_modules 里（装在 apps/mobile）：用 data: 模块顶上，
 // 让三个文件在**默认注入**（不传 module 选项）时也能被求值。用例自己注入替身做断言。
@@ -725,8 +736,26 @@ test('W11-03 负向对照：去掉防护的实现必须让对应检查变红', a
 const IMPORT_OF = (specifier) =>
   new RegExp(`(?:from\\s*|import\\s*)['"]${specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"]`)
 
+/**
+ * 去掉注释行，只把**代码**交给 import 扫描器。注释里的示例不是 import。
+ *
+ * 为什么必须这样（实测踩过一次）：`filesystem/native.ts` 的文档里写着「曾经有人写成
+ * `import * as FileSystem from 'expo-file-system/legacy'`，本文件不这么做」—— 扫描器读的是原文，
+ * 把这句**反例说明**当成了真的 import，边界清单于是凭空多出一项 `expo-file-system/legacy`，
+ * 而红的原因其实是「文档写得太具体」。整行注释（`//`）与 JSDoc 续行（`*`）一律不参与匹配：
+ * 真正的 import 都写在代码行上，负向对照（注入 `src/rogue.ts` 里的真 import）照旧命中。
+ */
+const codeOf = (source) =>
+  source
+    .split('\n')
+    .filter((line) => {
+      const trimmed = line.trimStart()
+      return !(trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*'))
+    })
+    .join('\n')
+
 const importsOf = (source) =>
-  [...source.matchAll(/(?:from\s*|import\s*)['"]([^'"]+)['"]/g)].map((match) => match[1])
+  [...codeOf(source).matchAll(/(?:from\s*|import\s*)['"]([^'"]+)['"]/g)].map((match) => match[1])
 
 const NON_RELATIVE = (list) => list.filter((spec) => !spec.startsWith('.'))
 
@@ -785,12 +814,13 @@ test('W11-03 边界：每个 native 文件只 import 自己那个原生模块', 
 test('W11-03 边界：src/** 其他文件零引用（含负向对照）', () => {
   const entries = [...walkSources('src'), ...walkSources('packages/infrastructure/src')]
 
-  assert.deepEqual(importersOf(entries, 'expo-secure-store'), [SECURE_FILE])
+  // 两处**已登记**的唯一落点（不是「谁都可以 import」）：根 src 的 Expo 壳旧路径 + 包内 Phase 2 落点。
+  assert.deepEqual(importersOf(entries, 'expo-secure-store'), [SECURE_FILE, SECURITY_FILE])
   assert.deepEqual(importersOf(entries, 'expo-file-system'), [FILE_FILE])
   // 门面自己不许再 import 平台库（它只 export * 包内实现）
   assert.deepEqual(importersOf(entries, 'expo-file-system').includes(FILE_FACADE), false)
 
   // 负向对照：往同一份清单里注入一个违规引用，扫描器必须抓到它（上面的绿不是空转）
   const poisoned = [...entries, { path: 'src/rogue.ts', source: "import { getItemAsync } from 'expo-secure-store'" }]
-  assert.deepEqual(importersOf(poisoned, 'expo-secure-store'), ['src/rogue.ts', SECURE_FILE].sort())
+  assert.deepEqual(importersOf(poisoned, 'expo-secure-store'), [SECURE_FILE, SECURITY_FILE, 'src/rogue.ts'])
 })

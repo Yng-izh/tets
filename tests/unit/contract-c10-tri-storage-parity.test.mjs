@@ -107,7 +107,8 @@ const attachment = (id) => {
  *
  * 刻意的五种形状（每一种都对应一类真实漂移面）：
  *   1. **多分支会话树 + edit/branch**：`u1 → {a1, a2}`、`a2 → {u2, u2b}`、`u2b → a3`，
- *      `selectedChildId` 指向真正的子节点（`u1→a2`、`a2→u2b`），会话级 `branchOf` 指向前一会话；
+ *      `selectedChildId` 指向真正的子节点（`u1→a2`、`a2→u2b`），会话级 `branchOf` 指向前一会话
+ *      （v2 形状 `{ sessionId, messageId }`：仓储按它拆 `branch_of_session_id` / `branch_of_message_id` 两列）；
  *   2. **附件引用计数 2**：`f-shared` 同时被 `sess-edit/u1` 与 `sess-b/b1` 引用（只存一份原件）；
  *   3. **附件引用计数 1**：`f-pdf` 只被 `sess-edit/u2b` 引用；
  *   4. **附件引用计数 0 需 GC**：`f-gc` 只被 `sess-gc/g1` 引用 —— 删掉该会话后必须全网消失；
@@ -226,7 +227,8 @@ const makeFixture = () => ({
       title: '独占附件的会话（删掉后 f-gc 引用归零）',
       createdAt: T2,
       updatedAt: T2 + 50,
-      branchOf: 'sess-b',
+      // v2 形状（W14-08 / 上游 #831）：`branchOf` 是对象，不是 v1 的会话 id 字符串。
+      branchOf: { sessionId: 'sess-b', messageId: 'b2' },
       messages: [
         {
           id: 'g1',
@@ -1147,7 +1149,7 @@ const bridgeDepsOf = ({ fixture, staging, journal, source, settings, freeBytes =
   journalStore: journal,
 })
 
-test('C10-BRIDGE-1 | IDB → SQLite 迁移：7 项对账全过 + verify ok + 提交见证齐全', async () => {
+test('C10-BRIDGE-1 | IDB → SQLite 迁移：8 项对账全过 + verify ok + 提交见证齐全', async () => {
   const backends = await makeBackends()
   await seedAll(backends)
 
@@ -1164,9 +1166,12 @@ test('C10-BRIDGE-1 | IDB → SQLite 迁移：7 项对账全过 + verify ok + 提
   assert.deepEqual(
     run.reconcile.checks.map((check) => check.id),
     [...bridge.RECONCILE_CHECKS],
-    '7 项对账必须逐项跑到（顺序也按口径表）',
+    '8 项对账必须逐项跑到（顺序也按口径表）',
   )
-  assert.equal(run.reconcile.checks.length, 7)
+  // 口径表 RECONCILE_CHECKS 在 W9-06 之后又长了一类（W14-08 的 session-branch / source-fingerprint），
+  // 这里钉两件事：条数必须等于口径表、且当前口径表是 8 项（列表再变时这条会红，提醒同步）。
+  assert.equal(run.reconcile.checks.length, bridge.RECONCILE_CHECKS.length)
+  assert.equal(run.reconcile.checks.length, 8)
   for (const check of run.reconcile.checks) {
     assert.equal(check.ok, true, `${check.id} 必须通过：${check.detail}`)
     assert.ok(check.detail.length > 0, `${check.id} 通过时也要写「比了什么」，不能空`)

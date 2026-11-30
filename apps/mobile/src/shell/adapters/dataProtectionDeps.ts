@@ -88,6 +88,17 @@ import {
   type PruneResult,
   type TombstonePort,
 } from '@jingluo/infrastructure/backup/private-dir'
+import {
+  createBackupCrypto,
+  refreshBackupCryptoCapability,
+  type BackupCryptoCapability,
+  type BackupCryptoEngine,
+} from '@jingluo/infrastructure/backup/crypto'
+import {
+  createNativeAesGcmEngine,
+  createNativeBackupCrypto,
+  type NativeAesGcmHost,
+} from '@jingluo/infrastructure/crypto/native'
 import type { FilePort } from '@jingluo/contracts/files'
 import type { SessionStorePort } from '../../../../../src/features/sessions/index.js'
 import type { Session } from '../../../../../src/services/contracts/chat.js'
@@ -1779,5 +1790,56 @@ export const createMobileDataProtectionDeps = (
       saved: input.saved ?? defaultSaved,
       ...(input.externalCopy === undefined ? {} : { externalCopy: input.externalCopy }),
     },
+  }
+}
+
+// ───────────────────── 备份加密的引擎选择（S02-2：Hermes 没有 crypto.subtle）
+
+export type MobileBackupCryptoInput = {
+  /**
+   * 原生加密宿主（生产 = `apps/mobile/src/infrastructure/platform/native/quickCryptoNative.ts`
+   * 交出来的 `react-native-quick-crypto`）。缺省 / `null` = 这台宿主没有原生加密实现。
+   */
+  readonly nativeHost?: NativeAesGcmHost | null
+}
+
+export type MobileBackupCrypto = {
+  /** 交给备份适配器的加密端口（格式与校验口径与 WebCrypto 那条路**逐字相同**）。 */
+  readonly crypto: BackupCryptoPort
+  readonly kind: 'native' | 'webcrypto'
+  /** 原生路径下才有（探测闸门要与端口用**同一个**引擎自检，否则会出现「闸门绿、加密红」）。 */
+  readonly engine?: BackupCryptoEngine
+  /** 启动闸门用的能力探测：原生路径按引擎自检，WebCrypto 路径按宿主 `crypto.subtle`。 */
+  readonly probe: () => Promise<BackupCryptoCapability>
+  /** 一句话说明这次选的是谁（进日志 / 诊断；不含任何密钥材料）。 */
+  readonly detail: string
+}
+
+/**
+ * 选备份加密的引擎。**只做选择，不做降级**：
+ *
+ *   · 有原生宿主 ⇒ 原生引擎（`createNativeAesGcmEngine`：缺方法当场抛、自检不过时
+ *     `ensureAvailable()` 抛 `unavailable`）。备份端口也用同一份引擎，
+ *     所以「闸门通过」与「真能加密」不会各说一套；
+ *   · 没有原生宿主 ⇒ WebCrypto（与引入本函数之前**逐字相同**的行为）。在 Hermes 上它会在
+ *     装配期如实报 `no-subtle` 并失败关闭 —— 绝不因为「WebCrypto 不可用」就写明文备份。
+ */
+export const createMobileBackupCrypto = (input: MobileBackupCryptoInput = {}): MobileBackupCrypto => {
+  const host = input.nativeHost
+  if (host !== undefined && host !== null) {
+    const engine = createNativeAesGcmEngine(host)
+    return {
+      crypto: createNativeBackupCrypto({ host }),
+      kind: 'native',
+      engine,
+      probe: () => refreshBackupCryptoCapability({ engine }),
+      detail: `原生引擎 ${host.id}（Hermes 没有 crypto.subtle，AES-256-GCM / PBKDF2 走原生实现；格式与容器头不变）`,
+    }
+  }
+  return {
+    crypto: createBackupCrypto(),
+    kind: 'webcrypto',
+    probe: () => refreshBackupCryptoCapability(),
+    detail: 'WebCrypto 引擎（宿主必须提供 crypto.subtle，否则装配失败关闭，绝不降级明文）',
   }
 }

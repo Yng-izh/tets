@@ -46,6 +46,12 @@ import {
   keyRefOfRecord,
   stringifyBackupKeyRecord,
 } from '@jingluo/infrastructure/backup/key-store'
+import {
+  BACKUP_KEY_STORE_KEY,
+  BACKUP_KEY_STORE_KEY_V1,
+  createMigratingSecureStoreKeyPorts,
+  type NativeAesGcmHost,
+} from '@jingluo/infrastructure/crypto/native'
 import { createContentAddressedStore } from '@jingluo/infrastructure/filesystem/content-store'
 import { DEFAULT_BACKUP_DIR } from '@jingluo/infrastructure/backup/private-dir'
 import {
@@ -76,9 +82,11 @@ import { createMobileChatDeps } from './chatDeps.js'
 import { chatRequestPreferences } from './chatRequestPreferences.js'
 import {
   DEFAULT_RESTORE_STAGING_DIR,
+  createMobileBackupCrypto,
   createMobileDataProtectionDeps,
   scopeKeyOf,
   type BackupKeyRef,
+  type MobileBackupCrypto,
   type MobileSnapshotSources,
   type SnapshotRevisionPort,
 } from './dataProtectionDeps.js'
@@ -492,8 +500,17 @@ export type TombstoneRecord = {
  */
 export const LEGACY_TOMBSTONE_SOURCE_ID = 'idb:chat-demo-deletion@v1'
 
-/** 备份加密密钥引用在 SecureStore 里的键名（只存「口令 + 盐 + 版本号」，不存派生后的 KEK）。 */
-export const BACKUP_KEY_REF_STORE_KEY = 'jingluo.backup.keyRef.v1'
+/**
+ * 备份加密密钥引用在 SecureStore 里的**上一代**键名（只存「口令 + 盐 + 版本号」，不存派生后的 KEK）。
+ *
+ * S02-3 起**当前代**是 `@jingluo/infrastructure/crypto/native` 的 {@link BACKUP_KEY_STORE_KEY}（v2）。
+ * v1 这个名字保留下来有两个用处，都不是「还能写」：
+ *   · 装配层做 v1 → v2 迁移时要指名源键；
+ *   · 既有用例按 v1 键观测「旧记录**没有被改坏、也没有被删**」。
+ * 直接换键不迁移 = 老用户的密钥读不到 = 旧备份永久打不开，所以迁移（复制 + 回读校验 + v1 保留）
+ * 是必须的，见 `createMigratingSecureStoreKeyPorts`。
+ */
+export const BACKUP_KEY_REF_STORE_KEY = BACKUP_KEY_STORE_KEY_V1
 /** 首次生成时写入的密钥版本号（轮换 = 换版本号；旧备份按头里记的版本仍可解）。 */
 export const BACKUP_KEY_REF_VERSION = 1
 const BACKUP_KEY_PASSPHRASE_BYTES = 32
@@ -570,13 +587,52 @@ export type BackupKeyResolveDeps = {
   readonly injected?: BackupKeyRef
 }
 
+/**
+ * 密钥记录存储键的迁移版端口（S02-3）：**读 v2、缺失回退 v1、写 v2**，并额外提供幂等的 `migrate()`。
+ *
+ * 校验器复用**读侧同一套口径**（`createBackupKeyStore(...).load()`）：只有读得出来的记录才允许
+ * 被复制到 v2。读不出来的记录复制过去，等于把「旧记录坏了」洗成「已经迁好了」——
+ * 那会把一次可诊断的损坏变成一次静默的损失。
+ */
+const backupKeyPortsOf = (deps: BackupKeyResolveDeps, now: () => number) =>
+  createMigratingSecureStoreKeyPorts({
+    store: {
+      getItemAsync: (name) => deps.secureStore.get(name),
+      setItemAsync: (name, value) => deps.secureStore.set(name, value),
+      deleteItemAsync: (name) => deps.secureStore.remove(name),
+    },
+    now,
+    validate: async (record) => {
+      const probe = createBackupKeyStore({
+        read: async () => record,
+        write: async () => {
+          throw new Error('密钥记录校验只读：校验路径不许写任何键')
+        },
+        now,
+      })
+      const loaded = await probe.load()
+      return loaded.ok
+        ? { ok: true, detail: '' }
+        : { ok: false, detail: `${loaded.issue.code}: ${loaded.issue.detail}` }
+    },
+  })
+
 const readOrProvisionBackupKeyRef = async (deps: BackupKeyResolveDeps): Promise<BackupKeyRef> => {
   const now = deps.now ?? Date.now
-  const keyStore = createBackupKeyStore({
-    read: () => deps.secureStore.get(BACKUP_KEY_REF_STORE_KEY),
-    write: (value) => deps.secureStore.set(BACKUP_KEY_REF_STORE_KEY, value),
-    now,
-  })
+  /**
+   * ① 上一代（**无版本头**）记录：原地补头字段。它历史上就写在 v1 键上，所以这一步仍在 v1 上做
+   * （换键是第 ② 步的事）—— 口令与盐一个字节都不动，派生出同一把 KEK，旧备份照旧打得开。
+   * 记录缺失 / 已是带 schema 的新格式 / 材料不合法时，本函数不写任何东西（返回 `null`）。
+   */
+  const legacyUpgraded = await migrateLegacyBackupKeyRecord(deps)
+  // ② v1 → v2：复制 + 回读校验 + v1 保留（幂等；失败不阻塞下面的读取，读口会回退 v1）。
+  const keyPorts = backupKeyPortsOf(deps, now)
+  const migration = await keyPorts.migrate()
+  if (migration.status === 'source-invalid' || migration.status === 'failed') {
+    console.warn(`[boot] 备份密钥键迁移未完成（${migration.status}）：${migration.detail}`)
+  }
+  // ③ 之后一律按 v2 读（v2 缺失时端口内部回退 v1：旧记录仍然可用）。
+  const keyStore = createBackupKeyStore(keyPorts)
   const stored = await keyStore.load()
   if (stored.ok) {
     // 记录合法 ⇒ 按它自己的 `keyVersion` / `kdfVersion` 取引用（不按当前代码的默认值猜）。
@@ -603,9 +659,10 @@ const readOrProvisionBackupKeyRef = async (deps: BackupKeyResolveDeps): Promise<
     }
     return keyRefOfRecord(provisioned.record)
   }
-  const migrated = await migrateLegacyBackupKeyRecord(deps)
-  if (migrated !== null) {
-    return migrated
+  if (legacyUpgraded !== null) {
+    // 旧格式升级成功但随后按 v2 / v1 都读不出来（SecureStore 写入即可见性异常）：用刚升级出来的
+    // 那份引用继续，别让一次升级把用户挡在启动门外（它本来就指向旧记录里的同一份材料）。
+    return legacyUpgraded
   }
   throw new Error(
     `备份密钥不可用（${stored.issue.code}）：${stored.issue.detail} —— ${stored.issue.remedy}`,
@@ -661,6 +718,8 @@ const migrateLegacyBackupKeyRecord = async (deps: BackupKeyResolveDeps): Promise
    * 旧记录悄悄改形，既没有新代可登记，也让「迁移 = 只补头字段」这条承诺失真 —— 那一刀属于
    * 密钥轮换切片，不属于这里。v1 仍是登记在册的可读版本（`BACKUP_KEY_RECORD_VERSIONS`）。
    */
+  // 仍写回 v1 键：本函数只负责「补头字段」，键名升级由紧随其后的 v1 → v2 迁移统一处理
+  // （两步分开做，就不会出现「改形 + 换键」同时发生、失败时说不清哪一步坏了的局面）。
   const record = {
     schema: BACKUP_KEY_RECORD_SCHEMA,
     version: 1,
@@ -895,6 +954,21 @@ export type FullMobileHostInput = {
    */
   readonly durableFiles?: DurableFilePort
   readonly sqliteSlot?: SqliteSlotPorts
+  /**
+   * 原生加密宿主（S02-2）：生产 = `apps/mobile/src/infrastructure/platform/native/quickCryptoNative.ts`
+   * 交出来的 `react-native-quick-crypto`（node:crypto 形状 API）。
+   *
+   * 注入 ⇒ 备份加密走**原生引擎**（Hermes 没有 `crypto.subtle`，WebCrypto 那条路在这台机器上
+   * 第一天就走不通）；不注入 ⇒ 走 WebCrypto（Node 单测 / 真有 subtle 的宿主，行为与引入本字段
+   * 之前逐字相同）。两条路都**失败关闭**：缺方法 / 自检不过 ⇒ 装配拒绝，绝不降级明文。
+   */
+  readonly backupCryptoHost?: NativeAesGcmHost | null
+  /**
+   * 装配层选好的加密端口（`assembleFullMobileEnvironment` 内部注入；直接调
+   * `assembleFullFeaturePorts` 时不传 = WebCrypto）。存在是为了让「启动闸门自检的引擎」与
+   * 「真正拿去加密的端口」是**同一份实现**，不出现「闸门绿、加密红」。
+   */
+  readonly backupCrypto?: MobileBackupCrypto
   readonly registry?: PortRegistry
   readonly storage?: StorageLike
   readonly clock?: Clock
@@ -1378,7 +1452,9 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     dir: backupFiles.legacyDir,
     sessionStore,
     sha256Hex: hashBytes,
-    crypto: createBackupCrypto(),
+    // 引擎已由 `assembleFullMobileEnvironment` 选好（原生 / WebCrypto）：这里只取端口，
+    // 不再就地 `createBackupCrypto()` —— 那会让闸门自检的引擎与实际加密的引擎各是一份。
+    crypto: input.backupCrypto?.crypto ?? createBackupCrypto(),
     keyRef: backupKeyRef,
     /**
      * 墓碑（P0-07 / S06）：SQLite 原生墓碑仓 + **scope 感知**的判定口。
@@ -1566,11 +1642,20 @@ export const assembleFullMobileEnvironment = async (
    * 能力不可用 / 密钥记录损坏 / 读不出来 —— 一律抛 ⇒ 装配失败关闭并带真实原因，
    * 绝不「退化成明文备份」，也不「读坏就重建一把」（重建会让已有备份永久打不开）。
    */
+  /**
+   * 加密引擎的选择发生在**读密钥之前**：闸门（能力自检）与端口（真加密）必须是同一份实现。
+   * 原生宿主缺省 = 没有（Node / 没有原生实现的宿主），此时行为与引入本字段之前逐字相同。
+   */
+  const backupCrypto =
+    input.backupCrypto ??
+    createMobileBackupCrypto(input.backupCryptoHost == null ? {} : { nativeHost: input.backupCryptoHost })
   const backupKeyRef = await resolveBackupKeyRefAtBoot({
     secureStore: input.secureStore,
+    // 原生引擎自检走引擎本身（Hermes 没有 subtle 也能过）；WebCrypto 路径仍按宿主 subtle 自检。
+    probe: backupCrypto.probe,
     ...(input.backupKeyRef === undefined ? {} : { injected: input.backupKeyRef }),
   })
-  const built = assembleFullFeaturePorts({ ...input, storage, backupKeyRef, revision })
+  const built = assembleFullFeaturePorts({ ...input, storage, backupKeyRef, revision, backupCrypto })
   /**
    * P0-05 复审第 2 条：**在开放任何业务写入之前**结清上次停在 `applying` 的导入事务。
    *

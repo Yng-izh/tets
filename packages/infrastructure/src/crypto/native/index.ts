@@ -22,8 +22,16 @@ export { createNativeBackupCrypto, type NativeBackupCryptoOptions } from './nati
 
 export {
   BACKUP_KEY_STORE_KEY,
+  BACKUP_KEY_STORE_KEY_V1,
+  createMigratingSecureStoreKeyPorts,
   createSecureStoreKeyPorts,
+  migrateBackupKeyRecord,
   removeStoredKey,
+  type BackupKeyRecordValidator,
+  type BackupKeyStoreMigrationResult,
+  type BackupKeyStoreMigrationStatus,
+  type SecureStoreKeyMigrationPorts,
+  type SecureStoreKeyMigrationPortsOptions,
   type SecureStoreKeyPortsOptions,
   type SecureStoreLike,
 } from './secureStoreKeyPorts.js'
