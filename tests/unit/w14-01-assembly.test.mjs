@@ -9,15 +9,21 @@
 //   3. 空注册表**必抛**（负向：返回一份空端口「先把流程跑通」—— `assembleMobilePorts` 就 resolve 了）；
 //   4. `describeAssembly` 里「已接 / 未接」与注册表同步，且未接的必须带 `waitingFor`；
 //   5. 槽位工厂抛错 / 缺合同成员 ⇒ 不带兜底地失败（负向：返回半成品让运行时才炸）。
+//   6. 构建期注入值 `__API_ORIGIN__` 缺失 ⇒ 装配链**加载即失败关闭**（负向：拿空地址继续跑）。
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { installTsResolve, loadTsModule } from '../helpers/dom-env.mjs'
+import { installEndpointsGlobals, installTsResolve, loadTsModule } from '../helpers/dom-env.mjs'
 
 installTsResolve()
+// 装配链（`adapters/index.ts` → … → `src/services/api/apiConfig.ts`）在**模块顶层**读构建期注入的
+// `__API_ORIGIN__`。打包时 rspack 的 DefinePlugin 会把它替换成字面量，单测直接 import `.ts` 没有打包器，
+// 于是必须由这里**模拟宿主注入**（同 wire-assembly-production / w16 的口径），值取自仓内默认官方地址。
+installEndpointsGlobals()
 
 const REPO = fileURLToPath(new URL('../../', import.meta.url))
 
@@ -440,4 +446,46 @@ test('memory 域的实现确实被适配层复用（注释里的「派生存储�
   // 领域类型只 import type，不复制字段定义
   assert.equal(/from '\.\.\/\.\.\/\.\.\/\.\.\/\.\.\/src\/features\/memory\/index\.js'/.test(source), true)
   assert.equal(typeof memoryPorts.recall, 'function')
+})
+
+// ───────────────────────── 6. 构建期注入值：缺了就是装配失败关闭（不是「拿空地址继续跑」）
+
+/**
+ * `__API_ORIGIN__` 是 rspack DefinePlugin 在打包时替换掉的标识符，而 `apiConfig.ts` 在**模块顶层**
+ * 读它（`export const DEFAULT_BASE_URL: string = __API_ORIGIN__`）。缺了不是「退化成空地址」：
+ * 装配链一加载就抛 ReferenceError，一个端口都造不出来 —— 这才是失败关闭该有的形状。
+ *
+ * 只能在新进程里钉这条：本进程的模块图已经求值过（同一 file URL 只求值一次），把全局删掉也
+ * 不会让 `apiConfig.ts` 的顶层语句重跑一遍。
+ */
+test('缺 `__API_ORIGIN__` ⇒ 装配链加载即失败关闭（ReferenceError 点名该全局，端口一个都不产出）', () => {
+  const probe = `
+    import { installTsResolve, loadTsModule } from './tests/helpers/dom-env.mjs'
+    installTsResolve()
+    const out = { assembled: false, name: null, message: '' }
+    try {
+      await loadTsModule('apps/mobile/src/shell/adapters/productionAssembly.ts')
+      out.assembled = true
+    } catch (error) {
+      out.name = error?.name ?? null
+      out.message = String(error?.message ?? error)
+    }
+    console.log('PROBE=' + JSON.stringify(out))
+  `
+  // `--import ./tests/helpers/injected.mjs` 只挂 `__ENDPOINTS__`（仓内默认口径），**故意不设**
+  // `__API_ORIGIN__` / `__INTERNAL_BUILD__` —— 复现「这台机器没有宿主注入」的情形。
+  const child = spawnSync(
+    process.execPath,
+    ['--import', './tests/helpers/injected.mjs', '--input-type=module', '--eval', probe],
+    { cwd: REPO, encoding: 'utf8' },
+  )
+  assert.equal(child.status, 0, `探针进程本身不该失败：${child.stderr}`)
+  const line = child.stdout.split('\n').find((row) => row.startsWith('PROBE='))
+  assert.ok(line !== undefined, `探针必须打印结论，实际输出：${child.stdout}`)
+  const out = JSON.parse(line.slice('PROBE='.length))
+
+  // 负向对照：把「加载即抛」换成「给个兜底默认地址」—— `assembled` 会变成 true，这里就红。
+  assert.equal(out.assembled, false, '缺 __API_ORIGIN__ 时装配链不许加载成功（那会把空地址带进运行时）')
+  assert.equal(out.name, 'ReferenceError')
+  assert.match(out.message, /__API_ORIGIN__ is not defined/)
 })

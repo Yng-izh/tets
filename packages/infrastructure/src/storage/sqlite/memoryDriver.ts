@@ -36,8 +36,28 @@ export type MemorySqliteDriver = SqliteDriverPort & {
   inTransaction(): boolean
 }
 
-export const createMemorySqliteDriver = (): MemorySqliteDriver => {
+/**
+ * 内存替身的「连接口径」开关。
+ *
+ * `transactionConnectionForeignKeys`：真机的写事务开在**一条新连接**上（expo-sqlite 的
+ * `withExclusiveTransactionAsync` 走 `Transaction.createAsync` 的 `useNewConnection: true`），
+ * 那条连接**没跑过**打开阶段的 `PRAGMA foreign_keys = ON`，而事务内设置该 PRAGMA 是 no-op
+ * ⇒ 事务连接上的外键实际是 **off**。
+ *   · `'inherit'`（默认）：事务沿用当前连接的开关（替身历史口径 —— CI 里外键因此是「开」的，
+ *     所以「靠级联清子行」的写法在替身上曾经永远是绿的）；
+ *   · `'off'`：**复刻真机形状** —— 主连接照旧 on（打开阶段设的），事务一开就切到 off，
+ *     提交/回滚后恢复。要钉「级联不生效时不许留孤儿」的用例必须用这个口径。
+ */
+export type MemorySqliteDriverOptions = {
+  readonly transactionConnectionForeignKeys?: 'inherit' | 'off'
+}
+
+export const createMemorySqliteDriver = (options: MemorySqliteDriverOptions = {}): MemorySqliteDriver => {
   const engine = new MemorySqliteEngine()
+  const transactionForeignKeys = options.transactionConnectionForeignKeys ?? 'inherit'
+  const setForeignKeys = (enabled: boolean): void => {
+    engine.execute({ kind: 'pragma', name: 'foreign_keys', flag: enabled }, [])
+  }
   let closed = false
   /** 串行队列的队尾：`transaction()` 排队执行，保证同一连接上的事务不交错。 */
   let tail: Promise<void> = Promise.resolve()
@@ -53,6 +73,17 @@ export const createMemorySqliteDriver = (): MemorySqliteDriver => {
     const statement = parseSingleStatement(sql)
     const all = async (params: SqlParams = []): Promise<SqlRow[]> => {
       assertOpen()
+      if (statement.kind === 'pragma') {
+        // `PRAGMA foreign_keys` 在真 SQLite 里是**只读查询**（返回一行一列）。替身以前只会「忽略」，
+        // 于是驱动层「读回校验」在这边永远做不成 —— 那正是「以为外键开着」的第二个来源。
+        if (statement.flag !== null) {
+          throw new SqliteError('sql-unsupported', 'PRAGMA 写入请用 run()/exec()（all()/get() 只读）')
+        }
+        if (statement.name !== 'foreign_keys') {
+          throw new SqliteError('sql-unsupported', `不支持的 PRAGMA ${statement.name}（只支持 foreign_keys）`)
+        }
+        return [{ foreign_keys: engine.foreignKeys ? 1 : 0 }]
+      }
       if (statement.kind !== 'select') {
         throw new SqliteError('sql-unsupported', 'all()/get() 只能用于 SELECT（写语句用 run()）')
       }
@@ -88,6 +119,13 @@ export const createMemorySqliteDriver = (): MemorySqliteDriver => {
     assertOpen()
     const run = async (): Promise<T> => {
       engine.execute({ kind: 'begin' }, [])
+      // 真机口径（'off'）：事务连接是**新连接**，没跑过打开阶段那条 PRAGMA ⇒ 外键关着。
+      // `foreign_keys` 是连接属性、不是事务数据，事务快照不会带它，所以这里自己记下主连接的值，
+      // 提交/回滚后恢复（否则「事务里关了一次」会一直关到进程结束，替身反而比真机更松）。
+      const connectionForeignKeys = engine.foreignKeys
+      if (transactionForeignKeys === 'off') {
+        setForeignKeys(false)
+      }
       const scope: SqliteTransactionScope = {
         exec: async (sql: string): Promise<void> => {
           for (const statement of parseSql(sql)) {
@@ -106,6 +144,11 @@ export const createMemorySqliteDriver = (): MemorySqliteDriver => {
           engine.execute({ kind: 'rollback' }, [])
         }
         throw error
+      } finally {
+        // 只在「本驱动自己切过」的口径下恢复：`inherit` 时事务体自己改的 PRAGMA 原样保留。
+        if (transactionForeignKeys === 'off' && engine.foreignKeys !== connectionForeignKeys) {
+          setForeignKeys(connectionForeignKeys)
+        }
       }
     }
     const previous = tail

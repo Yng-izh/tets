@@ -22,6 +22,7 @@ import {
 } from '../../../services/chat/storage/integrity.js'
 import type { SessionRepositoryWithFiles, StoredFile } from '../../../services/chat/storage/sessionRepository.js'
 import type { Session, SessionSummary } from '../../../services/chat/types.js'
+import { runInTransaction } from './driver.js'
 import type { SqlParams, SqlRow, SqlValue, SqliteDriverPort, SqliteTransactionScope } from './driver.js'
 import { assertSupportedSchemaVersion, tableSchemaVersion } from './schema.js'
 import type { ContentAddressedStorePort } from '@jingluo/contracts/files'
@@ -865,9 +866,14 @@ export const createSqliteSessionRepository = (
   }
 
   /**
-   * 清理「这次保存之后已经没人引用」的附件元数据（原件随 `ON DELETE CASCADE` 一起走）。
+   * 清理「这次保存之后已经没人引用」的附件：元数据 + 原件行 + 正文行。
    * 判定必须跨会话：共用附件只要还有一个引用就不能删。
    * 合同的 `KD-FILE-ORPHAN-ON-REPLACE` / `DELETE-FILE-CLEANUP` 都在钉这条。
+   *
+   * 子表**显式删**（`file_objects` / `attachment_texts` 虽然写了 `ON DELETE CASCADE`）：
+   * 写事务在真机上是开在新连接上的，那条连接外键 off，级联不会发生 —— 依赖它就会留下
+   * 「指向不存在元数据的幽灵原件 / 正文行」，读路径会读到一份没有主人的字节。
+   * 删序照 `schema.ts` 的外键方向：子表在前，`attachment_meta` 最后。
    */
   const dropUnreferencedAttachments = async (
     scope: SqliteTransactionScope,
@@ -886,6 +892,9 @@ export const createSqliteSessionRepository = (
       if (other !== undefined) {
         continue
       }
+      // 先删两只子表再删元数据行：不依赖级联（理由见本函数文档头）。
+      await run(scope, 'DELETE FROM file_objects WHERE attachment_id = ?', [attachmentId])
+      await run(scope, 'DELETE FROM attachment_texts WHERE attachment_id = ?', [attachmentId])
       await run(scope, 'DELETE FROM attachment_meta WHERE id = ?', [attachmentId])
     }
   }
@@ -903,13 +912,13 @@ export const createSqliteSessionRepository = (
     const envelope: Record<string, unknown> = { ...raw }
     delete envelope.messages
 
-    // 事务在这里同步开（`driver.transaction` 在调用瞬间就拿到串行队列的位次），
+    // 事务在这里同步开（`runInTransaction` 在调用瞬间就拿到串行队列的位次），
     // 这样「谁先发起谁先写」是可复现的（合同 LWW-* 系列就是钉这个顺序）。
-    await driver.transaction(async (scope) => {
+    await runInTransaction(driver, async (scope) => {
       const provided = await readProvidedFiles(files)
 
       // P0-02：原件先落盘（内容寻址仓 + 回读校验），再写引用。
-      // 为什么放在事务**内**而不是事务之前：`driver.transaction` 在调用瞬间取队列位次，
+      // 为什么放在事务**内**而不是事务之前：`runInTransaction` 在调用瞬间取队列位次，
       // 这个位次就是本仓储 last-write-wins 语义的一部分；把 Blob 读取/落盘挪到事务外会改变
       // 「谁先发起谁先写」的可复现性。代价是文件 IO 期间持有写事务（真机上会挡住别的写者），
       // 换来的是**引用与对象不会错位**：事务回滚最多留一个孤儿对象（GC 回收），绝不会留下
@@ -1004,7 +1013,7 @@ export const createSqliteSessionRepository = (
   }
 
   const pinSession = async (id: string, pinnedAt: number | undefined): Promise<void> => {
-    await driver.transaction(async (scope) => {
+    await runInTransaction(driver, async (scope) => {
       await mutateEnvelope(scope, id, (envelope) => {
         if (pinnedAt === undefined) {
           delete envelope.pinnedAt
@@ -1016,7 +1025,7 @@ export const createSqliteSessionRepository = (
   }
 
   const renameSession = async (id: string, title: string): Promise<void> => {
-    await driver.transaction(async (scope) => {
+    await runInTransaction(driver, async (scope) => {
       await mutateEnvelope(scope, id, (envelope) => {
         // 合同 RENAME 明确「updatedAt 不刷新」：只改标题，其余字段一个都不动。
         envelope.title = title
@@ -1024,11 +1033,39 @@ export const createSqliteSessionRepository = (
     })
   }
 
+  /**
+   * 删会话：**显式按序删子表**，一行都不指望 `ON DELETE CASCADE`。
+   *
+   * 为什么不能靠级联：`PRAGMA foreign_keys` 是**连接级**属性，而写事务开在一条**新连接**上
+   * （expo-sqlite `withExclusiveTransactionAsync` → `useNewConnection: true`），那条连接没跑过
+   * 打开阶段的 `PRAGMA foreign_keys = ON`，事务内设置又是 no-op ⇒ 事务里级联根本没触发。
+   * 真机上「会话行删了、子行全留下」就是这么来的：消息 / 块 / 附件引用 / 草稿 / 派生记忆全成孤儿。
+   *
+   * 删序（叶子 → 主干 → 会话行）：`message_blocks` / `message_attachments` 指向 `messages`，
+   * 必须先走；`attachment_meta` 由 `dropUnreferencedAttachments` 在最后按引用计数清。
+   * 每一步都按 session_id / message_key 过滤，重复执行无副作用（幂等）。
+   */
   const deleteSession = async (sessionId: string): Promise<void> => {
-    await driver.transaction(async (scope) => {
+    await runInTransaction(driver, async (scope) => {
       const previousRefs = await collectReferencedIds(scope, sessionId)
-      // 删会话行 → 外键级联清消息/块/引用（依赖 `PRAGMA foreign_keys = ON`，见 schema.ts 第一条语句）。
+      // ① 消息派生行。`message_blocks` 没有 session_id 列，只能按 message_key 逐条清。
+      const messages = await all(scope, 'SELECT message_key FROM messages WHERE session_id = ?', [sessionId])
+      for (const row of messages) {
+        const messageKey = asText(row.message_key, 'messages.message_key')
+        await run(scope, 'DELETE FROM message_blocks WHERE message_key = ?', [messageKey])
+        await run(scope, 'DELETE FROM message_attachments WHERE message_key = ?', [messageKey])
+      }
+      // ② 引用行兜底：`message_attachments` 自带 session_id，历史坏行（message_key 已不在
+      //    messages 里）也会被这一句带走 —— 级联那条路在事务连接上根本不存在。
+      await run(scope, 'DELETE FROM message_attachments WHERE session_id = ?', [sessionId])
+      // ③ 主干消息。
+      await run(scope, 'DELETE FROM messages WHERE session_id = ?', [sessionId])
+      // ④ 其它以 sessions(id) 为父的派生子表：外键 off 时它们同样不会被级联清掉。
+      await run(scope, 'DELETE FROM drafts WHERE session_id = ?', [sessionId])
+      await run(scope, 'DELETE FROM session_memory WHERE session_id = ?', [sessionId])
+      // ⑤ 会话行本身。
       await run(scope, 'DELETE FROM sessions WHERE id = ?', [sessionId])
+      // ⑥ 最后清「已经没人引用」的附件（元数据 + 原件行 + 正文行，见 dropUnreferencedAttachments）。
       await dropUnreferencedAttachments(scope, previousRefs, new Set())
     })
   }

@@ -8,7 +8,7 @@
 //      失败不推进 `coveredWriteSeq`；错过窗口必须上报（不静默）。
 //   ③ S07-L2 `operationLogJournal.appendWithMainWrite`：日志与主记录**同事务**（回滚一起消失）。
 //   ④ L1 `readConsistent`：快照采集跑在同一个读事务里，不再靠事务外前后 revision 比对。
-//   ⑤ 缺 store / driver / schema 时**装配失败关闭**并给真实原因（不静默跳过）。
+//   ⑤ 缺 store / driver / schema / 墓碑读口（`readTombstones`）时**装配失败关闭**并给真实原因（不静默跳过）。
 //
 //   node --import ./tests/helpers/injected.mjs --test tests/unit/wire-assembly-*.test.mjs
 import assert from 'node:assert/strict'
@@ -157,6 +157,13 @@ const createMemoryPlatformAdapters = () => {
   }
 }
 
+/**
+ * 旧墓碑读口（P0-03 / S06）：装配的**必填能力**，真机由宿主注入。
+ * 「这台机一条都没删过」也要**显式**声明成空集 —— 不许让「没注入」顺带等于「没删过」；
+ * 真缺了必须失败关闭并点名它（见 ① S05「缺 readTombstones ⇒ 拒绝装配」那条负向用例）。
+ */
+const noTombstones = async () => []
+
 /** 造一份「已 applySqliteSchema 的宿主环境」—— 与真机启动时装配拿到的入参同形。 */
 const createHost = async () => {
   const driver = createMemorySqliteDriver()
@@ -174,6 +181,8 @@ const createHost = async () => {
       files,
       adapters: createMemoryPlatformAdapters(),
       baseUrl: 'https://consume.example.com',
+      // 宿主注入的墓碑读口（必填能力，不是可选装饰）
+      readTombstones: noTombstones,
     },
   }
 }
@@ -348,6 +357,8 @@ test('① S05 装配顺序：迁移排在所有 session repository 读路径之�
     files,
     adapters: createMemoryPlatformAdapters(),
     baseUrl: 'https://consume.example.com',
+    // 墓碑读口是装配的必填能力：不传就不是「本机没删过什么」，而是「读不出来」（失败关闭）
+    readTombstones: noTombstones,
     onWireEvent: (event) => events.push(event),
   })
   assert.ok(env.ports !== undefined)
@@ -368,6 +379,43 @@ test('① S05 装配顺序：迁移排在所有 session repository 读路径之�
     await driver.prepare('SELECT storage_path FROM file_objects WHERE attachment_id = ?')
   ).get(['att-boot'])
   assert.ok(row.storage_path !== null && row.storage_path !== undefined, '装配期必须真的跑完迁移')
+})
+
+test('① S05 装配失败关闭：没注入墓碑读口（readTombstones）⇒ 拒绝装配并点名它', async () => {
+  // 负向对照（本用例就是负向的那一半）：
+  //   「没注入读口」曾被当成「本机一条都没删过」—— 于是恢复判定照空集继续跑，
+  //   删除过的记录被迁回来、用户以为删掉的东西复活。正确的做法是**拒绝启动**：
+  //   没有墓碑读口就没有「谁被删过」的事实来源，失败关闭比猜一个空集安全。
+  const { base } = await createHost()
+  // 主库里有待迁旧 BLOB ⇒ 装配期一定会走「操作前保护点」（保护点要覆盖墓碑快照）。
+  await seedLegacyFileObject(base.driver, 'att-no-tombstones', utf8('有旧数据就必须过保护点'))
+
+  let thrown
+  await assert.rejects(
+    () =>
+      assembly.assembleFullMobileEnvironment({
+        platform: base.platform,
+        driver: base.driver,
+        durableFiles: base.durableFiles,
+        network: base.network,
+        secureStore: base.secureStore,
+        files: base.files,
+        adapters: base.adapters,
+        baseUrl: base.baseUrl,
+        // 故意不传 readTombstones
+      }),
+    (error) => {
+      thrown = error
+      return true
+    },
+    '缺墓碑读口时装配必须失败关闭，不许装配出一套「读不到删除记录」的运行环境',
+  )
+
+  // ① 失败档位要有分类码，不是一句含糊的「启动失败」
+  assert.equal(thrown.code, 'protection-unavailable', `必须是保护点不可得，实际：${thrown.code}`)
+  // ② 原因必须**点名**缺的那件能力（grep readTombstones 就能定位到注入点）
+  assert.match(thrown.message, /readTombstones/, '原因必须点名 readTombstones')
+  assert.match(thrown.message, /旧墓碑/, '原因必须说清是墓碑读不出来，而不是「没有删除」')
 })
 
 // ═════════════════════════ ② S07-L3：调度器 + 执行器

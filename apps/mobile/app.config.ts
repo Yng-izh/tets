@@ -99,6 +99,16 @@ export default {
     // S02：原生备份加密引擎的 config plugin（node:crypto 形状的 JSI 实现；
     // 没有它 prebuild 出来的工程里没有这个原生模块，加密备份在设备上直接不可用）。
     'react-native-quick-crypto',
+    // P2：「改了仓库根 src/ 却把旧 JS 打进 APK」的假缓存坑。
+    // RN Gradle Plugin 的 bundle 任务只把 apps/mobile 那棵树当输入，共享层（仓库根 src/、
+    // packages/）不在输入指纹里 → 改共享层后 gradle 判 UP-TO-DATE、包内还是旧 JS。
+    // 这个插件在 prebuild 之后把 plugins/android/shared-source-bundle-inputs.gradle 内联进
+    // 生成的 android/app/build.gradle；不经过 prebuild 的场合由
+    // scripts/patch-android-bundle-inputs.mjs 补（scripts/build-android-release.sh 每次都会跑）。
+    [
+      './plugins/withSharedSourceBundleInputs.ts',
+      { snippetPath: path.join(repoRoot, 'apps/mobile/plugins/android/shared-source-bundle-inputs.gradle') },
+    ],
   ],
   experiments: { typedRoutes: true },
   extra: {

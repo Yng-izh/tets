@@ -20,6 +20,11 @@
  * **单连接串行**保证安全 —— `driver.transaction` 在同一连接上串行执行事务体，第二笔事务的
  * 回调在第一笔结束之后才开始。所以同一实例上不会出现「两笔事务同时改作用域」。
  * 真正需要跨事务并行写的地方要各自拿一个执行器实例（`createSqlExecutor` 每个 feature 调一次）。
+ *
+ * **P0-FK**：事务改经 `runInTransaction` 开（不再直接 `driver.transaction`）。理由不是洁癖：
+ * 真机的事务开在**新连接**上，那条连接 `PRAGMA foreign_keys` 是 off，级联不生效；统一入口会在
+ * 事务内实测这个值并记录，`exec`/`query` 这一层也就没有「假设级联在」的余地（本适配器的语句
+ * 全是显式删除：`DELETE FROM session_memory WHERE session_id = ?` 之类，不依赖级联）。
  */
 import type {
   SqlParams,
@@ -27,6 +32,7 @@ import type {
   SqliteStatement,
   SqliteTransactionScope,
 } from '@jingluo/infrastructure/storage/sqlite'
+import { runInTransaction } from '@jingluo/infrastructure/storage/sqlite'
 import type { SqlExecutorPort } from '../../../../../src/features/memory/index.js'
 
 const toParams = (params: readonly unknown[] | undefined): SqlParams =>
@@ -52,7 +58,7 @@ export const createSqlExecutor = (driver: SqliteDriverPort): SqlExecutorPort => 
       return (await statement.all(toParams(params))) as unknown as readonly T[]
     },
     transaction: async <T,>(work: () => Promise<T>): Promise<T> =>
-      driver.transaction(async (tx: SqliteTransactionScope) => {
+      runInTransaction(driver, async (tx: SqliteTransactionScope) => {
         const previous = scope
         scope = tx
         try {

@@ -13,6 +13,9 @@
  *  · 没有静默兜底：所有失败都是抛 `SqliteError`，不存在「返回空数组当没查到」的降级路径（数据安全优先）。
  */
 
+// 注（P0-FK）：本文件除了端口形状，还持有「外键实测 + 统一事务入口」这一小块运行时代码 ——
+// 它零依赖、零平台代码，放在端口旁边是为了让 `driver.transaction` 的调用方拿不到「级联一定在」的错觉。
+
 /**
  * 允许绑定/返回的值。
  * 为什么没有 boolean / Date / Blob：SQLite 没有这两种类型 —— 布尔存 0/1（`CHECK (x IN (0, 1))` 兜住），
@@ -92,3 +95,123 @@ export class SqliteError extends Error {
 /** 守卫：`isSqliteError(error, 'constraint-foreign-key')`。缩小类型后调用方可安全读 code。 */
 export const isSqliteError = (error: unknown, code?: SqliteErrorCode): error is SqliteError =>
   error instanceof SqliteError && (code === undefined || error.code === code)
+
+// ───────────────────── 外键实测与统一事务入口（P0-FK） ─────────────────────
+//
+// 为什么端口文件里会出现「实现」：`PRAGMA foreign_keys` 是**连接级**属性，SQLite 默认关闭；
+// 而真机的写事务开在**一条新连接**上（expo-sqlite 的 `withExclusiveTransactionAsync` →
+// `Transaction.createAsync({ useNewConnection: true })`），那条连接没跑过打开阶段的
+// `PRAGMA foreign_keys = ON`，事务内再设这个 PRAGMA 又是 no-op。于是：
+//
+//   **事务里 `ON DELETE CASCADE` 不能当真** —— 删父行不级联，子行原样留下（孤儿）。
+//
+// 下面这块把这件事从「口头约定」变成可观测事实，且成本只有每笔事务一次只读 PRAGMA：
+//   · `probeForeignKeys` 在事务内**实测**（不看我们发过什么 PRAGMA，也不猜驱动实现）；
+//   · `runInTransaction` 是全仓**唯一**允许上层用的事务入口：它把实测值直接交给事务体，
+//     业务层因此没有「假设级联在」的余地（OFF 时也只能走显式清理）；
+//   · OFF 观测进一张**有界**表，运行期与用例都能读（不刷屏、也不吞掉）。
+
+/** 事务连接上 `PRAGMA foreign_keys` 的**实测**状态。只有两值：测不出来一律按 `'off'`（保守）。 */
+export type SqliteForeignKeyState = 'on' | 'off'
+
+/** 一次「事务连接上外键是关的」观测。 */
+export type SqliteForeignKeysOffObservation = {
+  readonly state: 'off'
+  /** 哪条入口观测到的（`transaction` / `withExclusiveTransactionAsync` / `withTransactionAsync`）。 */
+  readonly source: string
+  /** 观测时刻（毫秒）。 */
+  readonly at: number
+}
+
+/** 观测表容量：只留最近 N 条。诊断面不允许无界增长。 */
+export const FOREIGN_KEYS_OFF_OBSERVATION_CAPACITY = 16
+
+/** 读外键状态的语句文本：驱动、替身、用例共用一份，避免抄错（抄错就是「测了个空」）。 */
+export const FOREIGN_KEYS_PRAGMA = 'PRAGMA foreign_keys'
+
+const foreignKeysOffLog: SqliteForeignKeysOffObservation[] = []
+
+/** 记一条 OFF 观测（超过容量丢最旧的）。生产驱动与替身都走这一处，口径只有一份。 */
+export const recordForeignKeysOffObservation = (observation: SqliteForeignKeysOffObservation): void => {
+  foreignKeysOffLog.push(observation)
+  while (foreignKeysOffLog.length > FOREIGN_KEYS_OFF_OBSERVATION_CAPACITY) {
+    foreignKeysOffLog.shift()
+  }
+}
+
+/** 最近的 OFF 观测（拷贝：调用方改不动内部表）。 */
+export const foreignKeysOffObservations = (): readonly SqliteForeignKeysOffObservation[] => [...foreignKeysOffLog]
+
+/** 清空观测表（用例之间隔离）。 */
+export const clearForeignKeysOffObservations = (): void => {
+  foreignKeysOffLog.length = 0
+}
+
+/**
+ * 读回的行 → 状态。
+ *
+ * 真机与替身都返回一行一列（`foreign_keys: 1 | 0`），但列名大小写不保证，所以取**第一列**。
+ * 读不到行、或读出的不是 0/1，一律按 `'off'`：外键关着最坏是「业务层多删几行」，
+ * 把它猜成开着才会留下孤儿（那正是这次要根治的故障形态）。
+ */
+export const foreignKeysStateOf = (rows: readonly SqlRow[]): SqliteForeignKeyState => {
+  const first = rows[0]
+  if (first === undefined) {
+    return 'off'
+  }
+  const value = Object.values(first)[0]
+  return value === 1 || value === '1' ? 'on' : 'off'
+}
+
+/**
+ * 在给定执行面上**实测**外键状态。传入事务 scope = 量的是这条事务连接的状态（这才是关键那位）。
+ *
+ * 读失败不抛：这是一次诊断性读取，而业务写路径本身已经不依赖级联（OFF 也删得干净）。
+ * 为了「量不出来」把整笔事务炸掉，等于让一个观测点决定数据能不能写。
+ */
+export const probeForeignKeys = async (
+  scope: Pick<SqliteTransactionScope, 'prepare'>,
+): Promise<SqliteForeignKeyState> => {
+  try {
+    const statement = await scope.prepare(FOREIGN_KEYS_PRAGMA)
+    return foreignKeysStateOf(await statement.all())
+  } catch {
+    return 'off'
+  }
+}
+
+export type RunInTransactionOptions = {
+  /** 观测时钟（默认 `Date.now`）。注入是为了让用例断言得到稳定时刻。 */
+  readonly now?: () => number
+  /** OFF 时额外出一次回调（接线层可拿来上报）；观测表无论如何都会记。 */
+  readonly onForeignKeysOff?: (observation: SqliteForeignKeysOffObservation) => void
+}
+
+/**
+ * **全仓唯一的写事务入口**：`work` 拿到的 `foreignKeys` 是这次事务连接上**实测**的值。
+ *
+ * 为什么不许上层直接 `driver.transaction`：级联是否生效取决于这个实测值，而它既不是常量
+ * （真机排他事务上是 off、单测替身默认是 on），也不在端口形状里 —— 只有进来量一次才知道。
+ * 把它作为参数交给事务体，业务代码就没有「假设级联在」的余地；这也正是
+ * `deleteSession` / `dropUnreferencedAttachments` 一律显式按序删子表的原因。
+ *
+ * 排他/非排他两条驱动分支都走这里：排他事务量与业务语句落在同一个 `txn` 上，非排他落在连接上。
+ */
+export const runInTransaction = async <T>(
+  driver: SqliteDriverPort,
+  work: (scope: SqliteTransactionScope, foreignKeys: SqliteForeignKeyState) => Promise<T>,
+  options: RunInTransactionOptions = {},
+): Promise<T> =>
+  driver.transaction(async (scope) => {
+    const foreignKeys = await probeForeignKeys(scope)
+    if (foreignKeys === 'off') {
+      const observation: SqliteForeignKeysOffObservation = {
+        state: 'off',
+        source: 'transaction',
+        at: (options.now ?? Date.now)(),
+      }
+      recordForeignKeysOffObservation(observation)
+      options.onForeignKeysOff?.(observation)
+    }
+    return work(scope, foreignKeys)
+  })
