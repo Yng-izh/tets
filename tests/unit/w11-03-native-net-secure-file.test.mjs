@@ -12,7 +12,7 @@
 //   · `negatives`：**故意去掉某道防护的实现**必须让同一个检查变红 —— 没有这一组，
 //     那些「必须抛」的断言只证明了代码跑得起来，证明不了防护真的在挡。
 //
-// 另有两块静态边界：三个文件各自只 import 自己那个原生模块，且 `src/**` 其他文件零引用。
+// 另有两块静态边界：三个文件各自只 import 自己那个原生模块，且 `src/**` 与 `packages/infrastructure/**` 其他文件零引用。
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
@@ -23,7 +23,12 @@ import { ROOT, inlineModule, installTsResolve, loadTsModule } from '../helpers/d
 const NATIVE_DIR = 'src/infrastructure/platform/native'
 const NET_FILE = `${NATIVE_DIR}/netSseNative.ts`
 const SECURE_FILE = `${NATIVE_DIR}/secureStoreNative.ts`
-const FILE_FILE = `${NATIVE_DIR}/filePortNative.ts`
+// Phase 2 起实现已下沉到 @jingluo/infrastructure：`src/infrastructure/platform/native/filePortNative.ts`
+// 只剩一行 `export *` 门面，**真实现与被测文件都是包内那份**，所以边界扫描跟着实现走
+// （门禁 PLATFORM_ISOLATION 也把 expo-file-system 登记在 packages/infrastructure/src/filesystem/native.ts）。
+const FILE_FILE = 'packages/infrastructure/src/filesystem/native.ts'
+/** 过渡期门面：行为用例也顺带证明「门面对外等价」（同一套替身导向包内实现）。 */
+const FILE_FACADE = `${NATIVE_DIR}/filePortNative.ts`
 
 // 原生模块不在本树的 node_modules 里（装在 apps/mobile）：用 data: 模块顶上，
 // 让三个文件在**默认注入**（不传 module 选项）时也能被求值。用例自己注入替身做断言。
@@ -725,6 +730,12 @@ const importsOf = (source) =>
 
 const NON_RELATIVE = (list) => list.filter((spec) => !spec.startsWith('.'))
 
+/**
+ * 裸包里只保留「平台模块」：`@jingluo/*` 是零依赖纯 TS 契约/基础设施包（MONO-CONTRACTS-ZERO 守着，
+ * 不含任何 expo/* 平台库），native 文件 import 它不构成平台耦合，所以从这条边界里排除。
+ */
+const NON_PLATFORM = (list) => NON_RELATIVE(list).filter((spec) => !spec.startsWith('@jingluo/'))
+
 const walkSources = (relativeDir) => {
   const out = []
   for (const entry of readdirSync(path.join(ROOT, relativeDir), { withFileTypes: true })) {
@@ -752,14 +763,14 @@ test('W11-03 边界：每个 native 文件只 import 自己那个原生模块', 
     [FILE_FILE]: readFileSync(path.join(ROOT, FILE_FILE), 'utf8')
   }
 
-  assert.deepEqual(NON_RELATIVE(importsOf(sources[NET_FILE])), [], 'netSseNative 不该 import 任何外部包')
+  assert.deepEqual(NON_PLATFORM(importsOf(sources[NET_FILE])), [], 'netSseNative 不该 import 任何外部包')
   assert.deepEqual(
-    NON_RELATIVE(importsOf(sources[SECURE_FILE])),
+    NON_PLATFORM(importsOf(sources[SECURE_FILE])),
     ['expo-secure-store'],
     'secureStoreNative 只许 import expo-secure-store'
   )
   assert.deepEqual(
-    NON_RELATIVE(importsOf(sources[FILE_FILE])),
+    NON_PLATFORM(importsOf(sources[FILE_FILE])),
     ['expo-file-system'],
     'filePortNative 只许 import expo-file-system'
   )
@@ -772,10 +783,12 @@ test('W11-03 边界：每个 native 文件只 import 自己那个原生模块', 
 })
 
 test('W11-03 边界：src/** 其他文件零引用（含负向对照）', () => {
-  const entries = walkSources('src')
+  const entries = [...walkSources('src'), ...walkSources('packages/infrastructure/src')]
 
   assert.deepEqual(importersOf(entries, 'expo-secure-store'), [SECURE_FILE])
   assert.deepEqual(importersOf(entries, 'expo-file-system'), [FILE_FILE])
+  // 门面自己不许再 import 平台库（它只 export * 包内实现）
+  assert.deepEqual(importersOf(entries, 'expo-file-system').includes(FILE_FACADE), false)
 
   // 负向对照：往同一份清单里注入一个违规引用，扫描器必须抓到它（上面的绿不是空转）
   const poisoned = [...entries, { path: 'src/rogue.ts', source: "import { getItemAsync } from 'expo-secure-store'" }]

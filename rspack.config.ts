@@ -154,6 +154,13 @@ export const createConfig = ({
   lazyCompilation: false,
   resolve: {
     extensions: ['.tsx', '.ts', '.js'],
+    // Phase 2：packages/* 之间用 @jingluo/* 裸包名互相引用（门禁 MONO-CROSS-PKG-REL 禁止跨包相对路径）。
+    // 本仓库刻意不跑 pnpm install 建立 workspace 链接，所以 bundler 侧必须自己映射到源码目录。
+    alias: {
+      '@jingluo/contracts': path.resolve(root, 'packages/contracts/src'),
+      '@jingluo/core': path.resolve(root, 'packages/core/src'),
+      '@jingluo/infrastructure': path.resolve(root, 'packages/infrastructure/src'),
+    },
     // 将 .js 导入路径解析到同名 .ts、.tsx 或 .js 文件
     extensionAlias: { '.js': ['.ts', '.tsx', '.js'] },
   },

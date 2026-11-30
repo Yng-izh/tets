@@ -1,0 +1,129 @@
+/**
+ * F08 attachments：附件元数据、原件引用、解析结果、上传状态（端口与 DTO）。
+ *
+ * 为什么这一层只谈端口：原件在浏览器里是 IndexedDB、在将来的 SQLite 仓库里是另一套事务、
+ * 在测试里是内存 Map。把 IO 全部收进 `AttachmentPorts` 之后，引用计数、解析分批、缺原件降级
+ * 这些**会出错的地方**才有无需浏览器的确定行为。
+ *
+ * 关键不变量（后面每个模块都依赖它）：
+ *   1. 附件 id 由**原件内容摘要**决定（`att:<sha256>`），因此「同一份原件」全库只有一份；
+ *   2. 引用单位是 (会话 id, 消息 id)，**不是分支路径** —— 一条消息可能同时属于多个分支
+ *      （同父的兄弟子树共享祖先），按分支路径计数会在切换分支时把原件删掉（跨分支不安全）；
+ *   3. 缺原件是合法状态，但必须**可见**：解析返回 `missing-original`，解析结果不产出空文本。
+ */
+
+import type { HashFn } from '@jingluo/contracts/attachments'
+import { ATTACHMENT_LIMITS } from '@jingluo/contracts/limits'
+
+/** 附件元数据；`id` 与 `sha256` 一一对应。 */
+export type AttachmentMeta = {
+  /** `att:<sha256>`；同一份原件只存一次 */
+  id: string
+  /** 原始文件名（缺原件时界面靠它降级展示，不得为空） */
+  name: string
+  mimeType: string
+  /** 原文字节数 */
+  size: number
+  /** 小写十六进制 SHA-256（64 位） */
+  sha256: string
+}
+
+/** 解析进度：`cursor` 是已消费的字节数，`done` 为真才代表文本完整。 */
+export type ParseProgress = {
+  attachmentId: string
+  cursor: number
+  text: string
+  /**
+   * 上一批末尾不完整的 UTF-8 字节（十六进制）。
+   * 为什么必须存它：批次按字节切，多字节字符会被切开；不带尾巴续解析会得到 U+FFFD，
+   * 使「取消后恢复」的结果与一次跑完不一致 —— 那等于恢复是假的。
+   */
+  carryHex: string
+  done: boolean
+}
+
+/** 附件引用：一条消息引用一份原件。 */
+export type AttachmentRef = {
+  attachmentId: string
+  sessionId: string
+  messageId: string
+}
+
+export type MissingOriginalReason = 'original-missing' | 'hash-mismatch'
+
+/**
+ * 解析/展示侧的附件状态。`missing` 分支没有 `bytes` 字段 —— 类型上就拿不到「空字节」，
+ * 调用方无法把缺原件当成空文件用（E10）。
+ */
+export type ResolvedAttachment =
+  | { state: 'present'; meta: AttachmentMeta; bytes: Uint8Array }
+  | { state: 'missing'; meta: AttachmentMeta; reason: MissingOriginalReason; label: string }
+
+export type AttachmentLimits = {
+  /** 单份原件上限（字节）；超限整份拒绝 */
+  maxOriginalBytes: number
+  /** 解析批次大小（字节）：分批是为了可取消 / 可恢复，不是为了省内存 */
+  parseBatchBytes: number
+  /** 解析文本上限（字符）；超限拒绝而不是静默截断 */
+  maxParsedChars: number
+}
+
+/** 默认值与生产口径一致（上传上限沿用 `ATTACHMENT_LIMITS.maxSizeMb`，真源见 `@jingluo/contracts/limits`）。 */
+export const DEFAULT_ATTACHMENT_LIMITS: AttachmentLimits = {
+  maxOriginalBytes: ATTACHMENT_LIMITS.maxSizeMb * 1024 * 1024,
+  parseBatchBytes: 64 * 1024,
+  /** 约 400 万字符：远超一份可读文档的正文，只拦「把二进制当文本」这类误用 */
+  maxParsedChars: 4_000_000,
+}
+
+/**
+ * 存储端口（元数据 / 原件 / 解析进度 / 服务端 file_id）。
+ * 所有写操作必须**幂等**：同一 id 重复写视作覆盖同一份内容（id 由摘要决定）。
+ */
+export type AttachmentPorts = {
+  readMeta: (attachmentId: string) => Promise<AttachmentMeta | undefined>
+  writeMeta: (meta: AttachmentMeta) => Promise<void>
+  /** 读原件字节；被释放 / 从未写入时返回 undefined */
+  readOriginal: (attachmentId: string) => Promise<Uint8Array | undefined>
+  writeOriginal: (attachmentId: string, bytes: Uint8Array) => Promise<void>
+  /** 只在引用计数归零且没有进行中的解析时调用 */
+  deleteOriginal: (attachmentId: string) => Promise<void>
+  readParseProgress: (attachmentId: string) => Promise<ParseProgress | undefined>
+  saveParseProgress: (progress: ParseProgress) => Promise<void>
+  readServerId: (attachmentId: string) => Promise<string | undefined>
+  saveServerId: (attachmentId: string, serverId: string) => Promise<void>
+}
+
+/** 引用表端口：计数状态由 `refCounts.ts` 的纯函数计算，这里只负责持久化。 */
+export type AttachmentRefPort = {
+  readAll: () => Promise<readonly AttachmentRef[]>
+  add: (ref: AttachmentRef) => Promise<void>
+  /** 逐条删除；不存在的引用视为已删除（幂等） */
+  remove: (refs: readonly AttachmentRef[]) => Promise<void>
+}
+
+/** 收录原件的入参：引用坐标与原件内容一起给，避免「先收原件再想起来是谁在用」。 */
+export type AddAttachmentInput = {
+  sessionId: string
+  messageId: string
+  name: string
+  mimeType: string
+  bytes: Uint8Array
+}
+
+export type AddAttachmentResult = {
+  meta: AttachmentMeta
+  reference: AttachmentRef
+  /** added = 首次落盘；deduplicated = 同一份原件已存在，本次只补登引用 */
+  status: 'added' | 'deduplicated'
+}
+
+export type AttachmentDeps = {
+  port: AttachmentPorts
+  refs: AttachmentRefPort
+  /** 摘要函数必须由调用方注入：本层不直接摸 WebCrypto / node:crypto */
+  hash: HashFn
+  limits?: AttachmentLimits
+  /** 批次之间让出宏任务（生产默认 setTimeout 0）；测试注入空实现以保持确定性 */
+  yieldTo?: () => Promise<void>
+}

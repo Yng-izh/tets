@@ -60,6 +60,26 @@ export const resolveTypescript = (specifier, parentURL) => {
   return existsSync(target) ? pathToFileURL(target).href : null
 }
 
+/**
+ * `@jingluo/<pkg>[/<sub>]` → `packages/<pkg>/src/<sub|index>.ts`（返回 null = 不归这条规则管）。
+ *
+ * 为什么需要（Phase 2 起）：仓库**没有 workspace 链接**（不许 install），所以 `@jingluo/*` 这种
+ * 裸包名只在 tsc 的 `paths` 下能解析；运行期（`node --test` 直接 import `packages/**` 里的实现）
+ * 没有任何解析器认它 —— 一 import 就是 ERR_MODULE_NOT_FOUND。包边界门禁 `MONO-CROSS-PKG-REL`
+ * 又禁止用相对路径逃出包根去够兄弟包，于是「裸包名」是唯一合法写法，这里必须补上同口径映射。
+ * 映射为 null 时不接管，真实 node_modules 里的同名包照常生效。
+ */
+export const resolveWorkspacePackage = (specifier) => {
+  const match = /^@jingluo\/([a-z0-9][a-z0-9-]*)(?:\/(.+))?$/.exec(specifier)
+  if (match === null) {
+    return null
+  }
+  const [, pkg, sub] = match
+  const relative = (sub === undefined ? 'index' : sub).replace(/\.ts$/, '')
+  const target = path.join(ROOT, 'packages', pkg, 'src', `${relative}.ts`)
+  return existsSync(target) ? pathToFileURL(target).href : null
+}
+
 const isUrl = (value) => /^[a-z][a-z0-9+.-]*:/i.test(value)
 
 /**
@@ -71,7 +91,7 @@ const isUrl = (value) => /^[a-z][a-z0-9+.-]*:/i.test(value)
  *   onResolve  兜底钩子：处理「按父模块区分」这类一次性规则（例：只有 store.ts 里的 `./db.js`
  *            才换成内存库）。返回 URL / `{ url, shortCircuit }` 表示接管，返回 undefined 表示放行。
  *
- * 判定顺序：stubs → onResolve → `.js→.ts` → 原样交给 Node（裸包名照常走 node_modules）。
+ * 判定顺序：stubs → onResolve → `.js→.ts` → `@jingluo/*` 包名（见 resolveWorkspacePackage）→ 原样交给 Node。
  */
 export const installTsResolve = ({ stubs = {}, onResolve } = {}) => {
   const entries = (Array.isArray(stubs) ? stubs : Object.entries(stubs)).map(([key, target]) => [
@@ -99,6 +119,10 @@ export const installTsResolve = ({ stubs = {}, onResolve } = {}) => {
       const typescript = resolveTypescript(specifier, context.parentURL)
       if (typescript !== null) {
         return { url: typescript, shortCircuit: true }
+      }
+      const workspace = resolveWorkspacePackage(specifier)
+      if (workspace !== null) {
+        return { url: workspace, shortCircuit: true }
       }
       return nextResolve(specifier, context)
     },

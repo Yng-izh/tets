@@ -39,6 +39,10 @@
       // `src/infrastructure/platform/native/*`，而 TS 从那份源码往上找 node_modules 只能走到
       // 仓库根，根树没有 expo-*（它们只装在 apps/mobile/node_modules），于是三个端口全报
       // TS2307。三条映射把模块钉到本 app 的那份，与上面 react-native 同理。
+      // Phase 2 起 packages/infrastructure/** 与根 src/** 的实现只依赖 `@jingluo/contracts/*` 裸包名
+      // （仓库没有 workspace 链接，包边界门禁 MONO-CROSS-PKG-REL 也禁止跨包相对路径），
+      // 所以这份 program 必须和根 tsconfig 一样给它一条 paths 映射，否则一律 TS2307。
+      "@jingluo/contracts/*": ["../../packages/contracts/src/*.ts"],
       "expo-file-system": ["./node_modules/expo-file-system/build/index.d.ts"],
       "expo-secure-store": ["./node_modules/expo-secure-store/build/SecureStore.d.ts"],
       "expo-sqlite": ["./node_modules/expo-sqlite/build/index.d.ts"]

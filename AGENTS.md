@@ -113,3 +113,41 @@ timeout 60 env https_proxy=http://127.0.0.1:7897 git ls-remote --heads origin <b
 - 直接 push `main`（发布走 release 分支）
 - 同时跑多台模拟器；重构建串行（内存有限）
 - `git add -A` 提交无关改动
+
+## AI 协作红线（Monorepo 解耦，Phase 1 起生效）
+
+> 本节自 Phase 1 起对本仓库所有 AI 编程会话生效。违反以下任一条的改动，即使 CI 暂时放行，也必须在合并前回退。
+> 依据：`docs/architecture/FILE-STORAGE-DECOUPLE-PLAN.md` §5.4、§六。
+
+### 1. 新增文件/存储能力前，先定 Port，再写实现
+
+- **禁止什么**：未在 `packages/contracts` 定义或复用既有 Port，就直接写文件读写、对象存储、SQLite/IDB 事务、备份/归档代码；以及在 `apps/mobile/src/presentation/**`、`src/components/**` 中直接写任何存储或文件读写代码（含 `expo-file-system` / `expo-sqlite` / `idb` 的直接调用）。
+- **为什么**：表现层直接碰 IO，会把平台细节、错误语义、清理责任粘在 UI 上，使 Web / Mobile / 测试替身无法共用同一套契约。本仓库 §1.2 病灶 1（页面层穿透 `src/infrastructure/platform/native/filePortNative.js`）与病灶 4（生产入口静态导入 `createFake*Port`）就是这么长出来的。
+- **正确做法**：先在 `packages/contracts`（`./files`、`./storage`、`./backup`、`./attachments`、`./migration`）确认已有 Port，能复用就复用；确需新增则先补 Port 与错误码，再在 `packages/infrastructure` 落平台实现（按环境分入口），由 `apps/mobile/platform` 或 `shell/` 做装配注入；`app/**`、`presentation/**`、`components/**` 只允许依赖 Port 类型与 use case。
+
+### 2. `packages/contracts` 只放契约，不放实现
+
+- **禁止什么**：把平台实现（含任何 `expo-*` / `idb` / `react*` / `@capacitor/*` / DOM / Node 内置依赖）、IO 代码（读写文件、开库、ZIP/加密编解码）、或业务用例（编排、策略、时序决策）塞进 `packages/contracts`。
+- **为什么**：contracts 是零依赖的类型真源，一旦引入实现就会被上层反向依赖，退化成第二个 `shared` 垃圾桶——这正是本次解耦要消灭的形态（§5.2 `MONO-CONTRACTS-ZERO` 规则）。它一旦变脏，Web/Mobile 双端包体和测试替身就再次耦合。
+- **正确做法**：contracts 只写 Port 接口、DTO、错误码枚举、Limits 常量与极少量纯函数（如 `normalizeLogicalPath`）；平台实现进 `packages/infrastructure/<环境子路径>`，业务编排进 `packages/core/<域>`，测试替身进 `packages/testing`。判断标准：写进 contracts 的文件不得出现任何 `import` 第三方包。
+
+### 3. 门禁阈值与 allowlist 只降不升
+
+- **禁止什么**：抬高 `scripts/check-mono-boundaries.mjs` 的 `ALLOW_MAX`、往 allowlist 增加条目、加 `// eslint-disable` / `@ts-ignore` / 改 `tsconfig` `paths` 绕过边界检查，来消除边界报错。
+- **为什么**：豁免是债务的隐形记账，加一条就等于永久放弃对一处越界的拦截；AI 在限流下最容易选这条"最快变绿"的路，几次之后门禁就形同虚设（§5.2 全部规则要求 `ALLOW_MAX = 0`）。
+- **正确做法**：报错说明依赖方向错了，就修正依赖方向——把实现下沉到 `packages/infrastructure`、把用例上提到 `packages/core`、把契约补进 `packages/contracts`，改走 `@jingluo/*` 包名而非相对路径。`ALLOW_MAX` 只能随债务清理而下调，任何上调须在主 PR 描述里单列并由人评审。
+
+### 4. 涉及 schema / 归档格式 / 文件布局的改动，必须四门禁全绿再提交
+
+- **禁止什么**：改完就提交，或只跑单个测试/单个门禁；把"本地看起来没问题"当作通过。
+- **为什么**：这几类改动同时影响 Web 与 Mobile 两端持久化、备份恢复与归档兼容，任何一处漏检都会在真机升级或恢复路径上变成数据事故（§六：任一层缺证据即 BLOCKED）。
+- **正确做法**：提交前依次跑通，四步全 exit 0 才算完成：
+
+```bash
+node scripts/check-mono-boundaries.mjs
+node scripts/check-architecture.mjs
+node scripts/check-module-boundaries.mjs
+pnpm test
+```
+
+  涉及归档格式或恢复路径时，再补 `pnpm run test:contracts && pnpm run test:backup && pnpm run test:recovery`；报告里贴真实退出码与输出摘要，不得编造结果。

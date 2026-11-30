@@ -36,6 +36,15 @@ config.resolver.nodeModulesPaths = [
   path.join(repoRoot, 'node_modules'),
 ]
 
+
+// Phase 2：packages/* 之间以 @jingluo/* 裸包名引用；仓库不建 workspace 链接，
+// 这里把包名映射到源码目录（子路径 @jingluo/contracts/files → packages/contracts/src/files）。
+config.resolver.extraNodeModules = {
+  ...(config.resolver.extraNodeModules ?? {}),
+  '@jingluo/contracts': path.join(repoRoot, 'packages/contracts/src'),
+  '@jingluo/core': path.join(repoRoot, 'packages/core/src'),
+  '@jingluo/infrastructure': path.join(repoRoot, 'packages/infrastructure/src'),
+}
 // ② `.js` 说明符 → 同名 `.ts` / `.tsx` / `.jsx`（仅在默认解析失败后兜底）
 const JS_SPECIFIER = /\.(?:js|jsx|mjs|cjs)$/
 const TS_FALLBACK_EXTS = ['.ts', '.tsx', '.jsx']

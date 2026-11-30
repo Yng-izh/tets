@@ -1,20 +1,7 @@
 /**
- * F08 attachments 的公开出口。
+ * Phase 2 门面：附件业务域真源已迁到 `packages/core/src/assets/index.ts`（`@jingluo/core/assets`）。
  *
- * 只导出行为与类型；端口实现（IndexedDB / SQLite / 内存）由装配方提供 ——
- * 这样同一个用例既能在无浏览器环境下跑，也能在真机上跑同一套断言。
+ * 保留本路径只为零改动：Web 侧与 apps/mobile 的既有 import 继续按老名字解析，
+ * 本文件不再持有任何实现（改逻辑请改 packages/core，别在这里加代码）。
  */
-
-export * from './types.js'
-export * from './errors.js'
-export * from './refCounts.js'
-export * from './add.js'
-export * from './parse.js'
-export * from './upload.js'
-export * from './resolve.js'
-export * from './release.js'
-// W13-04：发送前的上下文注入计划（子项 A）、渠道能力闸门与缺失附件降级（子项 B）、
-// 解析器端口（子项 C 的端口面，实现位于 `src/infrastructure/attachments/parsers/**`）。
-export * from './contextBuilder.js'
-export * from './providerCapabilityGate.js'
-export * from './parserPort.js'
+export * from '../../../packages/core/src/assets/index.js'

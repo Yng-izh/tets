@@ -1,0 +1,265 @@
+/**
+ * 内容寻址原件仓（`ContentAddressedStorePort` 的实现）—— L1 主存储在**文件侧**的唯一写入口。
+ *
+ * 为什么要有它：SQLite 里存大 BLOB 会把主库撑爆、把备份/迁移拖垮（DS02/DS05）。
+ * 原件落成「按内容哈希命名的独立文件」，主库只留 `sha256 + byteLength + 引用计数`。
+ *
+ * 落盘流程（顺序不可调换）：
+ *
+ *   staging/<scopeHash>/<txId>.tmp   ← 先写临时文件（进程被杀时残留可见、可被 GC 清掉）
+ *        ↓ 边读边分块喂哈希
+ *   objects/<scopeHash>/<sha256[0..1]>/<sha256>   ← 一次原子发布（writeAtomic 内部 temp→fsync→rename）
+ *        ↓ 回读 stat 核对长度
+ *   收据 { sha256, byteLength, storagePath, deduplicated }
+ *
+ * 为什么 staged → rename（而不是直接写目标路径）：目标路径一旦出现，上层就可能已经把它写进
+ * 主库当成「已 durable 的原件」。直接写会让崩溃/断电在目标路径留下**半个文件**，而主库的引用
+ * 已经成立 —— 这正是 §4.1 L1 禁止的形态。临时文件 + 原子 rename 保证：目标路径要么不存在，
+ * 要么就是完整内容。
+ *
+ * 为什么跨账号必须物理隔离（DS06 / §4.4）：`scopeId` 若直接拼进路径，账号 id 会出现在磁盘
+ * 路径里；而去重命中本身就是一条侧信道 —— B 账号上传某文件时若能命中 A 账号的既有对象，
+ * 就等于确认了「A 有这个文件」。所以路径里只出现 `scopeHash`（对 scopeId 做一次稳定哈希后
+ * 截断），并且**每个 scope 一棵独立的目录树**：命中只可能发生在同一 scope 内部，
+ * 跨账号既不共享对象、也无法从存在性上探测对方。
+ *
+ * 依赖全部注入（`DurableFilePort` / `now` / `hash`），本文件**不 import 任何平台库**：
+ * 浏览器、IDB、原生走的是同一份逻辑，差异只在上层注入哪个 `DurableFilePort`。
+ */
+import { FilePortError, normalizeLogicalPath } from '@jingluo/contracts/files'
+import type {
+  ContentAddressedStorePort,
+  DurableFilePort,
+  ObjectVerifyState,
+  StoredObjectReceipt,
+} from '@jingluo/contracts/files'
+
+/** 分块尺寸：256KiB（与原生端口 `DEFAULT_COPY_CHUNK_BYTES` 同口径）。 */
+export const CONTENT_STORE_CHUNK_BYTES = 256 * 1024
+
+/** 对象仓根目录前缀（仓内逻辑路径的固定前缀，GC / 审计都按它扫）。 */
+const OBJECTS_ROOT = 'objects'
+const STAGING_ROOT = 'staging'
+
+/** `scopeHash` 取摘要前 16 位十六进制：够短（不泄露 id）、够宽（64 bit，撞不上）。 */
+const SCOPE_HASH_HEX_LEN = 16
+
+const SHA256_HEX = /^[0-9a-f]{64}$/
+
+export type ContentAddressedStoreDeps = {
+  /** 已经提供原子发布能力的文件端口（原生/POSIX；内存实现可用于测试）。 */
+  readonly files: DurableFilePort
+  /** 注入的时钟：只用于生成 staging 事务名，**不**用于判定新鲜度。 */
+  readonly now: () => number
+  /**
+   * 注入的 SHA-256：输入整块字节，返回小写十六进制摘要。
+   * 刻意不收增量接口（`update/digest`）：端口契约里 `sha256` 是「写完就能给出」的同步值，
+   * 让实现方自己选（Web Crypto 一次性 `crypto.subtle.digest`、原生一次性实现都天然是整块接口）。
+   */
+  readonly hash: (bytes: Uint8Array) => Promise<string>
+}
+
+const utf8 = (text: string): Uint8Array => new TextEncoder().encode(text)
+
+const assertScopeId = (scopeId: unknown): string => {
+  if (typeof scopeId !== 'string' || scopeId === '') {
+    throw new FilePortError('invalid_path', 'scopeId must be a non-empty string')
+  }
+  return scopeId
+}
+
+/** 调用方给的 sha256 会拼进路径，必须先钉死形态，否则就是一次路径穿越（`../`）。 */
+const assertSha256 = (sha256: unknown): string => {
+  if (typeof sha256 !== 'string' || !SHA256_HEX.test(sha256)) {
+    throw new FilePortError('invalid_path', 'sha256 must be 64 lowercase hex chars')
+  }
+  return sha256
+}
+
+const assertDigest = (digest: unknown): string => {
+  if (typeof digest !== 'string' || !SHA256_HEX.test(digest)) {
+    throw new FilePortError('corrupt', 'injected hash() must return 64 lowercase hex chars')
+  }
+  return digest
+}
+
+/**
+ * 按固定块长切片。
+ *
+ * 取舍（本单唯一一处「边写边算」被降级的地方）：注入的 `hash` 只收整块字节，所以这里**并不是**
+ * 真的「写一块喂一块」，而是把源字节切块累积、在发布前统一算一次摘要。这么做的代价是多一次
+ * 满量遍历（对 200MB 上限的文件约几十毫秒），收益是：分块边界、块数、块长都由仓自己决定，
+ * 将来把 `hash` 换成增量实现（`update(chunk)/digest()`）时改的只有下面两个私有函数，
+ * 调用方与契约都不用动。真正的大文件路径（`copyStream`）不经过这里。
+ */
+const buildChunks = (bytes: Uint8Array, chunkBytes = CONTENT_STORE_CHUNK_BYTES): Uint8Array[] => {
+  const chunks: Uint8Array[] = []
+  for (let offset = 0; offset < bytes.byteLength; offset += chunkBytes) {
+    chunks.push(bytes.subarray(offset, Math.min(offset + chunkBytes, bytes.byteLength)))
+  }
+  return chunks
+}
+
+/** 把各块拼回一份连续缓冲（注入的 hash 只收整块，故此处必须合并；顺序 = 源顺序）。 */
+const joinChunks = (chunks: readonly Uint8Array[], totalBytes: number): Uint8Array => {
+  if (chunks.length === 1) {
+    return chunks[0] as Uint8Array
+  }
+  const out = new Uint8Array(totalBytes)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
+}
+
+const isNotFound = (error: unknown): boolean =>
+  error instanceof FilePortError && error.kind === 'not_found'
+
+export const createContentAddressedStore = (deps: ContentAddressedStoreDeps): ContentAddressedStorePort => {
+  const { files, now, hash } = deps
+  /** 事务序号：只在本进程内递增，与 `now()` 一起构成 staging 文件名（确定、可复现、不用随机数）。 */
+  let txSeq = 0
+
+  const scopeHashOf = async (scopeId: string): Promise<string> =>
+    assertDigest(await hash(utf8(assertScopeId(scopeId)))).slice(0, SCOPE_HASH_HEX_LEN)
+
+  const objectPathOf = (scopeHash: string, sha256: string): string =>
+    normalizeLogicalPath(`${OBJECTS_ROOT}/${scopeHash}/${sha256.slice(0, 2)}/${sha256}`)
+
+  const stagingPathOf = (scopeHash: string): string => {
+    txSeq += 1
+    return normalizeLogicalPath(`${STAGING_ROOT}/${scopeHash}/${now()}-${txSeq}.tmp`)
+  }
+
+  const bytesOfSource = async (source: Uint8Array | { logicalPath: string }): Promise<Uint8Array> => {
+    if (source instanceof Uint8Array) {
+      return source
+    }
+    const { logicalPath } = source as { logicalPath: string }
+    return files.readBytes(normalizeLogicalPath(logicalPath))
+  }
+
+  const putObject: ContentAddressedStorePort['putObject'] = async (scopeId, source) => {
+    const scopeHash = await scopeHashOf(scopeId)
+    const bytes = await bytesOfSource(source)
+    // 分块累积 → 统一摘要（见 buildChunks 的取舍说明）
+    const chunks = buildChunks(bytes)
+    const sha256 = assertDigest(await hash(joinChunks(chunks, bytes.byteLength)))
+    const storagePath = objectPathOf(scopeHash, sha256)
+
+    // ① staging：先落临时文件。它存在的唯一意义是「写了多少字节是看得见的」，
+    //    进程被杀后残留的是一个 .tmp，而**不是**一个看起来完整的对象。
+    const stagingPath = stagingPathOf(scopeHash)
+    await files.writeBytes(stagingPath, bytes)
+
+    try {
+      // ② 内容寻址命中：同一 scope 内已有该对象 → 不重复写字节（跨 scope 不可能命中，见文件头）
+      const existing = await files.stat(storagePath)
+      if (existing !== null) {
+        await files.remove(stagingPath)
+        return {
+          sha256,
+          byteLength: existing.byteLength,
+          storagePath,
+          deduplicated: true,
+        } satisfies StoredObjectReceipt
+      }
+
+      // ③ 原子发布：writeAtomic 内部走 temp → flush → rename，目标路径不会出现半个文件
+      const receipt = await files.writeAtomic(storagePath, bytes)
+      await files.remove(stagingPath)
+
+      // ④ 回读核对长度：发布成功但长度对不上 = 落盘不可信，宁可这次失败也不留赃对象
+      const stat = await files.stat(storagePath)
+      if (stat === null || stat.byteLength !== bytes.byteLength) {
+        await files.remove(storagePath)
+        throw new FilePortError(
+          'corrupt',
+          `content store publish mismatch: expected ${bytes.byteLength} bytes, got ${stat === null ? 'nothing' : stat.byteLength}`,
+        )
+      }
+
+      return {
+        sha256,
+        byteLength: receipt.byteLength === stat.byteLength ? receipt.byteLength : stat.byteLength,
+        storagePath,
+        deduplicated: false,
+      } satisfies StoredObjectReceipt
+    } catch (error) {
+      // 失败关闭：staging 残留由 GC（list('staging/') ）清理，这里顺手删一次，避免同步失败路径留垃圾
+      await files.remove(stagingPath).catch(() => undefined)
+      throw error
+    }
+  }
+
+  const getObjectBytes: ContentAddressedStorePort['getObjectBytes'] = async (scopeId, sha256) => {
+    const scopeHash = await scopeHashOf(scopeId)
+    const storagePath = objectPathOf(scopeHash, assertSha256(sha256))
+    try {
+      return await files.readBytes(storagePath)
+    } catch (error) {
+      // 不存在是正常分支（去重命中前先探测也走这里），其它错误照原样抛
+      if (isNotFound(error)) {
+        return undefined
+      }
+      throw error
+    }
+  }
+
+  const verifyObject: ContentAddressedStorePort['verifyObject'] = async (scopeId, sha256, expectedBytes) => {
+    const scopeHash = await scopeHashOf(scopeId)
+    const storagePath = objectPathOf(scopeHash, assertSha256(sha256))
+    const stat = await files.stat(storagePath)
+    if (stat === null) {
+      return 'missing' satisfies ObjectVerifyState
+    }
+    // 先比长度（便宜），再比哈希（要整份读回）——两者都要报，因为补救动作不同：
+    // 长度不对通常是被截断/覆盖，长度对但哈希不对是字节被改过。
+    if (stat.byteLength !== expectedBytes) {
+      return 'size-mismatch' satisfies ObjectVerifyState
+    }
+    let bytes: Uint8Array
+    try {
+      bytes = await files.readBytes(storagePath)
+    } catch (error) {
+      if (isNotFound(error)) {
+        return 'missing' satisfies ObjectVerifyState
+      }
+      throw error
+    }
+    const digest = assertDigest(await hash(joinChunks(buildChunks(bytes), bytes.byteLength)))
+    return digest === sha256 ? ('ok' satisfies ObjectVerifyState) : ('hash-mismatch' satisfies ObjectVerifyState)
+  }
+
+  const sweepUnreferenced: ContentAddressedStorePort['sweepUnreferenced'] = async (scopeId, activeSha256) => {
+    // ⚠ 前提条件（本函数**不做**校验，因为仓看不到主库）：
+    //   调用方必须先确认「主库引用数 = 0」且「没有任何未过期备份 manifest 依赖该对象」，
+    //   否则删掉的是一份仍被引用的原件。仓只负责「不在 active 集合里就删」，
+    //   存活集合由调用方算 —— 仓不猜。
+    const scopeHash = await scopeHashOf(scopeId)
+    // list 只列本 scope 的子树：跨账号的物理隔离在这里也是安全边界（别的账号的对象不在前缀里）
+    const prefix = `${OBJECTS_ROOT}/${scopeHash}`
+    const names = await files.list(prefix)
+    let removed = 0
+    let freedBytes = 0
+    for (const path of names) {
+      const segments = path.split('/')
+      const sha256 = segments[segments.length - 1] ?? ''
+      if (activeSha256.has(sha256)) {
+        continue
+      }
+      const stat = await files.stat(path)
+      if (stat === null) {
+        continue
+      }
+      await files.remove(path)
+      removed += 1
+      freedBytes += stat.byteLength
+    }
+    return { removed, freedBytes }
+  }
+
+  return { putObject, getObjectBytes, verifyObject, sweepUnreferenced }
+}

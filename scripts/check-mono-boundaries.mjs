@@ -40,7 +40,7 @@ export const RULES = [
   { id: 'MONO-CONTRACTS-ZERO', level: 'error', text: 'packages/contracts 必须纯 TS 零依赖：不得 import 第三方/平台/其它 workspace 包' },
   { id: 'MONO-CORE-PURE', level: 'error', text: 'packages/core 不得 import infrastructure/testing/react/expo/idb/capacitor/DOM/Node 内置' },
   { id: 'MONO-INFRA-NO-DOMAIN', level: 'error', text: 'packages/infrastructure 不得 import packages/core（基础设施不得依赖业务用例）' },
-  { id: 'MONO-NO-FAKE-IN-PROD', level: 'error', text: '生产代码不得 import 测试替身（*Fake* / memoryDriver / @jingluo/testing）' },
+  { id: 'MONO-NO-FAKE-IN-PROD', level: 'error', text: '生产代码不得 import 测试替身（*Fake* / memoryDriver / @jingluo/testing / services/platform/*Fake 过渡门面）' },
   { id: 'MONO-PLATFORM-ISOLATION', level: 'error', text: '平台库只能出现在约定的隔离文件里' },
 ]
 
@@ -56,16 +56,53 @@ export const DEBT_BASELINE = {
                                   // 直接 import expo-secure-store / expo-file-system/legacy（Phase 5 收口到 infrastructure）
 }
 
-/** 平台库 → 唯一允许出现的文件（相对仓库根，posix）。 */
+/**
+ * 平台库 → 唯一允许出现的文件（相对仓库根，posix）。
+ *
+ * 按路径字符串比较，不要求文件此刻存在：Phase 2 的新路径先在这里登记，实现落地时就不用再改门禁
+ * （反过来更常见——先写实现后补门禁，于是平台库在落地的那一轮是「无人看守」的）。
+ * Phase 2 落点：文件系统从 `src/services/platform/*` 下沉到 `packages/infrastructure/src/filesystem/`。
+ */
 const PLATFORM_ISOLATION = {
-  'expo-file-system': ['packages/infrastructure/src/filesystem/native.ts'],
+  'expo-file-system': [
+    // 全仓唯一 import expo-file-system 之处（native / SAF 之下再没有第二处）
+    'packages/infrastructure/src/filesystem/native.ts',
+    // Phase 2 迁入：外部文件导入（SAF / DocumentPicker）同样直接摸 expo-file-system
+    'packages/infrastructure/src/filesystem/external-import.ts',
+  ],
   'expo-sqlite': ['packages/infrastructure/src/storage/sqlite/expoSqliteDriver.ts'],
   'expo-secure-store': ['packages/infrastructure/src/security/native.ts'],
-  idb: ['packages/infrastructure/src/storage/idb/idbSessionRepository.ts', 'packages/infrastructure/src/filesystem/idb.ts'],
+  idb: [
+    'packages/infrastructure/src/storage/idb/idbSessionRepository.ts',
+    // Phase 2 落点：IDB 字节库（Web FilePort 的持久后端）
+    'packages/infrastructure/src/filesystem/idb.ts',
+  ],
 }
 
-/** 测试替身特征：命中即视为生产代码里引用了 Fake。 */
-const FAKE_PATTERN = /(^|\/)[A-Za-z0-9_-]*Fake[A-Za-z0-9_-]*(\.js|\.ts)?$|(^|\/)memoryDriver(\.js)?$|^@jingluo\/testing(\/|$)/
+/**
+ * 测试替身特征：命中即视为生产代码里引用了 Fake。三条口径，任一命中即拦：
+ *   ① 按文件名 —— `*Fake.ts` / `*Fake.js`（`filePortFake.ts`、`secureStoreFake.js`）；
+ *   ② 按包名   —— `@jingluo/testing`（含子路径），Phase 2 之后替身的唯一合法住处；
+ *   ③ 按门面   —— `packages/testing` 的深层相对穿透，以及 Phase 2 的过渡门面
+ *                 `src/services/platform/*Fake.ts`（`../../../src/services/platform/filePortFake.js`）。
+ *
+ * 为什么必须补 ②③：Phase 2 把真源搬进 `packages/testing/` 之后，仓库里会同时存在
+ * 「包名引用」与「一行 export * 的过渡门面」两种形态。只按文件名匹配时，`@jingluo/testing/fakes/file-port`
+ * 只能靠包名规则兜（旧版已有一条），而**不含 Fake 字样的深层路径**（如 `packages/testing/src/fakes/file-port.js`）
+ * 会整条漏过 —— 生产代码照样能把内存替身拖进产物，等于门禁形同虚设。
+ */
+const FAKE_PATTERN = new RegExp(
+  [
+    '(^|/)[A-Za-z0-9_-]*Fake[A-Za-z0-9_-]*(\\.js|\\.ts)?$',
+    '(^|/)memoryDriver(\\.js)?$',
+    '^@jingluo/testing(/|$)',
+    '(^|/)packages/testing(/|$)',
+    '(^|/)services/platform/[A-Za-z0-9_-]*Fake(\\.js|\\.ts)?$',
+  ].join('|'),
+)
+
+/** 单个 import 说明符是否指向测试替身（--self-test 与主扫描共用同一判据）。 */
+export const isFakeSpecifier = (spec) => FAKE_PATTERN.test(spec)
 
 /** Node 内置与 DOM 全局（只用于判定 contracts/core 的纯净性）。 */
 const NODE_BUILTINS = new Set([
@@ -236,7 +273,7 @@ export const scan = (root) => {
       }
 
       // ⑤ 生产代码不得引用测试替身
-      if (!isTestFile && pkg !== 'packages/testing' && FAKE_PATTERN.test(spec)) {
+      if (!isTestFile && pkg !== 'packages/testing' && isFakeSpecifier(spec)) {
         violations.push({ rule: 'MONO-NO-FAKE-IN-PROD', file: rel, line, detail: spec })
         continue
       }
@@ -367,7 +404,35 @@ const runSelfTest = () => {
     console.error(`\n✗ self-test：${failed} 个断言失败，棘轮判据失效`)
     process.exit(1)
   }
-  console.log(`✓ self-test：${cases.length} 条断言通过（棘轮判据能拦住新增跨包相对 import）`)
+
+  // ② FAKE 判据（Phase 2c）：三类形态都必须拦得住，正常实现文件必须放行。
+  //    这一组守的是「替身搬进 packages/testing 之后，门禁没有跟着变瞎」。
+  const fakeCases = [
+    { spec: '../platform/filePortFake.js', expectFake: true, why: '按文件名：*Fake.js' },
+    { spec: '../../../src/services/platform/secureStoreFake.ts', expectFake: true, why: '过渡门面：services/platform/*Fake(.ts)' },
+    { spec: '@jingluo/testing', expectFake: true, why: '按包名：@jingluo/testing 本身' },
+    { spec: '@jingluo/testing/fakes/file-port', expectFake: true, why: '按包名：@jingluo/testing 子路径' },
+    { spec: '../../../packages/testing/src/fakes/file-port.js', expectFake: true, why: '包名失效时的深层相对穿透' },
+    { spec: './filePortWeb.js', expectFake: false, why: '正常实现文件（不含 Fake）' },
+    { spec: '@jingluo/contracts/files', expectFake: false, why: '契约包不是替身' },
+    { spec: '@jingluo/infrastructure/filesystem/web', expectFake: false, why: '基础设施实现不是替身' },
+  ]
+
+  for (const c of fakeCases) {
+    const hit = isFakeSpecifier(c.spec)
+    if (hit !== c.expectFake) {
+      failed += 1
+      console.error(`✗ self-test 断言失败：${c.why}（${c.spec}）期望 fake=${c.expectFake} 实际 ${hit}`)
+    }
+  }
+  if (failed > 0) {
+    console.error(`\n✗ self-test：${failed} 个断言失败，替身判据失效`)
+    process.exit(1)
+  }
+  console.log(
+    `✓ self-test：${cases.length} 条断言通过（棘轮判据能拦住新增跨包相对 import），` +
+      `${fakeCases.length} 条断言通过（替身判据覆盖文件名 / 包名 / 过渡门面三种形态）`,
+  )
   process.exit(0)
 }
 
