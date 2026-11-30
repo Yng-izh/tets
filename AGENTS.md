@@ -151,3 +151,75 @@ pnpm test
 ```
 
   涉及归档格式或恢复路径时，再补 `pnpm run test:contracts && pnpm run test:backup && pnpm run test:recovery`；报告里贴真实退出码与输出摘要，不得编造结果。
+
+## Phase 5 收口状态
+
+> 本节是「Monorepo 解耦进度」的**唯一现状口径**。方案原文在
+> `docs/architecture/FILE-STORAGE-DECOUPLE-PLAN.md`；这里的数字与「还在根 `src` 的东西」
+> 是实测结果，不是计划。做下一轮切片前先读这一节，别按计划文档想象现状。
+
+### 已完成：生产入口去 Fake + 平台库隔离复核 + 文档收口
+
+- `apps/mobile/app/_layout.tsx` 不再静态 import 任何 `createFake*Port()`（此前 5 个替身被当成
+  **生产默认实现**，是方案 §1.2 病灶 4 的最后残留）。平台端口现在只有两种来源：
+  真实现（`lifecycle` → RN `AppState`）与「明确不可用」（其余四个自报 `blocked/not-implemented`、
+  方法抛 `CapabilityError`，**绝不返回假成功**）。装配点：
+  `apps/mobile/src/shell/adapters/productionPorts.ts`。
+- 五个替身文件**没有删**（`tests/unit/w8-16-platform-adapters-contract.test.mjs` 仍在用），
+  生产入口只是不再引用 —— 删/搬进 `packages/testing` 属 Phase 6。
+- 机械保证：`tests/unit/p5b-prod-no-fake.test.mjs` 7 条用例守「生产代码不 import 替身 /
+  unavailable 端口不返回成功 / lifecycle 是真实现 / 三份包 README 五个必填小节 /
+  `packages/*/package.json` 的 `exports` 不含 `"./*"`」。其中第一条补的是门禁盲区：
+  `MONO-NO-FAKE-IN-PROD` 对**相对**说明符会先走 `MONO-CROSS-PKG-REL` 分支 `continue`，实测 0 命中，
+  而当时 `_layout.tsx` 引用了 5 个 Fake —— **门禁没红不等于没问题**。
+
+### 已迁入包的能力
+
+| 包 | 能力 | 入口 |
+|---|---|---|
+| `@jingluo/contracts`（零依赖） | 文件 / 安全存储 / 存储事务 / 迁移 / 附件 / 上限 六组端口与 DTO | `files`、`security`、`storage`、`migration`、`attachments`、`limits` |
+| `@jingluo/core` | 附件域（F08）、数据保护（F15）、归档文档语义（F09） | `assets`、`data-protection`、`history` |
+| `@jingluo/infrastructure` | 文件系统（web/idb/native/内容寻址/外部导入）、解析器、迁移、SQLite 接口与内存驱动、外发队列、备份包与加密、归档编解码 | 12 个子路径，见该包 README |
+| `@jingluo/testing` | 文件与安全存储的测试替身（**唯一**允许放替身处） | `fakes/file-port`、`fakes/secure-store` |
+| `@jingluo/ui-native` / `@jingluo/design-tokens` | 表现层共用主题与组件 | 不在本切片范围 |
+
+### 仍在根 `src` 的（带原因，别当成漏迁）
+
+| 还在根 `src` 的东西 | 为什么还在 |
+|---|---|
+| 15 个业务域：`src/features/{accounts,announcements,attachments,chat,data-protection,feedback,history,memory,messages,models,purchases,sessions,settings,updates,wallet}` | Web 端（rspack）与 `apps/mobile` **共用**这批代码，搬进包要两端同时换 import 与 paths；Phase 5 只做「入口去 Fake + 隔离复核 + 文档」，整域搬家需单独切片（Phase 6） |
+| 平台端口契约与 Web/替身实现：`src/infrastructure/platform/*Port.ts`（lifecycle / clipboardAudio / checkout / deviceIdentity / appUpdate / dataProtection） | W8-16 六端口是后加的，尚未下沉到 `packages/contracts`（契约）与 `packages/infrastructure`（Web 实现）。**注意**：`@jingluo/core` 与 `@jingluo/contracts` 的纯度规则把它们挡在包外，所以它们今天的"居住地"是根 `src`，不能顺手 import 进去 |
+| `expo-sqlite` 真驱动 `src/infrastructure/storage/sqlite/expoSqliteDriver.ts`、`expo-secure-store` 适配 `src/infrastructure/platform/native/secureStoreNative.ts` | 门禁 `PLATFORM_ISOLATION` 已为包内路径（`.../storage/sqlite/expoSqliteDriver.ts`、`.../security/native.ts`）留好位置，但搬家要连带把 `apps/mobile/app/_layout.tsx` 的相对 import 换成包名 → Phase 6 |
+| 平台库直连 2 处：`apps/mobile/src/presentation/settings/useDataManagement.ts`（`expo-file-system/legacy`）、`apps/mobile/src/presentation/accounts/expoSecureStoreKv.ts`（`expo-secure-store`） | 就是 `MONO-PLATFORM-ISOLATION` 的 2 笔债务余额。收口到 `packages/infrastructure/*` 属 Phase 6（改的是表现层 import，与本切片的 write scope 冲突，故只登记不动手） |
+| 五个 `*PortFake.ts`（`src/infrastructure/platform/`）与两个过渡门面（`src/services/platform/*Fake.ts`） | 测试仍在引用；生产入口已不引用（Phase 5）。搬进 `packages/testing` 后删除 → Phase 6 |
+
+### 债务余额（`node scripts/check-mono-boundaries.mjs`，本切片完成时实测）
+
+```
+扫描 407 个文件，包分布 {"packages/contracts":6,"packages/core":78,"packages/design-tokens":4,
+"packages/infrastructure":108,"packages/testing":4,"packages/ui-native":55,"apps/mobile":152}
+债务余额：MONO-CROSS-PKG-REL 224/229，MONO-PLATFORM-ISOLATION 2/2，其它规则 0 违例
+exit 0
+```
+
+- `MONO-CROSS-PKG-REL` 224 是**实测值**，基线 229 由 `check:mono` 负责人按实测下调（本切片
+  不碰该脚本，也不回改基线）。这一轮净减 5 笔：`_layout.tsx` 摘掉 5 条 `src/**PortFake.js` 相对
+  import，新增 2 条（`capability.js` + `native/lifecycleNative.js`）。
+- `MONO-PLATFORM-ISOLATION` 2/2 未动（见上表「平台库直连 2 处」）。
+- `MONO-NO-FAKE-IN-PROD` 0（但存在上文的相对说明符盲区，故补了 `p5b` 用例）。
+
+### 四条 AI 红线（重申，正文见上一节 `## AI 协作红线`）
+
+1. **新增文件/存储能力前，先定 Port，再写实现**；表现层与 `app/**` 不许直接碰
+   `expo-file-system` / `expo-sqlite` / `idb`。要接平台能力，改的是
+   `apps/mobile/src/shell/adapters/productionPorts.ts` 的装配，不是页面。
+2. **`packages/contracts` 只放契约**：写进本包的文件里不得出现任何第三方 `import`。
+3. **门禁阈值与 allowlist 只降不升**：`ALLOW_MAX`、`DEBT_BASELINE`、`// eslint-disable`、
+   `@ts-ignore`、改 `paths` 都不是消红手段；红就是依赖方向错了。
+4. **涉及 schema / 归档格式 / 文件布局的改动，四门禁全绿再提交**：
+   `check-mono-boundaries` / `check-architecture` / `check-module-boundaries` / `pnpm test`，
+   报告里贴真实退出码，不得编造。
+
+> 另有一条与本节直接相关的口径：**生产入口不许挂测试替身**。真实现或「明确不可用」二选一，
+> 没有第三种「先挂个 Fake 让它跑起来」。见 `apps/mobile/src/shell/adapters/productionPorts.ts`
+> 与 `packages/testing/README.md`「唯一允许放测试替身的地方」。

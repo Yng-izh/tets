@@ -38,7 +38,7 @@ import {
   type ContextInjectionPlan,
   type DraftAttachment,
   type GateResult,
-} from '../../../../../src/features/attachments/index.js'
+} from '@jingluo/core/assets'
 import { getReplyText, settleReply } from '../../../../../src/services/chat/pure/reply.js'
 import { guessExtensionByLanguage } from '../../../../../src/services/markdown/codeLines.js'
 import type { BranchCreationResult } from './BranchFromHereDialog.js'

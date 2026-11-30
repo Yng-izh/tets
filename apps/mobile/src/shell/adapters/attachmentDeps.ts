@@ -14,14 +14,14 @@
  *
  * 摘要函数 `hash` 由调用方注入（`checksum` 端口）：本层不直接摸 WebCrypto / node:crypto。
  */
-import type { SqliteDriverPort } from '../../../../../src/infrastructure/storage/sqlite/driver.js'
+import type { SqliteDriverPort } from '@jingluo/infrastructure/storage/sqlite'
 import type { SqliteAttachmentRepositoryOptions } from '../../../../../src/infrastructure/attachments/attachmentRepository.js'
 import { createSqliteAttachmentRepository } from '../../../../../src/infrastructure/attachments/attachmentRepository.js'
 import type {
   AttachmentPorts,
   AttachmentRef,
   AttachmentRefPort,
-} from '../../../../../src/features/attachments/index.js'
+} from '@jingluo/core/assets'
 import type { HashFn } from '../../../../../src/services/chat/protection/types.js'
 import { createSqlExecutor } from './sql.js'
 

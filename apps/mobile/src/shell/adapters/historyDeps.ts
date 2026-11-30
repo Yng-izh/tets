@@ -7,7 +7,7 @@
  *     并在事务回滚时还原预快照会话；
  *   · `protection: ProtectionPort` —— 导入前必须经过保护凭据守卫（`operation: 'import-overwrite'`, `verified: true`）。
  */
-import type { AttachmentMeta, AttachmentPorts } from '../../../../../src/features/attachments/index.js'
+import type { AttachmentMeta, AttachmentPorts } from '@jingluo/core/assets'
 import {
   IMPORT_PROTECTION_OPERATION,
   type ArchiveAttachment,
@@ -18,7 +18,7 @@ import {
   type ImportTransaction,
   type ProtectionPort,
   type ProtectionReceipt,
-} from '../../../../../src/features/history/index.js'
+} from '@jingluo/core/history'
 import type { SessionStorePort } from '../../../../../src/features/sessions/index.js'
 import { getReplyText } from '../../../../../src/services/chat/pure/reply.js'
 import type { HashFn } from '../../../../../src/services/chat/protection/types.js'

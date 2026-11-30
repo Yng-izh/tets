@@ -18,7 +18,7 @@ import {
   releaseAttachments,
   resolveAttachment,
   uploadAttachment,
-} from '../../../../src/features/attachments/index.js'
+} from '@jingluo/core/assets'
 import { continueRound, regenerateRound, sendRound, stopRound } from '../../../../src/features/chat/index.js'
 import {
   backupNow,
@@ -26,9 +26,9 @@ import {
   inspectRecoveryPoint,
   listRecoveryPoints,
   restoreRecoveryPoint,
-} from '../../../../src/features/data-protection/index.js'
+} from '@jingluo/core/data-protection'
 import { previewFeedback, submitFeedback } from '../../../../src/features/feedback/index.js'
-import { commitImport, exportHistory, inspectArchive, mergeSessions, planImport } from '../../../../src/features/history/index.js'
+import { commitImport, exportHistory, inspectArchive, mergeSessions, planImport } from '@jingluo/core/history'
 import { clearSession, recall, update as updateMemory } from '../../../../src/features/memory/index.js'
 import {
   appendMessage,

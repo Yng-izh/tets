@@ -11,7 +11,7 @@
  *     一律由参数注入，因此裸 Node 单测用 `createMemorySqliteDriver()` + 内存端口即可 100% 跑通。
  */
 import type { UpdateInstallerPort } from '../../../../../src/features/updates/index.js'
-import type { SqliteDriverPort } from '../../../../../src/infrastructure/storage/sqlite/driver.js'
+import type { SqliteDriverPort } from '@jingluo/infrastructure/storage/sqlite'
 import type { SourceSnapshot } from '../../../../../src/services/chat/storage/migration/launch.js'
 import type {
   Checksum,
@@ -22,11 +22,11 @@ import type {
   StorageWitness,
   TargetPort,
   TextStore,
-} from '../../../../../src/services/chat/storage/migration/ports.js'
+} from '@jingluo/contracts/migration'
 import type { HashFn } from '../../../../../src/services/chat/protection/types.js'
 import type { NetworkPort } from '../../../../../src/services/net/port.js'
-import type { FilePort } from '../../../../../src/services/platform/filePort.js'
-import type { SecureStorePort } from '../../../../../src/services/platform/secureStore.js'
+import type { FilePort } from '@jingluo/contracts/files'
+import type { SecureStorePort } from '@jingluo/contracts/security'
 import type { CapabilityReport, MobilePlatform, PlatformPorts, RootEnvironment } from '../composeRoot.js'
 import type { FeaturePorts } from '../featurePorts.js'
 import {

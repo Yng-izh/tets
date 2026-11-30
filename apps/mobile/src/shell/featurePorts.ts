@@ -14,13 +14,13 @@
  * 绝不塞一个空对象让用例跑到运行时才炸。
  */
 import type { AccountsDeps } from '../../../../src/features/accounts/index.js'
-import type { addAttachment } from '../../../../src/features/attachments/index.js'
+import type { addAttachment } from '@jingluo/core/assets'
 import type { listAnnouncements, markAnnouncementRead } from '../../../../src/features/announcements/index.js'
 import type { ChatPorts } from '../../../../src/features/chat/index.js'
-import type { backupNow, getProtectionStatus, restoreRecoveryPoint } from '../../../../src/features/data-protection/index.js'
-import type { RecoveryPointCatalog } from '../../../../src/features/data-protection/index.js'
+import type { backupNow, getProtectionStatus, restoreRecoveryPoint } from '@jingluo/core/data-protection'
+import type { RecoveryPointCatalog } from '@jingluo/core/data-protection'
 import type { previewFeedback, submitFeedback } from '../../../../src/features/feedback/index.js'
-import type { commitImport, exportHistory } from '../../../../src/features/history/index.js'
+import type { commitImport, exportHistory } from '@jingluo/core/history'
 import type { MemoryDeps } from '../../../../src/features/memory/index.js'
 import type { MessageClock, MessageIdPort, SessionExistencePort } from '../../../../src/features/messages/index.js'
 import type { ModelsDeps } from '../../../../src/features/models/index.js'

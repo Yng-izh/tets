@@ -20,9 +20,9 @@ import type {
   SourceId,
 } from '../../../../../src/features/models/index.js'
 import { deriveInferenceBaseUrl } from '../../../../../src/infrastructure/providers/consumeCommercialGateway.js'
-import type { SqliteDriverPort } from '../../../../../src/infrastructure/storage/sqlite/driver.js'
+import type { SqliteDriverPort } from '@jingluo/infrastructure/storage/sqlite'
 import type { NetworkPort } from '../../../../../src/services/net/port.js'
-import type { SecureStorePort } from '../../../../../src/services/platform/secureStore.js'
+import type { SecureStorePort } from '@jingluo/contracts/security'
 import { createSqlSettingsStore, createStorageSettingsStore } from './settingsDeps.js'
 import type { StorageLike } from './storage.js'
 

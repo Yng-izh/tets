@@ -27,7 +27,7 @@ import type {
   RecoveryPointRow,
   RestoreOutcome,
   TruthState,
-} from '../../../../src/features/data-protection/index.js'
+} from '@jingluo/core/data-protection'
 import type { SafeModeResult } from '../../../../src/services/chat/protection/restoreSafeMode.js'
 
 /** 屏上真正用到的五个用例 + 安全模式判定。形状与 `RootContainer.features.dataProtection` 一致。 */

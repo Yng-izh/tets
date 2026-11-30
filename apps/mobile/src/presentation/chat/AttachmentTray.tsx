@@ -50,7 +50,7 @@ import {
   type FileCardStatus,
 } from '@jingluo/ui-native'
 
-import type { DraftAttachment } from '../../../../../src/features/attachments/index.js'
+import type { DraftAttachment } from '@jingluo/core/assets'
 import {
   attachmentView,
   chatRichText,

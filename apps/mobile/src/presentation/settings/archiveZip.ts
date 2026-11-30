@@ -14,7 +14,7 @@
  */
 import { unzip, zip } from 'fflate'
 
-import type { ArchiveEntry } from '../../../../../src/features/history/types.js'
+import type { ArchiveEntry } from '@jingluo/core/history'
 
 /** 单条解压后上限（200:1 之外的兜底，Web 版 `MAX_INFLATE_TOTAL_BYTES` 同源） */
 const MAX_ENTRY_BYTES = 64 * 1024 * 1024

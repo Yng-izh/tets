@@ -16,7 +16,7 @@ import type { ReactNode } from 'react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { ActivityIndicator, StyleSheet, Text, View } from 'react-native'
 
-import { readAvailableDiskSpaceBytes } from '../../../../src/infrastructure/platform/native/filePortNative.js'
+import { readAvailableDiskSpaceBytes } from '@jingluo/infrastructure/filesystem/native'
 import { translateUntrusted } from '../../../../src/i18n/index.js'
 import { ProtectionScreen } from '../../src/presentation/data-protection/ProtectionScreen.js'
 import type {

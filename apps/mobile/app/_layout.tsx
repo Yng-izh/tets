@@ -29,14 +29,9 @@ import { Link, Slot, Stack, useGlobalSearchParams, usePathname } from 'expo-rout
 import type { ReactNode } from 'react'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useReducedMotion } from 'react-native-reanimated'
-import { ActivityIndicator, Appearance, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
+import { ActivityIndicator, AppState, Appearance, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
 
 import endpointsConfig from '../../../config/endpoints.json'
-import { createFakeAppUpdatePort } from '../../../src/infrastructure/platform/appUpdatePortFake.js'
-import { createFakeCheckoutPort } from '../../../src/infrastructure/platform/checkoutPortFake.js'
-import { createFakeClipboardAudioPort } from '../../../src/infrastructure/platform/clipboardAudioPortFake.js'
-import { createFakeDeviceIdentityPort } from '../../../src/infrastructure/platform/deviceIdentityPortFake.js'
-import { createFakeLifecyclePort } from '../../../src/infrastructure/platform/lifecyclePortFake.js'
 import { createNativeFilePort } from '../../../src/infrastructure/platform/native/filePortNative.js'
 import { createNativeNetworkPort } from '../../../src/infrastructure/platform/native/netSseNative.js'
 import { createNativeSecureStore } from '../../../src/infrastructure/platform/native/secureStoreNative.js'
@@ -56,6 +51,7 @@ import { restoreAccountSession } from '../src/presentation/accounts/sessionResto
 import { attachSettingsPersistence, useSettingsStore } from '../src/presentation/settings/settingsStore.js'
 import { createChatScreenPorts, recoverInterruptedReplies } from '../src/presentation/chat/chatScreenWiring.js'
 import { assembleFullMobileEnvironment } from '../src/shell/adapters/productionAssembly.js'
+import { createProductionPlatformPorts } from '../src/shell/adapters/productionPorts.js'
 import { startShell } from '../src/shell/bootController'
 import type { ShellEnvironmentLoader, ShellResult, ShellState } from '../src/shell/bootController'
 import type { BootPhase } from '../src/shell/bootstrap'
@@ -86,18 +82,19 @@ const createProductionHostLoader = (onSessionLost: () => void): ShellEnvironment
   const network = createNativeNetworkPort()
   const secureStore = createNativeSecureStore()
   const files = createNativeFilePort()
-  const adapters: PlatformPorts = {
-    lifecycle: createFakeLifecyclePort(),
-    clipboardAudio: createFakeClipboardAudioPort(),
-    checkout: createFakeCheckoutPort(),
-    deviceIdentity: createFakeDeviceIdentityPort({ deviceId: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' }),
-    appUpdate: createFakeAppUpdatePort({
-      installed: {
-        version: typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.4.0-beta.10',
-        versionCode: typeof __APP_VERSION_CODE__ !== 'undefined' ? __APP_VERSION_CODE__ : 48,
-      },
-    }),
+  // 平台端口**只能**是真实现或「明确不可用」，不许再挂测试替身（Phase 5 病灶 4）：
+  //   · lifecycle —— 接 RN `AppState`（真实现；连通性因未装 NetInfo 而如实报 degraded）；
+  //   · clipboardAudio / checkout / deviceIdentity / appUpdate —— 原生模块尚未迁入，
+  //     `capability()` 自报 blocked/not-implemented，方法一律抛 CapabilityError（不返回假成功）。
+  // 详细原因与「谁补」写在 `src/shell/adapters/productionPorts.ts` 的逐端口注释里。
+  // `AppState` 是 RN 的全局单例（`currentState` 是属性而不是方法），这里包成端口要的
+  // `AppStateHandle`（`currentState()` + `addListener`）两件事，别在端口里认识 react-native。
+  const adapterAppState = {
+    currentState: () => AppState.currentState,
+    addListener: (event: 'change', listener: (state: unknown) => void) =>
+      AppState.addEventListener(event, listener),
   }
+  const adapters: PlatformPorts = createProductionPlatformPorts({ appState: adapterAppState })
   const environment = await assembleFullMobileEnvironment({
     platform: resolveMobilePlatform(),
     driver,

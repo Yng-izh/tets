@@ -9,7 +9,7 @@
  * 前置：一个已打开的 `SqliteDriverPort`（真机 = `expoSqliteDriver`，CI = `memoryDriver`）。
  * 本文件不认识 expo，也不自己开库。
  */
-import type { SqliteDriverPort } from '../../../../../src/infrastructure/storage/sqlite/driver.js'
+import type { SqliteDriverPort } from '@jingluo/infrastructure/storage/sqlite'
 import { createSqliteSessionRepository } from '../../../../../src/infrastructure/storage/sqlite/repository.js'
 import type { SqliteSessionRepositoryOptions } from '../../../../../src/infrastructure/storage/sqlite/repository.js'
 import type { SessionStorePort } from '../../../../../src/features/sessions/index.js'

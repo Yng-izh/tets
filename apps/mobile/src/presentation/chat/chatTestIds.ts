@@ -10,7 +10,7 @@
  *     node 侧跑不了；而这张表要在用例里被加载（断言不与管理表撞号）。
  *   · 与 `TEST_IDS` 的**不撞号**由 tests/unit/w11-06 断言，不是靠自觉。
  */
-import { itemTestId, testId } from '../../../../../packages/ui-native/src/testIDs.js'
+import { itemTestId, testId } from '@jingluo/ui-native'
 
 export const CHAT_WORKBENCH_IDS = Object.freeze({
   /** 分支切换器整行（一行一个位置） */

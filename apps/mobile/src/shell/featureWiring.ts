@@ -34,12 +34,12 @@ import type {
   StorageWitness,
   TargetPort,
   TextStore,
-} from '../../../../src/services/chat/storage/migration/ports.js'
+} from '@jingluo/contracts/migration'
 import type { IdbConsistencyRead } from '../../../../src/services/chat/protection/restoreSafeMode.js'
 import type { SnapshotInfo } from '../../../../src/services/chat/protection/restoreTypes.js'
 import type { NetworkPort } from '../../../../src/services/net/port.js'
-import type { FilePort } from '../../../../src/services/platform/filePort.js'
-import type { SecureStorePort } from '../../../../src/services/platform/secureStore.js'
+import type { FilePort } from '@jingluo/contracts/files'
+import type { SecureStorePort } from '@jingluo/contracts/security'
 
 // ───────────────────────────────────────────── 槽位定义
 

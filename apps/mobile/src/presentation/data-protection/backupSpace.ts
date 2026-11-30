@@ -10,8 +10,8 @@
  * 且用例逐条核对「unknown 组里不含 insufficient 的 key」。空间不足与无法确认是两条互补的路径，
  * 任何交叉都会在用例里红。
  */
-import { judgeWriteSpace } from '../../../../../src/features/data-protection/index.js'
-import type { WriteSpaceVerdict } from '../../../../../src/features/data-protection/index.js'
+import { judgeWriteSpace } from '@jingluo/core/data-protection'
+import type { WriteSpaceVerdict } from '@jingluo/core/data-protection'
 
 /** 用户看到的三级（实际四档，因为「无法确认」不是「不足」）。 */
 export type SpaceTier = 'sufficient' | 'low-headroom' | 'insufficient' | 'unknown-large'

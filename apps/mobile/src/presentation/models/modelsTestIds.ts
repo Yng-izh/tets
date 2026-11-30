@@ -9,7 +9,7 @@
  *   · 用**相对路径** import（不是 `@jingluo/ui-native`）：仓库没有 workspace 链接（不许 install），
  *     裸包名只在 tsc 的 paths 下能解析，node 侧跑不了；而这张表要在用例里被加载（断言不与管理表撞号）。
  */
-import { itemTestId, testId } from '../../../../../packages/ui-native/src/testIDs.js'
+import { itemTestId, testId } from '@jingluo/ui-native'
 
 export const MODELS_IDS = Object.freeze({
   screen: testId('models', 'screen'),

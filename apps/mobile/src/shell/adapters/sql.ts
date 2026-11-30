@@ -10,7 +10,7 @@
  *   · 参数一律按位置绑定（`?`）；不做命名参数，避免多一套绑定规则；
  *   · **不吞错**：驱动抛什么就抛什么（开库失败 / 约束冲突不能被当成「没有数据」）。
  */
-import type { SqlParams, SqliteDriverPort } from '../../../../../src/infrastructure/storage/sqlite/driver.js'
+import type { SqlParams, SqliteDriverPort } from '@jingluo/infrastructure/storage/sqlite'
 import type { SqlExecutorPort } from '../../../../../src/features/memory/index.js'
 
 const toParams = (params: readonly unknown[] | undefined): SqlParams =>

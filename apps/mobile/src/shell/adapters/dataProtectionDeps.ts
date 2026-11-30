@@ -20,7 +20,7 @@ import type {
   RestorePortResult,
   SavedEvidencePort,
   SnapshotGuardFn,
-} from '../../../../../src/features/data-protection/index.js'
+} from '@jingluo/core/data-protection'
 import type { SessionStorePort } from '../../../../../src/features/sessions/index.js'
 import {
   createFilePortRename,
@@ -29,9 +29,9 @@ import {
   type BackupDocumentInput,
   type ChecksumPort,
   type PrivateDirBackupAdapter,
-} from '../../../../../src/infrastructure/backup/privateDirBackupAdapter.js'
+} from '@jingluo/infrastructure/backup/private-dir'
 import type { Session } from '../../../../../src/services/contracts/chat.js'
-import type { FilePort } from '../../../../../src/services/platform/filePort.js'
+import type { FilePort } from '@jingluo/contracts/files'
 import type { FeaturePorts } from '../featurePorts.js'
 
 const parseBackupNumber = (id: string, index: number): number => {

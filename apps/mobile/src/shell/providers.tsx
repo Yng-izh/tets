@@ -14,8 +14,8 @@ import type { ReactNode } from 'react'
 import { Component, createContext, useContext, useMemo, useState } from 'react'
 import { StyleSheet, Text, View } from 'react-native'
 
-import { pickTokens, type Tokens } from '../../../../packages/ui-native/src/theme/tokens.js'
-import { useTokens } from '../../../../packages/ui-native/src/theme/useTokens.js'
+import { pickTokens, type Tokens } from '@jingluo/ui-native'
+import { useTokens } from '@jingluo/ui-native'
 
 import type { RootContainer } from './composeRoot.js'
 import type { ShellState } from './bootController.js'

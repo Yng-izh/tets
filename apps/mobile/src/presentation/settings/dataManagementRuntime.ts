@@ -14,8 +14,8 @@
  * 不写视觉、不碰 store：写入一律经 `features.history.commit`（它内部已带 data-protection
  * 保护点，缺保护点会**失败关闭**、一个字节都不写，见 `commitImport.ts`）。
  */
-import type { ArchiveInspection } from '../../../../../src/features/history/inspect.js'
-import type { ArchiveEntry, ExistingTarget, ImportPlan } from '../../../../../src/features/history/types.js'
+import type { ArchiveInspection } from '@jingluo/core/history'
+import type { ArchiveEntry, ExistingTarget, ImportPlan } from '@jingluo/core/history'
 
 /** 导入方式（旧版三选：合并 / 跳过已存在 / 整包覆盖） */
 export type ImportMode = 'merge' | 'skip' | 'replace'

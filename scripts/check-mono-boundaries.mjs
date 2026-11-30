@@ -50,8 +50,13 @@ export const ALLOW_MAX = {}
 // Phase 1 基线（2026-11-30，commit fdf703f 的既有债务）：只减不增。
 // 采集：node scripts/check-mono-boundaries.mjs --json 统计各 rule 命中数。
 // 减到 0 后把这里改成 0 —— 但只允许下调，上调必须在 PR 里说明为什么债务变多。
+// Phase 5 起基线 = 224，剩余部分是目标仍在根 src/ 的 import（208 条，Phase 6 清）
+// + 目标包 exports 还没开放该子路径的 10 条（ui-native 的 settings/update/themePreference、design-tokens 整包无 package.json）
+// + packages/ui-native 自己逃出包根够 design-tokens 的 5 条（属 ui-native 那一刀收口）
+// + apps/mobile/app/_layout.tsx 引 config/endpoints.json 的 1 条（跨的是仓库根配置，不是包）。
 export const DEBT_BASELINE = {
-  'MONO-CROSS-PKG-REL': 282,      // apps/mobile 与 packages/ui-native 逃出包根的相对 import（Phase 5 清）
+  'MONO-CROSS-PKG-REL': 224,      // 282 → 224。Phase 5「移动端相对 import 归零」切片改了 56 条（→ 229）；
+                                  // 另 5 条由并行的 Fake 注入切片改 app/_layout.tsx 时一并消掉（→ 224）。
   'MONO-PLATFORM-ISOLATION': 2,   // apps/mobile/src/presentation/{accounts/expoSecureStoreKv,settings/useDataManagement}.ts
                                   // 直接 import expo-secure-store / expo-file-system/legacy（Phase 5 收口到 infrastructure）
 }

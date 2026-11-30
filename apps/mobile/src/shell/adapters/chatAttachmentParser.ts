@@ -5,7 +5,7 @@
  * 缓存路径，用 RN 的 `fetch(uri).arrayBuffer()` 读（不新增依赖）。解析失败抛 `AttachmentParseError`
  * （由注册表 / 解析器抛出，托盘据此分类展示），本文件不吞、不改写。
  */
-import { createParserRegistry } from '../../../../../src/infrastructure/attachments/parsers/index.js'
+import { createParserRegistry } from '@jingluo/infrastructure/parsers'
 import { fallbackSha256Hex } from './productionAssembly.js'
 
 export type PickedFileInput = {

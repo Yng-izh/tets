@@ -8,7 +8,7 @@
  *   2. `StorageLike`（可选同步键值介质）：供轻量/独立配置场景复用。
  */
 import type { SettingKey, SettingsDeps, SettingsStorePort } from '../../../../../src/features/settings/index.js'
-import type { SqliteDriverPort } from '../../../../../src/infrastructure/storage/sqlite/driver.js'
+import type { SqliteDriverPort } from '@jingluo/infrastructure/storage/sqlite'
 import { createSqlExecutor } from './sql.js'
 import type { StorageLike } from './storage.js'
 

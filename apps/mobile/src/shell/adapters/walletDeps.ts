@@ -34,7 +34,7 @@ import {
   type ConsumeCallResult,
   type ConsumeTransport,
 } from '../../../../../src/infrastructure/providers/index.js'
-import type { SqliteDriverPort } from '../../../../../src/infrastructure/storage/sqlite/driver.js'
+import type { SqliteDriverPort } from '@jingluo/infrastructure/storage/sqlite'
 import type { NetworkPort } from '../../../../../src/services/net/port.js'
 import { createSqlExecutor } from './sql.js'
 

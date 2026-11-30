@@ -76,8 +76,23 @@ export const resolveWorkspacePackage = (specifier) => {
   }
   const [, pkg, sub] = match
   const relative = (sub === undefined ? 'index' : sub).replace(/\.ts$/, '')
-  const target = path.join(ROOT, 'packages', pkg, 'src', `${relative}.ts`)
-  return existsSync(target) ? pathToFileURL(target).href : null
+  // Phase 5：子路径有两种落地形态，必须都试 —— ① 直接是文件（contracts/files → src/files.ts、
+  // infrastructure/filesystem/native → src/filesystem/native.ts）；② 是目录入口
+  // （core/assets → src/assets/index.ts、infrastructure/storage/sqlite → src/storage/sqlite/index.ts）。
+  // 原来只试 ①，于是 ② 一律返回 null 掉回 Node 的真实 node_modules —— 那是 ERR_MODULE_NOT_FOUND。
+  const candidates = [
+    path.join(ROOT, 'packages', pkg, 'src', `${relative}.ts`),
+    path.join(ROOT, 'packages', pkg, 'src', relative, 'index.ts'),
+  ]
+  // ③ exports 表里子路径名 ≠ 目录/文件名的少数例外，只能逐条登记（与 tsconfig paths 同一份清单）。
+  const irregular = {
+    'infrastructure/backup/private-dir': `packages/infrastructure/src/backup/private-dir-adapter.ts`,
+  }[pkg + '/' + relative]
+  if (irregular !== undefined) candidates.push(path.join(ROOT, irregular))
+  for (const target of candidates) {
+    if (existsSync(target)) return pathToFileURL(target).href
+  }
+  return null
 }
 
 const isUrl = (value) => /^[a-z][a-z0-9+.-]*:/i.test(value)

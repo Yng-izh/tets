@@ -43,6 +43,17 @@
       // （仓库没有 workspace 链接，包边界门禁 MONO-CROSS-PKG-REL 也禁止跨包相对路径），
       // 所以这份 program 必须和根 tsconfig 一样给它一条 paths 映射，否则一律 TS2307。
       "@jingluo/contracts/*": ["../../packages/contracts/src/*.ts"],
+      // Phase 5（移动端相对 import 归零）：apps/mobile 里「目标已迁入 packages/」的相对 import
+      // 全部改成包名。仓库没有 workspace 链接，每个用到的子路径都要在这里显式给一条映射。
+      // NodeNext 下映射目标必须带 `.ts`：目录入口（assets/history/data-protection/parsers/sqlite）
+      // 不能靠解析器自己补 `/index.ts`，所以写成 `*/index.ts` / 具体文件名，而不是 `*`。
+      // 子路径清单与 packages/*/package.json 的 exports 表逐条对应（只列本 app 真用到的）。
+      "@jingluo/core/*": ["../../packages/core/src/*/index.ts"],
+      "@jingluo/infrastructure/parsers": ["../../packages/infrastructure/src/parsers/index.ts"],
+      "@jingluo/infrastructure/storage/sqlite": ["../../packages/infrastructure/src/storage/sqlite/index.ts"],
+      "@jingluo/infrastructure/filesystem/native": ["../../packages/infrastructure/src/filesystem/native.ts"],
+      // private-dir 的导出文件是 private-dir-adapter.ts（子路径名与文件名不一致），只能逐条写死。
+      "@jingluo/infrastructure/backup/private-dir": ["../../packages/infrastructure/src/backup/private-dir-adapter.ts"],
       "expo-file-system": ["./node_modules/expo-file-system/build/index.d.ts"],
       "expo-secure-store": ["./node_modules/expo-secure-store/build/SecureStore.d.ts"],
       "expo-sqlite": ["./node_modules/expo-sqlite/build/index.d.ts"]

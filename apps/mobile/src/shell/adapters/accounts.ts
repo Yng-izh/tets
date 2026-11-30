@@ -28,7 +28,7 @@ import {
   type TokenSlot,
 } from '../../../../../src/features/accounts/index.js'
 import type { NetworkPort } from '../../../../../src/services/net/port.js'
-import type { SecureStorePort } from '../../../../../src/services/platform/secureStore.js'
+import type { SecureStorePort } from '@jingluo/contracts/security'
 
 /** token 三件事的窄接口（谁实现谁负责存哪；本层不假设存储介质）。 */
 export type MobileTokenSource = {

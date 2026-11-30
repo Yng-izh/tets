@@ -33,8 +33,8 @@ import type {
   BackupDocumentInput,
   CreateBackupSetResult,
   PrivateDirBackupAdapter,
-} from '../../../../../src/infrastructure/backup/privateDirBackupAdapter.js'
-import type { BackupOutcome, RetentionPlan } from '../../../../../src/features/data-protection/index.js'
+} from '@jingluo/infrastructure/backup/private-dir'
+import type { BackupOutcome, RetentionPlan } from '@jingluo/core/data-protection'
 import type { ArchiveInspection, ArchiveInspectionInput } from './archiveImport.js'
 import { inspectArchiveImport } from './archiveImport.js'
 import type { BackupSpaceView } from './backupSpace.js'

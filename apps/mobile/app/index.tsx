@@ -86,7 +86,7 @@ import {
 } from '../../../src/features/announcements/index.js'
 import { translateUntrusted } from '../../../src/i18n/index.js'
 import { isUntouchedSessionTitle } from '../src/shell/adapters/autoTitleDeps.js'
-import type { DraftAttachment } from '../../../src/features/attachments/index.js'
+import type { DraftAttachment } from '@jingluo/core/assets'
 import type { Session, SessionSummary } from '../../../src/services/contracts/chat.js'
 import {
   ChatWorkbench,

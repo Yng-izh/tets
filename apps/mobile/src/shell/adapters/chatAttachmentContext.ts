@@ -15,8 +15,8 @@ import {
   renderContextText,
   type ContextAttachment,
   type ContextBudget,
-} from '../../../../../src/features/attachments/contextBuilder.js'
-import type { AttachmentPorts } from '../../../../../src/features/attachments/index.js'
+} from '@jingluo/core/assets'
+import type { AttachmentPorts } from '@jingluo/core/assets'
 
 /** 默认注入预算（token 估算口径），与发送时算「已截断」提示的预算同一个数。 */
 export const DEFAULT_ATTACHMENT_TOKEN_BUDGET = 4096

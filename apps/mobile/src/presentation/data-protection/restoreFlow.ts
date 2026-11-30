@@ -14,8 +14,8 @@
  *
  * 纯函数：不读 Date、不做 IO。
  */
-import { planRetention, requiresSafetyBackupBeforeRestore } from '../../../../../src/features/data-protection/index.js'
-import type { RetentionPlan } from '../../../../../src/features/data-protection/index.js'
+import { planRetention, requiresSafetyBackupBeforeRestore } from '@jingluo/core/data-protection'
+import type { RetentionPlan } from '@jingluo/core/data-protection'
 import type { RecoveryPointInput } from './recoveryPointsView.js'
 
 export const RESTORE_STEPS = ['confirm', 'safetyBackup', 'apply', 'verify'] as const

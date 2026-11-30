@@ -10,7 +10,7 @@
  *
  * 本文件纯函数：时间与字节数都由调用方给，不读 Date、不读 navigator.storage。
  */
-import { formatBytes } from '../../../../../src/features/data-protection/index.js'
+import { formatBytes } from '../../../../../src/features/data-protection/writeSpaceJudge.js'
 
 /** 加密开关的三态：`unknown` 是正确答案的一半（读不到密钥槽状态时不许写成「未开启」）。 */
 export type EncryptionState = 'on' | 'off' | 'unknown'

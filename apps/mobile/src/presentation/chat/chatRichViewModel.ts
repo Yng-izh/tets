@@ -31,7 +31,7 @@ import {
   type DraftAttachment,
   type GateResult,
   type ParserErrorCode,
-} from '../../../../../src/features/attachments/index.js'
+} from '@jingluo/core/assets'
 import { branchPointOf } from '../../../../../src/features/sessions/index.js'
 import { formatW14_04, w14_04Zh, type W14_04Key } from '../../../../../src/i18n/fragments/w14-04.js'
 import type { Session } from '../../../../../src/services/contracts/chat.js'

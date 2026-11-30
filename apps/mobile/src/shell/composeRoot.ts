@@ -29,7 +29,7 @@ import type {
   StorageWitness,
   TargetPort,
   TextStore,
-} from '../../../../src/services/chat/storage/migration/ports.js'
+} from '@jingluo/contracts/migration'
 import { readStateFile } from '../../../../src/services/chat/storage/migration/state.js'
 import type { StateRead } from '../../../../src/services/chat/storage/migration/state.js'
 import { runMigration } from '../../../../src/services/chat/storage/migration/migrator.js'
@@ -39,8 +39,8 @@ import { detectInconsistentState } from '../../../../src/services/chat/protectio
 import type { IdbConsistencyRead, SafeModeResult, StateFileRead } from '../../../../src/services/chat/protection/restoreSafeMode.js'
 import type { SnapshotInfo } from '../../../../src/services/chat/protection/restoreTypes.js'
 import type { NetworkPort } from '../../../../src/services/net/port.js'
-import type { FilePort } from '../../../../src/services/platform/filePort.js'
-import type { SecureStorePort } from '../../../../src/services/platform/secureStore.js'
+import type { FilePort } from '@jingluo/contracts/files'
+import type { SecureStorePort } from '@jingluo/contracts/security'
 import { APP_UPDATE_PORT_METHODS } from '../../../../src/infrastructure/platform/appUpdatePort.js'
 import type { AppUpdatePort } from '../../../../src/infrastructure/platform/appUpdatePort.js'
 import type { Capability as PortCapability } from '../../../../src/infrastructure/platform/capability.js'

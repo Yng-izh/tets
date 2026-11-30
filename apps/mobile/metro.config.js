@@ -44,6 +44,9 @@ config.resolver.extraNodeModules = {
   '@jingluo/contracts': path.join(repoRoot, 'packages/contracts/src'),
   '@jingluo/core': path.join(repoRoot, 'packages/core/src'),
   '@jingluo/infrastructure': path.join(repoRoot, 'packages/infrastructure/src'),
+  // Phase 5：移动端也按包名引用 ui-native。此前 45 处 `@jingluo/ui-native` 只靠 tsc paths 解析，
+  // Metro 侧一直缺这条映射 —— 真打 APK 会 ERR_MODULE_NOT_FOUND。
+  '@jingluo/ui-native': path.join(repoRoot, 'packages/ui-native/src'),
 }
 // ② `.js` 说明符 → 同名 `.ts` / `.tsx` / `.jsx`（仅在默认解析失败后兜底）
 const JS_SPECIFIER = /\.(?:js|jsx|mjs|cjs)$/
@@ -51,11 +54,32 @@ const TS_FALLBACK_EXTS = ['.ts', '.tsx', '.jsx']
 
 const upstreamResolveRequest = config.resolver.resolveRequest
 
+// Phase 5：exports 表里「子路径 ≠ 目录/文件名」的入口，extraNodeModules 只能按目录拼接，拼出来的
+// 路径并不存在（private-dir → backup/private-dir，真身是 private-dir-adapter.ts）。用精确说明符
+// 别名兜住。其余子路径（core/assets、core/history、core/data-protection、infrastructure/parsers、
+// infrastructure/storage/sqlite、infrastructure/filesystem/native、contracts/*）拼出来就是真实
+// 文件或目录入口，Metro 自己能收 —— 别名表刻意只登记收不了的那一条，不做第二套通配解析。
+const PKG_SUBPATH_ALIASES = {
+  '@jingluo/infrastructure/backup/private-dir': path.join(
+    repoRoot,
+    'packages/infrastructure/src/backup/private-dir-adapter',
+  ),
+}
+
 config.resolver.resolveRequest = (context, moduleName, platform) => {
   const resolveWith = (specifier) =>
     upstreamResolveRequest === undefined || upstreamResolveRequest === null
       ? context.resolveRequest(context, specifier, platform)
       : upstreamResolveRequest(context, specifier, platform)
+
+  const aliased = PKG_SUBPATH_ALIASES[moduleName]
+  if (aliased !== undefined) {
+    try {
+      return resolveWith(aliased)
+    } catch (error) {
+      // 别名落空就继续走原来的默认解析链，报错信息仍指向用户写的包名
+    }
+  }
 
   try {
     return resolveWith(moduleName)
