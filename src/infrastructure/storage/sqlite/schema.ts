@@ -13,6 +13,36 @@
  *     读到更高版本一律**失败关闭**（`UnsupportedSchemaVersionError`），绝不「先按老的解释再用」——
  *     那会把新版本数据静默改写成旧语义（C02）。
  *  4. `PRAGMA foreign_keys = ON` 是第一条语句：SQLite 默认**不**启用外键，忘了这句外键就只是注释。
+ *
+ * ── file_objects v2（P0-02）：原件从主库 BLOB 搬到内容寻址仓 ────────────────────────────
+ *
+ * 1 → 2 改了什么：**只加一列** `storage_path TEXT NULL`。`sha256` / `byte_length` 是既有列，
+ * 直接复用 —— 不新增 `object_sha256` 这种「第二份摘要列」（两个哈希列一定会漂，谁是权威就说不清）。
+ * `bytes` 列**原样保留**，见下面的兼容窗口。另加一条 `idx_file_objects_storage_path` 索引，
+ * 让「还差哪些行没迁」（`WHERE storage_path IS NULL`）不必全表扫。
+ *
+ * 三步迁移（顺序是硬约束；任一步失败都停在**已校验过的那一步**，下次从那里续跑）：
+ *   ① 加列 —— `migrateFileObjectsStoragePathColumn`：`PRAGMA table_info(file_objects)` → 缺列才追加
+ *      `storage_path TEXT NULL`。可重入：第二次启动下发 0 条语句（SQLite 没有「加列 if not exists」，
+ *      所以必须「先查再补」）。
+ *   ② 迁出 —— `repository.ts` 的 `migrateFileObjectsToContentStore`：读 `bytes` →
+ *      仓 `putObject(scopeId, bytes)` → 回读 `verifyObject` 校验 sha256 与长度 → 才 `UPDATE storage_path`。
+ *      **全部成功才算这行迁完**（一行一个事务 + `migration_journal` 记 `last_completed_step`）；
+ *      任一行失败则整批停在那行（该行 `storage_path` 仍为 NULL），下次从 `storage_path IS NULL` 续跑。
+ *   ③ 切引用 —— 读写路径按 `storage_path` 是否为空分流：非空走仓，空才回退读 `bytes`。
+ *
+ * `bytes` 的兼容窗口（P0-02 铁律：**不许删**）：窗口期内，老行的 `bytes` 是唯一副本（②还没跑到它），
+ * 新行的 `bytes` 是 0 字节占位 —— SQLite 不能就地放宽既有的 `bytes BLOB NOT NULL`，也不许为了
+ * 放宽它重建表，所以新行写空 BLOB，而读路径只认非空 `storage_path`，**永远不会**把这个占位读成原件。
+ * 清理动作（`DROP COLUMN bytes` + `VACUUM`）属 Phase 7，前置条件是：所有在用库都跑完 ②，
+ * 且不再有任何 1 版二进制需要读这个库文件（老二进制读新行会看到 0 字节原件，这是窗口期的已知代价）。
+ *
+ * 回滚方式（v2 → v1，窗口期内始终可行，因为 `bytes` 一个字节都没动过）：
+ *   · 代码回滚到读 `bytes` 的版本即可 —— 新列只是未被使用的 NULL，老代码不认识它也不受影响；
+ *   · 想连列一起清掉：`ALTER TABLE file_objects DROP COLUMN storage_path`（SQLite ≥ 3.35），
+ *     再把 `schema_tables` 里 `file_objects` 写回 1。
+ *   · **不要**在切换完成前后手动删仓里的对象：引用还在、对象没了 = 原件丢失。对象只由 GC
+ *     （`sweepUnreferenced`，存活集合 = 主库里仍被引用的 sha256）回收。
  */
 import type { SqliteDriverPort, SqlRow } from './driver.js'
 
@@ -55,7 +85,7 @@ export const TABLE_SCHEMAS: readonly TableSchemaEntry[] = [
   { table: 'message_blocks', version: 1, purpose: '消息内容块（思考/文本/工具/引用/未知块），按 ordinal 有序' },
   { table: 'message_attachments', version: 1, purpose: '消息 → 附件的引用关系（带顺序），共用引用只存一份元数据' },
   { table: 'attachment_meta', version: 1, purpose: '附件元数据：名称、大小、类别、MIME、serverId、未知字段 payload' },
-  { table: 'file_objects', version: 1, purpose: '原件字节：sha256、字节数、MIME、内容（真机应改为原件路径 + 哈希）' },
+  { table: 'file_objects', version: 2, purpose: '原件：sha256、字节数、MIME、仓内路径（v2）；兼容窗口内旧行仍有 BLOB 副本' },
   { table: 'attachment_texts', version: 1, purpose: '附件解析文本：解析器版本、字符数、解析状态、正文' },
   { table: 'drafts', version: 1, purpose: '草稿：归属（新对话 / 某个会话）、正文、附件' },
   { table: 'settings', version: 1, purpose: '用户设置：key/value + “缺省还是显式”标记' },
@@ -214,14 +244,20 @@ export const SQLITE_SCHEMA_STATEMENTS: readonly string[] = [
     payload TEXT NOT NULL
   )`,
 
-  // 真机上 bytes 会换成一个指向原件文件的路径（08 §5.1「原件路径」）；这里放 BLOB 是为了让
-  // 「字节往返 + sha256 + 删除后清理」在 CI 里可验证。切换时只改这一张表，仓储接口不变。
+  // v2（P0-02）：原件搬到内容寻址仓，本表只留 `storage_path + sha256 + byte_length`。
+  // `storage_path` 为空 = 兼容窗口内**还没迁出**的老行（原件仍在 `bytes` 里）：读路径据此分流，
+  // 不靠版本号猜、也不靠「bytes 是不是空」猜（0 字节原件是合法数据）。
+  // 列序说明：新库里 `storage_path` 在 `created_at` 之前，老库（`ALTER` 追加）在最后。
+  // 所有读写都按列名、不按位置，所以两种列序等价。
   `CREATE TABLE IF NOT EXISTS file_objects (
     attachment_id TEXT NOT NULL PRIMARY KEY REFERENCES attachment_meta(id) ON DELETE CASCADE,
     sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
     byte_length INTEGER NOT NULL CHECK (byte_length >= 0),
     mime_type TEXT NOT NULL,
+    -- 兼容窗口：Phase 7 清理。窗口期内老行只有这一份副本；新行写 0 字节占位。
+    -- 不能改列定义（NOT NULL 无法就地放宽，重建表又违反窗口期约定），读路径永不读它。
     bytes BLOB NOT NULL,
+    storage_path TEXT NULL,
     created_at INTEGER NOT NULL CHECK (created_at >= 0)
   )`,
 
@@ -332,6 +368,9 @@ export const SQLITE_SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS idx_attachment_meta_server ON attachment_meta(server_id)',
   'CREATE INDEX IF NOT EXISTS idx_import_jobs_phase ON import_jobs(phase)',
   'CREATE INDEX IF NOT EXISTS idx_migration_journal_phase ON migration_journal(phase)',
+  // v2 迁出进度扫描（`WHERE storage_path IS NULL`）与 GC 对账都按这一列过滤；
+  // 未迁的行占绝大多数时这条索引让「还差多少」不再全表扫 BLOB 行。
+  'CREATE INDEX IF NOT EXISTS idx_file_objects_storage_path ON file_objects(storage_path)',
 ]
 
 /**
@@ -447,9 +486,111 @@ export const migrateSessionBranchColumns = async (
   }
 }
 
+/**
+ * `file_objects` v2 新增的列（P0-02）：原件在内容寻址仓里的落点
+ * （`objects/<scopeHash>/<sha256[0..1]>/<sha256>`）。
+ */
+export const FILE_OBJECTS_STORAGE_PATH_COLUMN = 'storage_path'
+
+/** 加列迁移的产物：缺哪几列、对应哪几条 ALTER。已存在的列**不重复下发**。 */
+export type FileObjectsColumnPlan = {
+  readonly missing: readonly string[]
+  readonly statements: readonly string[]
+}
+
+/**
+ * 幂等加列的**纯规划**部分（与 `planSessionBranchColumnMigration` 同构）。
+ *
+ * 只加 `storage_path`，**不动** `bytes`：把它改成可空、或删掉，都要求重建整张表
+ * （SQLite 不支持就地改约束），而那既违反兼容窗口的约定，也会在真机上重写整库。
+ *
+ * 列名比较一律小写：SQLite 的列名大小写不敏感，`Storage_Path` 不能算「缺」。
+ */
+export const planFileObjectsStoragePathColumn = (existingColumns: readonly string[]): FileObjectsColumnPlan => {
+  const present = new Set(existingColumns.map((column) => column.toLowerCase()))
+  if (present.has(FILE_OBJECTS_STORAGE_PATH_COLUMN)) {
+    return { missing: [], statements: [] }
+  }
+  return {
+    missing: [FILE_OBJECTS_STORAGE_PATH_COLUMN],
+    // 只加列、不改既有列：`ADD COLUMN` 是 SQLite 的常数时间操作（不重写表），老行读出来就是 NULL。
+    statements: [`ALTER TABLE file_objects ADD COLUMN ${FILE_OBJECTS_STORAGE_PATH_COLUMN} TEXT NULL`],
+  }
+}
+
+/** 加列迁移的执行结果（与 `SessionBranchColumnMigration` 同口径：补了什么、为什么没补）。 */
+export type FileObjectsColumnMigration = {
+  /** 驱动是否真的回读了列清单。false = 无法内省，本次**没有**下发任何 ALTER。 */
+  readonly introspected: boolean
+  readonly existing: readonly string[]
+  readonly added: readonly string[]
+  readonly statements: readonly string[]
+  readonly note: string
+}
+
+/**
+ * v2 第 ① 步：给老库补 `storage_path`（**先查、再补**，重复执行下发 0 条语句）。
+ *
+ * 两种「查不到」都**不改表**且如实写进 `note`：驱动不支持列内省（内存替身只支持
+ * `PRAGMA foreign_keys`，它的表由全量 DDL 建全，本来也没有「老库」）、或 `PRAGMA table_info`
+ * 回了 0 行（猜着 ALTER 只会在真机上炸 `duplicate column`）。
+ * 注意：**ALTER 本身的失败不会被吞掉**（只有内省阶段容错），真机上它是真错误，必须冒出来。
+ */
+export const migrateFileObjectsStoragePathColumn = async (
+  driver: SqliteDriverPort,
+): Promise<FileObjectsColumnMigration> => {
+  let infoRows: readonly SqlRow[]
+  try {
+    const statement = await driver.prepare('PRAGMA table_info(file_objects)')
+    infoRows = await statement.all()
+  } catch (error) {
+    return {
+      introspected: false,
+      existing: [],
+      added: [],
+      statements: [],
+      note: `驱动无法内省 file_objects 的列清单（${error instanceof Error ? error.message : String(error)}）：跳过加列（表由全量 DDL 建立）`,
+    }
+  }
+  const existing = infoRows
+    .map((row) => (typeof row.name === 'string' ? row.name : ''))
+    .filter((name) => name.length > 0)
+  if (existing.length === 0) {
+    return {
+      introspected: false,
+      existing: [],
+      added: [],
+      statements: [],
+      note: 'PRAGMA table_info(file_objects) 没有回读任何列：无法判断缺哪列，跳过加列（不猜、不盲 ALTER）',
+    }
+  }
+  const plan = planFileObjectsStoragePathColumn(existing)
+  for (const statement of plan.statements) {
+    await driver.exec(statement)
+  }
+  return {
+    introspected: true,
+    existing,
+    added: plan.missing,
+    statements: plan.statements,
+    note:
+      plan.statements.length === 0
+        ? `${FILE_OBJECTS_STORAGE_PATH_COLUMN} 已存在（现有 ${existing.length} 列）：本次下发 0 条 ALTER`
+        : `补了 ${plan.missing.length} 列：${plan.missing.join('、')}`,
+  }
+}
+
 export type ApplySchemaOptions = {
   /** 时间注入（默认 `Date.now`）；用例注入固定时钟才能断言 schema_tables.updated_at。 */
   readonly now?: () => number
+}
+
+/**
+ * 建库结果：分支列迁移（W14-08）**外加**一个 `fileObjects` 字段（P0-02 v2 的加列结果）。
+ * 只增字段：既有调用方读 `.added` / `.note` 的口径不变。
+ */
+export type ApplySchemaResult = SessionBranchColumnMigration & {
+  readonly fileObjects: FileObjectsColumnMigration
 }
 
 /**
@@ -458,13 +599,14 @@ export type ApplySchemaOptions = {
  *
  * **顺序是硬约束**：DDL（`PRAGMA foreign_keys = ON` 开头）→ 加列迁移 → 版本登记。
  * 加列迁移夹在中间的理由：`CREATE TABLE IF NOT EXISTS` 对**已存在的**表不改结构，
- * 老库的 `sessions` 缺分支来源两列，必须先补上列，后续仓储写入/索引使用才有列可用。
+ * 老库的 `sessions` 缺分支来源两列、`file_objects` 缺 `storage_path`，必须先补上列，
+ * 后续仓储写入/索引使用才有列可用。两处加列都幂等（先查再补），连跑多次只下发一次 ALTER。
  * 返回加列迁移的结果，让调用方能把「补了什么/为什么没补」写进报告（不吞证据）。
  */
 export const applySqliteSchema = async (
   driver: SqliteDriverPort,
   options: ApplySchemaOptions = {},
-): Promise<SessionBranchColumnMigration> => {
+): Promise<ApplySchemaResult> => {
   for (const statement of SQLITE_SCHEMA_STATEMENTS) {
     await driver.exec(statement)
   }
@@ -472,6 +614,11 @@ export const applySqliteSchema = async (
   // 「快照/复制一份库文件」的调用点（W8-16/W8-17 的迁移流程里插），本文件不负责做快照，
   // 只保证这一步是**独立、最先、可跳过**的加列动作。
   const branchMigration = await migrateSessionBranchColumns(driver)
+  // v2 第 ① 步（P0-02）：给老库补 `file_objects.storage_path`。与上一步同为「先查再补」，
+  // 第二次启动下发 0 条语句。第 ② 步（迁出字节）**不在这里**：它要读整份原件、写仓、回读校验，
+  // 必须在拿到 `ContentAddressedStorePort` 之后由 `migrateFileObjectsToContentStore` 显式触发，
+  // 绝不能塞进每次启动的建库路径（否则启动会被大文件的 IO 拖住，且失败面被藏进启动流程）。
+  const fileObjectsMigration = await migrateFileObjectsStoragePathColumn(driver)
   const now = options.now === undefined ? Date.now() : options.now()
   const upsert = await driver.prepare(
     'INSERT OR REPLACE INTO schema_tables (table_name, schema_version, updated_at) VALUES (?, ?, ?)',
@@ -479,5 +626,5 @@ export const applySqliteSchema = async (
   for (const entry of TABLE_SCHEMAS) {
     await upsert.run([entry.table, entry.version, now])
   }
-  return branchMigration
+  return { ...branchMigration, fileObjects: fileObjectsMigration }
 }

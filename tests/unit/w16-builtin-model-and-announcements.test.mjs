@@ -13,9 +13,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { installTsResolve, loadTsModule } from '../helpers/dom-env.mjs'
+import { installEndpointsGlobals, installTsResolve, loadTsModule } from '../helpers/dom-env.mjs'
 
 installTsResolve()
+// 装配链会 import 到读 `__ENDPOINTS__` / `__API_ORIGIN__` / `__INTERNAL_BUILD__` 的模块，
+// 构建期注入值在这里按仓内唯一事实来源摆好。
+installEndpointsGlobals()
 
 const { createMemorySqliteDriver } = await loadTsModule('src/infrastructure/storage/sqlite/memoryDriver.ts')
 const { applySqliteSchema } = await loadTsModule('src/infrastructure/storage/sqlite/schema.ts')
@@ -146,6 +149,9 @@ const assemble = async (networkOverride) => {
   }
   const buildEnvironment = () => adapters.assembleFullMobileEnvironment({
     platform: 'ios',
+    // 旧库探测结论显式给出：没有探测桥时缺省是 unknown（安全模式 ⇒ 不是 ready），
+    // 而本用例要跑到 ready。给的是「确认没有旧库」这个**正面结论**，不是伪造空库。
+    legacySource: adapters.createAbsentLegacyIdbSlotPorts(12),
     driver,
     network: networkOverride ?? network,
     secureStore: secureStoreOf(),

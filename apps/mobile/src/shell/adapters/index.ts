@@ -124,6 +124,7 @@ export type { FullMobileHostInput } from './productionAssembly.js'
 export {
   assembleFullFeaturePorts,
   assembleFullMobileEnvironment,
+  createAbsentLegacyIdbSlotPorts,
   createDefaultSqliteSlotPorts,
   createEmptyLegacyIdbSlotPorts,
   createSqlTextStore,

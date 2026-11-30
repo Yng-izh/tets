@@ -11,6 +11,7 @@
     "./filesystem/content-store": "./src/filesystem/content-store.ts",
     "./filesystem/external-import": "./src/filesystem/external-import.ts",
     "./security/native": "./src/security/native.ts",
+    "./crypto/sha256": "./src/crypto/sha256.ts",
     "./parsers": "./src/parsers/index.ts",
     "./migration": "./src/migration/index.ts",
     "./storage/outbox": "./src/storage/outbox/index.ts",

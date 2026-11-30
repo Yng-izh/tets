@@ -2,7 +2,7 @@
  * expo-sqlite 驱动（W11-01）：`SqliteDriverPort` 的**生产实现**，仓储一行不用改。
  *
  * W8-11 只冻结了端口形状 + 一个真约束的内存替身，真机上一张表都没建过。本文件把端口接到真
- * `expo-sqlite`（SQLite 3）上。四条「写错就静默出错」的地方刻意显式：
+ * `expo-sqlite`（SQLite 3）上。五条「写错就静默出错」的地方刻意显式：
  *
  *  1. **外键真的开**：SQLite 默认 `foreign_keys=OFF`，而 `PRAGMA` 只作用于当前连接 —— 打开就设**并读回校验**；
  *     设不上就抛，绝不带着关闭的外键继续跑（那会让 schema 里所有 `ON DELETE` 变成注释）。
@@ -14,9 +14,16 @@
  *  4. **事务用 expo-sqlite 的真事务 API**：优先 `withExclusiveTransactionAsync`，其次 `withTransactionAsync`；
  *     两者都没有就**抛**。绝不 `async (run) => run()` 冒充 —— 那种写法没有 BEGIN/ROLLBACK，
  *     失败时会留下半次写入，而这正是仓储层唯一指望驱动兜底的事。
+ *  5. **事务里的每条语句都走回调给的 `txn`**（P0-05 根因）：有真事务 API 还不够 ——
+ *     `withExclusiveTransactionAsync((txn) => …)` 的回调参数 `txn` **才是事务上下文**。旧实现在回调里
+ *     继续闭包外层 `db`，等于「BEGIN 挂在连接上、语句也直接落连接上」，`ROLLBACK` 撤不掉已经写进
+ *     连接的东西：**报错照抛、回滚照调用、库里留下半次写入**。上层「恢复 / 导入失败即回滚」的原子性
+ *     假设因此是假的（这也正是 P0-05 在存储侧的根因之一）。现在的做法是把「执行上下文」做成
+ *     **可替换的绑定**（`SqlExecutor` + `withExecutor(txn, fn)`）：语句只认被绑定的那一个执行面，
+ *     事务体拿不到 `db`；而 `txn` 认不出来时**抛**，绝不 `?? db` 退回外层连接。
  *
- * 可测试性（硬要求）：`expo-sqlite` 的 import 全仓只出现在本文件，且句柄一律经注入的
- * `openDatabase` 工厂拿。单测注入假模块即可断言「发了哪些 SQL / 绑了哪些参数 / 回滚有没有被调用」，
+ * 可测试性（硬要求）：`expo-sqlite` 的 import 全仓只出现在本文件，且句柄一律经注入的 `openDatabase`
+ * 工厂拿。单测注入假模块即可断言「发了哪些 SQL / 绑了哪些参数 / 回滚有没有被调用 / **语句落在哪个执行面上**」，
  * 不需要原生运行时，也不会把「替身跑绿」当成「真机通过」。
  *
  * 未做的（写在这里，避免下一任误判）：没有真机 / 模拟器证据（本包跑不了原生 SQLite）；
@@ -75,11 +82,39 @@ export type ExpoSqliteHandle = {
     ...params: SqlValue[]
   ): Promise<{ readonly lastInsertRowId: number; readonly changes: number }>
   getAllAsync(source: string, ...params: SqlValue[]): Promise<unknown[]>
-  /** 真事务（排他）：事务期间本连接上的其他语句进不来。有就用它。 */
+  /**
+   * 真事务（排他）：事务期间本连接上的其他语句进不来。有就用它。
+   *
+   * 回调参数 `txn` 是**本次事务的执行面**：事务内的每条语句都必须经 `txn` 下发（P0-05）。
+   * 类型写 `unknown` 是刻意的：它是外部实现给的、驱动必须在运行期校验后才认（见 `asExecutor`），
+   * 不是「反正是 any，随便用」。
+   */
   withExclusiveTransactionAsync?(task: (txn: unknown) => Promise<void>): Promise<void>
-  /** 真事务（非排他）：没有排他版时的退路。**不是**「有没有都行」——两者都没有就拒绝工作。 */
+  /**
+   * 真事务（非排他）：没有排他版时的退路。**不是**「有没有都行」——两者都没有就拒绝工作。
+   *
+   * 这个 API **不给 `txn`**：事务由连接本身持有（同一连接上 BEGIN…COMMIT），所以回调里用 `db`
+   * 是正确绑定，**不是** P0-05 那个 bug（没有第二个对象可走）。差的是隔离级别 —— 语义对比见
+   * `transaction()` 里两段注释。
+   */
   withTransactionAsync?(task: () => Promise<void>): Promise<void>
   closeAsync(): Promise<void>
+}
+
+/**
+ * 语句执行面：**连接**与**事务对象**在这一点上同形，切上下文只换这一个绑定。
+ *
+ * `withExclusiveTransactionAsync` 交给回调的 `txn` 与 `db` 结构相同、**对象不同**：
+ * 在 `txn` 上执行才在事务里，在 `db` 上执行就落在连接上（回滚撤不到）。驱动只从两个来源取执行面
+ * ——「连接本身」和「事务 API 的回调参数」，没有第三个来源，也不许 `?? db` 兜底。
+ */
+type SqlExecutor = {
+  execAsync(source: string): Promise<void>
+  runAsync(
+    source: string,
+    ...params: SqlValue[]
+  ): Promise<{ readonly lastInsertRowId: number; readonly changes: number }>
+  getAllAsync(source: string, ...params: SqlValue[]): Promise<unknown[]>
 }
 
 /** 打开工厂：生产缺省用 expo-sqlite 的 `openDatabaseAsync`；单测注入假模块。 */
@@ -101,6 +136,9 @@ const openPragmas = (userVersion: number): readonly string[] => [
 
 /** 句柄必须有的方法：缺一个就等于拿到半个连接，直接拒绝。 */
 const REQUIRED_HANDLE_METHODS = ['execAsync', 'runAsync', 'getAllAsync', 'closeAsync'] as const
+
+/** 事务回调参数必须有的方法：缺一个就等于「事务对象没给全」，一样拒绝（不回退到 `db`）。 */
+const REQUIRED_EXECUTOR_METHODS = ['execAsync', 'runAsync', 'getAllAsync'] as const
 
 const describeError = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
@@ -188,18 +226,51 @@ export const createExpoSqliteDriver = async (options: ExpoSqliteDriverOptions): 
     }
   }
 
-  const buildStatement = (sql: string): SqliteStatement => {
+  /**
+   * 把「事务 API 回调给的 `txn`」认成可用的执行面：**认不出就抛，绝不回退到 `db`**。
+   *
+   * 为什么必须显式校验而不是直接 `as`：句柄面上回调参数的类型是 `unknown`（各版本 / 替身未必同形），
+   * 「拿不到就 `?? db`」看着最稳，实际是把 P0-05 那个假事务原样装回去 —— 静默、且只在回滚那一刻暴露。
+   * 宁可整笔事务失败（调用方看到异常、可以选择不写库），也不留半次写入。
+   */
+  const asExecutor = (txn: unknown, how: string): SqlExecutor => {
+    if (txn === null || typeof txn !== 'object') {
+      throw new SqliteError(
+        'state-transaction',
+        `${how} 没有给出事务执行句柄（txn=${String(txn)}）：拒绝退回外层连接 —— 那样回滚撤不到事务内的写入`,
+      )
+    }
+    const absent = REQUIRED_EXECUTOR_METHODS.filter(
+      (name) => typeof (txn as unknown as Record<string, unknown>)[name] !== 'function',
+    )
+    if (absent.length > 0) {
+      throw new SqliteError(
+        'state-transaction',
+        `${how} 的事务句柄缺少 ${absent.join(' / ')}：拒绝退回外层连接 —— 那样回滚撤不到事务内的写入`,
+      )
+    }
+    return txn as SqlExecutor
+  }
+
+  /**
+   * 语句**绑定在传入的 `executor` 上**（不再闭包外层 `db`）。
+   *
+   * 这是 P0-05 的修法核心：执行上下文是一个**参数**而不是「当时恰好可见的那个连接对象」。
+   * 好处不只是正确 —— 事务外的语句句柄仍然绑 `db`，事务中在外面并发发起的语句不会被「当前事务」
+   * 顺手接管（那会变成另一种串扰）。
+   */
+  const buildStatement = (executor: SqlExecutor, sql: string): SqliteStatement => {
     // expo-sqlite 的 `runAsync` / `getAllAsync` 内部就是「prepare → bind → step → finalize」，
     // 参数走绑定而不是拼串（注入防线在驱动这一层就成立）。这里不自己缓存语句句柄：
     // 端口上的 `SqliteStatement` 没有 finalize，缓存原生句柄等于把它泄露到 close()。
     const select = async (params: SqlParams): Promise<SqlRow[]> => {
       assertOpen()
-      const rows = await db.getAllAsync(sql, ...params)
+      const rows = await executor.getAllAsync(sql, ...params)
       return rows as SqlRow[]
     }
     const run = async (params: SqlParams = []): Promise<SqliteRunResult> => {
       assertOpen()
-      const result = await db.runAsync(sql, ...params)
+      const result = await executor.runAsync(sql, ...params)
       return { changes: result.changes, lastInsertRowId: result.lastInsertRowId }
     }
     return {
@@ -213,42 +284,61 @@ export const createExpoSqliteDriver = async (options: ExpoSqliteDriverOptions): 
     }
   }
 
-  const exec = async (sql: string): Promise<void> => {
+  const execOn = async (executor: SqlExecutor, sql: string): Promise<void> => {
     assertOpen()
-    await db.execAsync(sql)
+    await executor.execAsync(sql)
   }
 
-  const prepare = async (sql: string): Promise<SqliteStatement> => {
+  const prepareOn = async (executor: SqlExecutor, sql: string): Promise<SqliteStatement> => {
     assertOpen()
-    return buildStatement(sql)
+    return buildStatement(executor, sql)
   }
+
+  /** 端口对外的非事务面：绑定 = 连接本身（**唯一**允许写死 `db` 的地方就是这里与打开阶段的 PRAGMA）。 */
+  const exec = (sql: string): Promise<void> => execOn(db, sql)
+  const prepare = (sql: string): Promise<SqliteStatement> => prepareOn(db, sql)
+
+  /**
+   * 在指定执行面上跑事务体：`scope` 的每个方法都绑定到 `executorInTx`，事务体**拿不到** `db`。
+   *
+   * 这是全文件**唯一**一处「切换执行上下文」的地方。旧实现没有这一层，`scope.exec` / `scope.prepare`
+   * 直接闭包外层 `db`（P0-05 的错法：`await db.withExclusiveTransactionAsync(async () => { await task() })`
+   * —— 回调参数 `txn` 根本没被接收），于是事务只存在于 API 的语义里，不存在于语句的去向里。
+   */
+  const withExecutor = async <T>(
+    executorInTx: SqlExecutor,
+    work: (scope: SqliteTransactionScope) => Promise<T>,
+  ): Promise<T> =>
+    work({
+      exec: (sql: string) => execOn(executorInTx, sql),
+      prepare: (sql: string) => prepareOn(executorInTx, sql),
+    })
 
   const transaction = async <T>(work: (tx: SqliteTransactionScope) => Promise<T>): Promise<T> => {
     assertOpen()
     const runWork = async (): Promise<T> => {
-      const scope: SqliteTransactionScope = {
-        exec: async (sql: string): Promise<void> => {
-          assertOpen()
-          await db.execAsync(sql)
-        },
-        prepare: async (sql: string): Promise<SqliteStatement> => {
-          assertOpen()
-          return buildStatement(sql)
-        },
-      }
       /** 回调是否真的被执行过：事务 API 若「只调了一下就返回」，下面的检查会把它当失败而不是静默成功。 */
       let executed = false
       let value: T | undefined
-      const task = async (): Promise<void> => {
-        value = await work(scope)
+      /** 事务体只经这条路径执行：执行面由事务 API 决定，调用方指定不了。 */
+      const runIn = async (executorInTx: SqlExecutor): Promise<void> => {
+        value = await withExecutor(executorInTx, work)
         executed = true
       }
       if (typeof db.withExclusiveTransactionAsync === 'function') {
-        await db.withExclusiveTransactionAsync(async () => {
-          await task()
+        // 排他（优先）：**回调给的 `txn` 才是本次事务的执行面**，所有语句必须走它。
+        // 排他 = 事务期间本连接上的其他语句排队/进不来，能拿到独立的 `txn` 也正因此。
+        await db.withExclusiveTransactionAsync(async (txn) => {
+          await runIn(asExecutor(txn, 'withExclusiveTransactionAsync'))
         })
       } else if (typeof db.withTransactionAsync === 'function') {
-        await db.withTransactionAsync(task)
+        // 非排他（退路）：这个 API **不给 `txn`**，事务由连接本身持有（同一连接上 BEGIN…COMMIT），
+        // 所以这里绑 `db` 是正确绑定，不是 P0-05 那个 bug —— 没有第二个对象可走。
+        // 语义差在隔离：排他期间本连接上其他语句进不来；非排他期间它们可能插进事务中间，
+        // 跟着一起被提交或回滚（所以拿到 `txn` 的实现一律走上面那条排他分支）。
+        await db.withTransactionAsync(async () => {
+          await runIn(db)
+        })
       } else {
         throw new SqliteError(
           'sql-unsupported',

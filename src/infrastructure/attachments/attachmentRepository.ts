@@ -17,6 +17,13 @@
  *  3. **写不覆盖别的列**：`INSERT OR REPLACE` 会先删行再插，`server_id` 这类由别的入口写的列
  *     必须**先读再带上**，否则一次 `writeMeta` 就把上传结果抹掉（这是最容易漏的一处）。
  *
+ * 原件（`file_objects`，P0-02）：**不再直接读写 `bytes` 列**，一律走
+ * `storage/sqlite/repository.ts` 导出的 `publishFileObject` / `writeFileObjectRow` /
+ * `readFileObjectBytes` —— 那三个函数是「内容寻址仓 × 兼容窗口」的唯一口径：
+ * 绑了仓（`options.objects`）→ 原件落仓、行里只有 `storage_path + sha256 + byte_length`；
+ * 没绑仓 → 兼容窗口内的老路径，原件仍进 `bytes` 列。两条分支的判定只写在一处，
+ * 这里再写一份就会出现「附件仓储认为在仓里、会话仓储认为在列里」这种撕裂。
+ *
  * 已知的表结构局限（写在这里，避免下一个人以为是 bug）：
  *  · `attachment_texts` 没有 `cursor` / `carry_hex` 列。`ParseProgress` 的这两个字段是实现
  *    「取消后可继续」的关键，但 W13-04 不许改 `storage/**` 的 schema，所以这里把它们序列化进
@@ -30,6 +37,8 @@ import type { ParserCachePort, ParsedDocument } from '../../features/attachments
 import type { AttachmentMeta, AttachmentPorts, ParseProgress } from '../../features/attachments/types.js'
 import { assertSupportedSchemaVersion, tableSchemaVersion } from '../storage/sqlite/schema.js'
 import type { SqlParams, SqlRow, SqliteDriverPort, SqlValue } from '../storage/sqlite/driver.js'
+import { publishFileObject, readFileObjectBytes, writeFileObjectRow } from '../storage/sqlite/repository.js'
+import type { ContentStoreBinding } from '../storage/sqlite/repository.js'
 
 /**
  * 解析进度的保留行标识。`attachment_texts` 的 `parser_version` 有 `CHECK (length > 0)`，
@@ -58,16 +67,6 @@ const requireNumber = (row: SqlRow, column: string, table: string): number => {
   return value
 }
 
-const toBytes = (value: SqlValue | undefined, table: string, column: string): Uint8Array | undefined => {
-  if (value === undefined) {
-    return undefined
-  }
-  if (value instanceof Uint8Array) {
-    return value
-  }
-  throw new Error(`${table}.${column} 期望 BLOB，实际是 ${typeof value}`)
-}
-
 const isImageMime = (mimeType: string): number => (mimeType.toLowerCase().startsWith('image/') ? 1 : 0)
 
 /** 缓存键 `<sha256>@<parserVersion>` → (sha256, parserVersion)。注意版本里自己带 `@`（`txt@1`）。 */
@@ -92,6 +91,14 @@ export type SqliteAttachmentRepository = {
 export type SqliteAttachmentRepositoryOptions = {
   /** 写入 `created_at` / `updated_at` 的时钟（默认 `Date.now`） */
   readonly now?: () => number
+  /**
+   * 内容寻址原件仓（P0-02）。注入 → 原件落仓；不注入 → 兼容窗口内老路径（原件仍进 `bytes`）。
+   * 必须与 `createSqliteSessionRepository` 绑同一个仓与同一个 `scopeId`，否则同一个附件
+   * 会被两个入口写到不同作用域下（读回时找不到）。
+   */
+  readonly objects?: ContentStoreBinding
+  /** 摘要算法（默认与仓储同一份 WebCrypto SHA-256）；只在绑定仓的写路径上用到。 */
+  readonly hasher?: (bytes: Uint8Array) => Promise<string>
 }
 
 export const createSqliteAttachmentRepository = (
@@ -99,6 +106,7 @@ export const createSqliteAttachmentRepository = (
   options: SqliteAttachmentRepositoryOptions = {}
 ): SqliteAttachmentRepository => {
   const now = options.now ?? (() => Date.now())
+  const objects = options.objects
   const metaVersion = tableSchemaVersion('attachment_meta')
   const textsVersion = tableSchemaVersion('attachment_texts')
 
@@ -177,18 +185,22 @@ export const createSqliteAttachmentRepository = (
     ])
   }
 
+  /**
+   * 读原件：`storage_path` 非空 → 内容寻址仓；为空 → 兼容窗口内的 `bytes` 列（老行）。
+   * 分流判定只在 `readFileObjectBytes` 一处（见文件头）；这里拿到的已经是独立副本。
+   */
   const readOriginal = async (attachmentId: string): Promise<Uint8Array | undefined> => {
-    const statement = await driver.prepare('SELECT bytes FROM file_objects WHERE attachment_id = ?')
-    const row = await statement.get([attachmentId])
-    if (row === undefined) {
-      return undefined
-    }
-    return toBytes(row.bytes, 'file_objects', 'bytes')
+    const stored = await readFileObjectBytes(driver, objects, attachmentId)
+    return stored === undefined ? undefined : stored.bytes
   }
 
   /**
-   * 写原件。`sha256` / `byte_length` 由**调用方给的元数据**派生（这里不自己算摘要：
-   * 摘要算法是注入项，仓储算一遍就等于有第二套口径）。
+   * 写原件。**摘要口径**：`sha256` 仍以调用方给的元数据为准（这里不另立第二套算法）；但绑了仓
+   * 之后落盘必然要算一次摘要，于是顺手核对「仓算出来的摘要」与「元数据登记的摘要」是否一致 ——
+   * 不一致就是元数据与字节对不上，登记下去只会产生一条永远读不对的坏行，必须当场失败。
+   *
+   * 写入顺序照 P0-02：**先落盘后提交引用**（`publishFileObject` 内部含回读校验），
+   * 行里只写 `storage_path`；未绑仓时行为与 v1 逐字一致（原件进 `bytes`）。
    */
   const writeOriginal = async (attachmentId: string, bytes: Uint8Array): Promise<void> => {
     const metaStatement = await driver.prepare('SELECT name, mime_type, payload FROM attachment_meta WHERE id = ?')
@@ -203,11 +215,20 @@ export const createSqliteAttachmentRepository = (
     if (sha256 === '') {
       throw new Error(`writeOriginal：${attachmentId} 的 payload 里没有 sha256，无法登记原件摘要`)
     }
-    const insert = await driver.prepare(
-      `INSERT OR REPLACE INTO file_objects (attachment_id, sha256, byte_length, mime_type, bytes, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    )
-    await insert.run([attachmentId, sha256, bytes.byteLength, mimeType, bytes, now()])
+    const published = await publishFileObject(bytes, options.hasher, objects, `附件 ${attachmentId} 的原件`)
+    if (objects !== undefined && published.sha256 !== sha256) {
+      throw new Error(
+        `writeOriginal：${attachmentId} 的原件摘要 ${published.sha256} 与 payload 登记的 ${sha256} 不符（元数据与字节对不上，拒绝登记）`,
+      )
+    }
+    await writeFileObjectRow(driver, {
+      attachmentId,
+      mimeType,
+      bytes,
+      // 未绑仓时以 payload 登记的摘要为准（v1 行为不变）；绑仓时上面已核对两者相等。
+      published: objects === undefined ? { ...published, sha256 } : published,
+      createdAt: now(),
+    })
   }
 
   const deleteOriginal = async (attachmentId: string): Promise<void> => {

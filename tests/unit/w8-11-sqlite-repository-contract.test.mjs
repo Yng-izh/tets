@@ -180,8 +180,17 @@ test('SCHEMA-TABLES | 08 §5.1 建议的 15 张表全部存在，且版本登记
   const registry = await (await driver.prepare('SELECT table_name, schema_version, updated_at FROM schema_tables')).all()
   assert.equal(registry.length, TABLE_SCHEMAS.length)
   assert.deepEqual(registry.map((row) => row.updated_at), registry.map(() => 1234), '登记时间取自注入的时钟')
+  // 每表落库版本必须等于 `TABLE_SCHEMAS` 的登记值：`file_objects` 在 P0-02（内容寻址仓）之后是 2，
+  // 硬写「一律 1」是过时断言 —— 那份断言会把 schema 的正当演进报成红，也会让「登记值与落库值不一致」
+  // （真正的缺陷）反而漏过去。
+  const registeredVersion = new Map(TABLE_SCHEMAS.map((entry) => [entry.table, entry.version]))
+  assert.equal(registeredVersion.get('file_objects'), 2, 'file_objects 的登记版本（P0-02 起是 2）')
   for (const row of registry) {
-    assert.equal(row.schema_version, 1, `${row.table_name} 初始版本应为 1`)
+    assert.equal(
+      row.schema_version,
+      registeredVersion.get(row.table_name),
+      `${row.table_name} 落库版本必须等于 TABLE_SCHEMAS 的登记值`,
+    )
   }
 })
 

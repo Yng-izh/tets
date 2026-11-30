@@ -9,13 +9,23 @@
  *   staging/<scopeHash>/<txId>.tmp   ← 先写临时文件（进程被杀时残留可见、可被 GC 清掉）
  *        ↓ 边读边分块喂哈希
  *   objects/<scopeHash>/<sha256[0..1]>/<sha256>   ← 一次原子发布（writeAtomic 内部 temp→fsync→rename）
- *        ↓ 回读 stat 核对长度
+ *        ↓ 回读整份、重算 sha256、核对长度（见 verifyAtPath）
  *   收据 { sha256, byteLength, storagePath, deduplicated }
  *
  * 为什么 staged → rename（而不是直接写目标路径）：目标路径一旦出现，上层就可能已经把它写进
  * 主库当成「已 durable 的原件」。直接写会让崩溃/断电在目标路径留下**半个文件**，而主库的引用
  * 已经成立 —— 这正是 §4.1 L1 禁止的形态。临时文件 + 原子 rename 保证：目标路径要么不存在，
  * 要么就是完整内容。
+ *
+ * **发布校验的强度（P0-02 审查指出：只核对长度不够）**：`stat` 只能证明「有个这么长的文件」，
+ * 证明不了「它就是这份字节」—— 端口实现有 bug、磁盘坏块、别的进程写过同一路径，都会让
+ * 「长度对、内容错」的对象出现在目标路径上。所以：
+ *   · 发布之后必须**回读整份重算 sha256**，与目标摘要一致才算成功（长度只是廉价的前置筛子）；
+ *   · **去重命中**（同 sha256 对象已经在）同样要回读重算，不能凭「文件在」就发收据 ——
+ *     否则主库拿到的引用指向一份「看起来存在、内容已经坏了」的对象，而这条路径正是
+ *     坏对象被永久引用的唯一入口；
+ *   · 校验不过一律**先删掉目标文件再抛错**，这次调用失败、调用方重试时重新发布。
+ *     不许留下「路径存在但内容不对」的对象。
  *
  * 为什么跨账号必须物理隔离（DS06 / §4.4）：`scopeId` 若直接拼进路径，账号 id 会出现在磁盘
  * 路径里；而去重命中本身就是一条侧信道 —— B 账号上传某文件时若能命中 A 账号的既有对象，
@@ -141,6 +151,54 @@ export const createContentAddressedStore = (deps: ContentAddressedStoreDeps): Co
     return files.readBytes(normalizeLogicalPath(logicalPath))
   }
 
+  /**
+   * 回读校验：把仓内某路径上的文件**整份读回来重算 sha256**，与「期望摘要 + 期望字节数」比对。
+   *
+   * 为什么不能只 `stat` 看长度：长度对只证明「有个这么长的文件」，证明不了「它就是这份字节」。
+   * 长度与哈希分开报（`size-mismatch` / `hash-mismatch`）是因为补救动作不同：长度不对通常是被
+   * 截断/覆盖，长度对而哈希不对是字节被改过。两个都要报，不能只报一个。
+   */
+  const verifyAtPath = async (
+    path: string,
+    expectedSha256: string,
+    expectedBytes: number,
+  ): Promise<ObjectVerifyState> => {
+    const stat = await files.stat(path)
+    if (stat === null) {
+      return 'missing' satisfies ObjectVerifyState
+    }
+    if (stat.byteLength !== expectedBytes) {
+      return 'size-mismatch' satisfies ObjectVerifyState
+    }
+    let bytes: Uint8Array
+    try {
+      bytes = await files.readBytes(path)
+    } catch (error) {
+      if (isNotFound(error)) {
+        return 'missing' satisfies ObjectVerifyState
+      }
+      throw error
+    }
+    // 读回来的长度也可能与 stat 不符（端口实现/并发写）：先报长度，再报哈希。
+    if (bytes.byteLength !== expectedBytes) {
+      return 'size-mismatch' satisfies ObjectVerifyState
+    }
+    const digest = assertDigest(await hash(joinChunks(buildChunks(bytes), bytes.byteLength)))
+    return digest === expectedSha256 ? ('ok' satisfies ObjectVerifyState) : ('hash-mismatch' satisfies ObjectVerifyState)
+  }
+
+  /**
+   * 校验不过的处置：**先删掉目标文件，再抛**。
+   *
+   * 为什么必须删：留着一个「路径存在、内容对不上」的对象，下一次 putObject 会把它当成去重命中
+   * 直接发收据 —— 坏对象就此被主库永久引用。删掉它，这次调用失败（调用方重试即重新发布），
+   * 坏对象不再有机会被引用。
+   */
+  const discardAndFail = async (path: string, detail: string): Promise<void> => {
+    await files.remove(path).catch(() => undefined)
+    throw new FilePortError('corrupt', `content store publish verification failed: ${detail}`)
+  }
+
   const putObject: ContentAddressedStorePort['putObject'] = async (scopeId, source) => {
     const scopeHash = await scopeHashOf(scopeId)
     const bytes = await bytesOfSource(source)
@@ -155,9 +213,14 @@ export const createContentAddressedStore = (deps: ContentAddressedStoreDeps): Co
     await files.writeBytes(stagingPath, bytes)
 
     try {
-      // ② 内容寻址命中：同一 scope 内已有该对象 → 不重复写字节（跨 scope 不可能命中，见文件头）
+      // ② 内容寻址命中：同一 scope 内已有该对象 → 不重复写字节（跨 scope 不可能命中，见文件头）。
+      //    但「文件在」不等于「内容对」：命中同样要回读重算哈希，坏对象不能被当成就绪对象发收据。
       const existing = await files.stat(storagePath)
       if (existing !== null) {
+        const state = await verifyAtPath(storagePath, sha256, bytes.byteLength)
+        if (state !== 'ok') {
+          await discardAndFail(storagePath, `dedup hit is ${state} (${storagePath})`)
+        }
         await files.remove(stagingPath)
         return {
           sha256,
@@ -169,21 +232,17 @@ export const createContentAddressedStore = (deps: ContentAddressedStoreDeps): Co
 
       // ③ 原子发布：writeAtomic 内部走 temp → flush → rename，目标路径不会出现半个文件
       const receipt = await files.writeAtomic(storagePath, bytes)
-      await files.remove(stagingPath)
 
-      // ④ 回读核对长度：发布成功但长度对不上 = 落盘不可信，宁可这次失败也不留赃对象
-      const stat = await files.stat(storagePath)
-      if (stat === null || stat.byteLength !== bytes.byteLength) {
-        await files.remove(storagePath)
-        throw new FilePortError(
-          'corrupt',
-          `content store publish mismatch: expected ${bytes.byteLength} bytes, got ${stat === null ? 'nothing' : stat.byteLength}`,
-        )
+      // ④ 发布校验：回读整份重算 sha256 + 核对长度（只核对长度不够，见 verifyAtPath）
+      const state = await verifyAtPath(storagePath, sha256, bytes.byteLength)
+      if (state !== 'ok') {
+        await discardAndFail(storagePath, `expected ${sha256} / ${bytes.byteLength}B, published object is ${state}`)
       }
+      await files.remove(stagingPath)
 
       return {
         sha256,
-        byteLength: receipt.byteLength === stat.byteLength ? receipt.byteLength : stat.byteLength,
+        byteLength: receipt.byteLength === bytes.byteLength ? receipt.byteLength : bytes.byteLength,
         storagePath,
         deduplicated: false,
       } satisfies StoredObjectReceipt
@@ -210,27 +269,8 @@ export const createContentAddressedStore = (deps: ContentAddressedStoreDeps): Co
 
   const verifyObject: ContentAddressedStorePort['verifyObject'] = async (scopeId, sha256, expectedBytes) => {
     const scopeHash = await scopeHashOf(scopeId)
-    const storagePath = objectPathOf(scopeHash, assertSha256(sha256))
-    const stat = await files.stat(storagePath)
-    if (stat === null) {
-      return 'missing' satisfies ObjectVerifyState
-    }
-    // 先比长度（便宜），再比哈希（要整份读回）——两者都要报，因为补救动作不同：
-    // 长度不对通常是被截断/覆盖，长度对但哈希不对是字节被改过。
-    if (stat.byteLength !== expectedBytes) {
-      return 'size-mismatch' satisfies ObjectVerifyState
-    }
-    let bytes: Uint8Array
-    try {
-      bytes = await files.readBytes(storagePath)
-    } catch (error) {
-      if (isNotFound(error)) {
-        return 'missing' satisfies ObjectVerifyState
-      }
-      throw error
-    }
-    const digest = assertDigest(await hash(joinChunks(buildChunks(bytes), bytes.byteLength)))
-    return digest === sha256 ? ('ok' satisfies ObjectVerifyState) : ('hash-mismatch' satisfies ObjectVerifyState)
+    // 与 putObject 的发布校验是**同一段**逻辑（verifyAtPath）：校验口径只有一处，不会两边漂。
+    return await verifyAtPath(objectPathOf(scopeHash, assertSha256(sha256)), sha256, expectedBytes)
   }
 
   const sweepUnreferenced: ContentAddressedStorePort['sweepUnreferenced'] = async (scopeId, activeSha256) => {

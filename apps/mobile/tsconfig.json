@@ -64,6 +64,15 @@
       // Phase 6（平台库直连收口）：安全存储的实现在 packages/infrastructure/src/security/native.ts，
       // 子路径名与文件名一致，但同样要一条映射 —— 没有 workspace 链接就没有 node_modules 解析链。
       "@jingluo/infrastructure/security/native": ["../../packages/infrastructure/src/security/native.ts"],
+      // P0-01：摘要算法的真源（标准 SHA-256 纯 TS 实现）。仓库没有 workspace 链接，
+      // 子路径必须逐条给映射，否则 productionAssembly 的裸包名 import 一律 TS2307。
+      "@jingluo/infrastructure/crypto/sha256": ["../../packages/infrastructure/src/crypto/sha256.ts"],
+      // P0-04 / P0-02：备份认证加密端口与内容寻址原件仓。子路径名与文件名一致，但没有 workspace
+      // 链接就没有 node_modules 解析链，必须逐条映射（与上面 crypto/sha256 同一条口径）。
+      "@jingluo/infrastructure/backup/crypto": ["../../packages/infrastructure/src/backup/crypto.ts"],
+      "@jingluo/infrastructure/filesystem/content-store": [
+        "../../packages/infrastructure/src/filesystem/content-store.ts"
+      ],
       // private-dir 的导出文件是 private-dir-adapter.ts（子路径名与文件名不一致），只能逐条写死。
       "@jingluo/infrastructure/backup/private-dir": ["../../packages/infrastructure/src/backup/private-dir-adapter.ts"],
       "expo-file-system": ["./node_modules/expo-file-system/build/index.d.ts"],

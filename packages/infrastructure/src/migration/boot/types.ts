@@ -12,6 +12,9 @@
  */
 
 /** 迁移引擎自身的版本号，写进 journal 与状态文件；引擎语义变了就 +1。 */
+/** 六态状态机的词汇与决策矩阵（P0-06）：类型侧只在 `LaunchDecision.bootState` 里用到，运行期不 import。 */
+import type { BootStateOrSteady } from './bootStates.js'
+
 export const MIGRATION_ENGINE_VERSION = 1
 
 /** journal / 状态文件的磁盘格式版本（解析器只认这一个值，别的值按「读不懂」失败关闭）。 */
@@ -119,7 +122,13 @@ export type MigrationStateFile = {
   readonly checksum: string
 }
 
-/** F15 四分类（另有第 5 行的稳态「已迁移完成」作对照，见 launch.ts 的 STATE_MATRIX）。 */
+/** F15 四分类（另有第 5 行的稳态「已迁移完成」作对照，见 launch.ts 的 STATE_MATRIX）。
+ *
+ * P0-06（fix-D）起它只是**历史投影**：规范判定是 `LaunchDecision.bootState` 的六态
+ * （见 bootStates.ts 的 `BOOT_STATES` / `BOOT_STATE_POLICY`）。保留这份投影只为不打断
+ * 还在读 `decision.state` 的老调用方（src/main.tsx、src/services/chat/db.ts、
+ * apps/mobile/src/shell/bootstrap.ts）；新代码一律读 `bootState`。
+ */
 export const INSTALL_STATES = ['fresh-install', 'legacy-data-found', 'state-unknown', 'migration-failed'] as const
 export type InstallState = (typeof INSTALL_STATES)[number]
 
@@ -147,6 +156,19 @@ export type RecoveryOption = (typeof RECOVERY_OPTIONS)[number]
  * `mayClearExistingData` 的类型是字面量 `false`：本模块没有任何清库分支，类型层面就写不出来。
  */
 export type LaunchDecision = {
+  /**
+   * 规范判定：六态之一（或稳态 `migrated`）。
+   *
+   * 为什么要有它：老四态把「确认全新装」「有旧库」「无法确认」压成了两个名字，
+   * 「无法确认」和「确认没有」于是长得一模一样 —— 收紧 `mayInitializeEmptyDatabase`
+   * 必须先有一个能把两者分开的字段。`state` 是它的历史投影（`legacyStateOf`），
+   * 这里才是判定本身（矩阵见 bootStates.ts 的 `BOOT_STATE_POLICY`）。
+   *
+   * 可选是为了容忍「上游伪造的老决策对象」（只塞了 state/action 的开关替身）：缺了它时
+   * `mayInitializeEmptyDatabase` 退回严格的老口径（仍要求 state 恰是 `fresh-install`），
+   * 不会因为字段缺失而放宽。
+   */
+  readonly bootState?: BootStateOrSteady
   readonly state: InstallState | typeof STEADY_STATE
   readonly action: LaunchAction
   readonly mayInitializeEmptyDatabase: boolean

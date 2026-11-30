@@ -14,9 +14,18 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { installTsResolve, loadTsModule } from '../helpers/dom-env.mjs'
+import { installEndpointsGlobals, installTsResolve, loadTsModule } from '../helpers/dom-env.mjs'
 
 installTsResolve()
+// 装配层会一路 import 到读 `__ENDPOINTS__` / `__API_ORIGIN__` / `__INTERNAL_BUILD__` 的模块：
+// 构建期注入值在这里按仓内唯一事实来源摆好（与 `--import ./tests/helpers/injected.mjs` 同一份口径）。
+installEndpointsGlobals()
+// 墓碑后端（`chat-demo-deletion`）是 IDB：备份与恢复都真的读它（读不出来就失败关闭），
+// 用例里用 fake-indexeddb 顶这个宿主能力，而不是把墓碑端口换成「永远空集」的替身。
+await import('fake-indexeddb/auto')
+// 墓碑读口：接真的是 `tombstoneStore`（读不出来必须抛，装配层不折成空集）。装配层只认端口形状，
+// 因此这里注入「真读取 + 真后端（fake-indexeddb 顶宿主能力）」，不是把墓碑换成永远空集的替身。
+const { readPersistedTombstones } = await loadTsModule('src/services/chat/protection/tombstoneStore.ts')
 
 const { createMemorySqliteDriver } = await loadTsModule('src/infrastructure/storage/sqlite/memoryDriver.ts')
 const { applySqliteSchema } = await loadTsModule('src/infrastructure/storage/sqlite/schema.ts')
@@ -326,6 +335,10 @@ test('W15-02 子项 A + B + C：assembleFullMobileEnvironment 一键装配 + run
     load: () =>
       adapters.assembleFullMobileEnvironment({
         platform: 'ios',
+        // 旧库探测结论：本用例的宿主没有旧库探测桥，显式声明「确认没有旧库」才配走「建空库」那条路
+        // （缺省是 unknown ⇒ 安全模式，不 ready）。绝不靠替身谎报 available:true / recordCount:0。
+        legacySource: adapters.createAbsentLegacyIdbSlotPorts(12),
+        readTombstones: () => readPersistedTombstones(),
         driver,
         network,
         secureStore,
@@ -573,6 +586,8 @@ test('W15-02 子项 A + B + C：assembleFullMobileEnvironment 一键装配 + run
   // composeRoot(env) 也能直接同步拿到容器并正常 dispose
   const directEnv = await adapters.assembleFullMobileEnvironment({
     platform: 'android',
+    legacySource: adapters.createAbsentLegacyIdbSlotPorts(12),
+    readTombstones: () => readPersistedTombstones(),
     driver,
     network,
     secureStore,

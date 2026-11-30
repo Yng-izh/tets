@@ -5,6 +5,8 @@
  *   · D02 要求业务与基础设施都不认识宿主平台，D05 要求平台分支只允许出现在装配/适配层。
  *     于是「平台 → 端口实现」的唯一映射点被限定成这个文件：页面拿到的永远是装配好的用例，
  *     拿不到 `Platform.OS === 'ios'` 这种分支（页面在 w8-18）。
+ *   · 旧库探测同理：**没有探测能力不等于「旧库是空的」**（P0-06）。探测端口缺失/失败/被阻断时
+ *     一律落 `unknown` 并拒启动，旧的「兜底成空库」分支已删除（见 legacyIdbProbe.ts）。
  *   · 装配失败必须**失败关闭**（WP 公约第 4 条）：缺端口、平台拼错一律抛错。这里刻意不提供
  *     「缺什么就用默认实现顶上」的兜底 —— 一个静默降级的 undefined 端点，代价是「保存看起来成功、
  *     其实什么都没写」，那种 bug 在真机上要等到用户发现聊天记录没了才会暴露。
@@ -54,6 +56,7 @@ import { LIFECYCLE_PORT_METHODS } from '../../../../src/infrastructure/platform/
 import type { LifecyclePort } from '../../../../src/infrastructure/platform/lifecyclePort.js'
 import { assembleFeatureContainers } from './assembleFeatures.js'
 import type { FeatureContainers } from './assembleFeatures.js'
+import type { LegacyIdbProbePort, LegacyIdbProbeResult } from './adapters/legacyIdbProbe.js'
 import { assertFeaturePorts } from './featurePorts.js'
 import type { FeaturePorts } from './featurePorts.js'
 
@@ -144,8 +147,19 @@ export type MobilePorts = {
   readonly target: TargetPort
   /** 存储侧第二见证人（目标库的 meta.committed_at 一类事实）。 */
   readonly witness: () => Promise<StorageWitness>
-  /** 旧库概况。读不了必须 `available:false`：读不了 ≠ 没有旧数据。 */
-  readonly sourceSnapshot: () => Promise<SourceSnapshot>
+  /**
+   * 旧库概况（**老的直连口径**）。读不了必须 `available:false`：读不了 ≠ 没有旧数据。
+   * 缺省时由 `legacyProbe` 派生；新接线请给 `legacyProbe` —— 只有探测结论才能区分
+   * 「确认没有旧库」和「说不清」。
+   */
+  readonly sourceSnapshot?: () => Promise<SourceSnapshot>
+  /**
+   * 真实旧库探测端口（P0-06，见 `adapters/legacyIdbProbe.ts`）。
+   *
+   * 给了它以它为准。**没有它也不许把旧库当成空的**：探测失败 → `probe-failed`、
+   * 环境没有探测能力 → `capability-blocked`，两者都判 `unknown` 并拒启动（10 §5.8）。
+   */
+  readonly legacyProbe?: LegacyIdbProbePort
   /** 已验证可恢复的快照 id（新→旧）；只用于给出恢复路径，不参与状态判定。 */
   readonly verifiedSnapshots?: () => Promise<readonly string[]>
   /** 恢复入口展示用的快照清单；缺省时恢复页只显示 boot 给出的路径。 */
@@ -290,12 +304,16 @@ const assertPorts = (ports: MobilePorts): void => {
     'source',
     'target',
     'witness',
-    'sourceSnapshot',
   ]
   const missing = required.filter((name) => ports[name] === undefined || ports[name] === null)
   if (missing.length > 0) {
     // 失败关闭：不塞默认实现，也不继续装配出一个「一半能用」的容器。
     throw new TypeError(`composeRoot：缺少端口 ${missing.join(', ')}（装配层不做默认实现兜底）`)
+  }
+  // 旧库概况：`legacyProbe` 与 `sourceSnapshot` 必须有其一。两条都没有时**不许**兜成
+  // 「旧库是空的」—— 那正好是 `confirmed-fresh` 的输入，会把老用户的库顶掉（P0-06 的核心教训）。
+  if (ports.legacyProbe === undefined && ports.sourceSnapshot === undefined) {
+    throw new TypeError('composeRoot：缺少旧库探测端口 legacyProbe，也没有 sourceSnapshot（装配层不兜「旧库是空的」）')
   }
 }
 
@@ -356,6 +374,77 @@ const reportAdapterCapabilities = (adapters: PlatformPorts): PlatformCapabilityR
 }
 
 /**
+ * 探测结果 → 旧库概况（`SourceSnapshot`）。**唯一**允许把探测结论翻译成判定输入的地方。
+ *
+ * 三处刻意的不对称，每处都对应一次真实的数据丢失事故：
+ *   · `not-found` 给 `available:true`：`available` 回答的是「概况读到了吗」，而「没有旧库」是一个
+ *     读到了的结论（对比 `unreadable`：那才是没读到）。
+ *   · `capability-blocked` / `probe-failed` / `not-probed` 一律 `available:false` **并且**带上
+ *     `probe` 状态：两道闸各自都能拒启动（判定的第 4、5 条），不靠单一字段兜着。
+ *   · `ok` 必须带版本与计数：没有证据的「探到了」不算探到（`recordCount` 缺省按 0 记，
+ *     但 `probe:'ok'` 会让判定走 `legacy-readable` —— 空旧库也必须迁移，不许建空库）。
+ */
+export const legacySnapshotFromProbe = (result: LegacyIdbProbeResult): SourceSnapshot => {
+  switch (result.status) {
+    case 'ok':
+      return {
+        available: true,
+        ...(result.version === undefined ? {} : { version: result.version }),
+        recordCount: result.recordCount ?? 0,
+        probe: 'ok',
+      }
+    case 'not-found':
+      return {
+        available: true,
+        recordCount: 0,
+        probe: 'not-found',
+        ...(result.reason === undefined ? {} : { unavailableReason: result.reason }),
+      }
+    case 'version-unknown':
+      return {
+        available: true,
+        recordCount: result.recordCount ?? 0,
+        probe: 'version-unknown',
+        ...(result.reason === undefined ? {} : { unavailableReason: result.reason }),
+      }
+    case 'unreadable':
+    case 'capability-blocked':
+    case 'probe-failed':
+    case 'not-probed':
+      return {
+        available: false,
+        recordCount: 0,
+        probe: result.status,
+        unavailableReason: result.reason ?? result.status,
+      }
+    default:
+      // 状态集合超出契约（上游加了新值却没改这里）→ 按「说不清」处理，绝不当成空库。
+      return {
+        available: false,
+        recordCount: 0,
+        probe: 'probe-failed',
+        unavailableReason: `unexpected-probe-status:${String((result as { status?: unknown }).status)}`,
+      }
+  }
+}
+
+/**
+ * 旧库概况的唯一来源：有真探测就用真探测，否则用调用方给的直连快照。
+ * 两者都没有时**抛错**（安装不出来），不退化成 `{ available: true, recordCount: 0 }`。
+ */
+const resolveSourceSnapshot = (ports: MobilePorts): (() => Promise<SourceSnapshot>) => {
+  const probe = ports.legacyProbe
+  if (probe !== undefined) {
+    return async () => legacySnapshotFromProbe(await probe.probe())
+  }
+  const direct = ports.sourceSnapshot
+  if (direct !== undefined) {
+    return direct
+  }
+  throw new TypeError('composeRoot：缺少旧库探测端口 legacyProbe，也没有 sourceSnapshot（装配层不兜「旧库是空的」）')
+}
+
+/**
  * 组合根。**只做装配**：不读盘、不发请求、不判定业务——所有副作用都留在用例与端口里，
  * 这样容器本身可以在任何环境下被构造（单测不必碰真 IDB / 真网络）。
  */
@@ -369,6 +458,9 @@ export const composeRoot = (env: RootEnvironment): RootContainer => {
   assertAdapters(ports.adapters)
   assertFeaturePorts(ports.features)
 
+  // 旧库概况：探测端口优先。这里**没有**「探测能力缺失 → 当作空库」的分支（P0-06 删除的那条）。
+  const sourceSnapshot = resolveSourceSnapshot(ports)
+
   const bootPorts: BootPorts = {
     clock: ports.clock,
     ids: ports.ids,
@@ -376,7 +468,7 @@ export const composeRoot = (env: RootEnvironment): RootContainer => {
     journalStore: ports.journalStore,
     stateStore: ports.stateStore,
     witness: ports.witness,
-    source: ports.sourceSnapshot,
+    source: sourceSnapshot,
   }
 
   /**

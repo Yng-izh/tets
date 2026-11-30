@@ -23,7 +23,12 @@ import {
 import type { SessionRepositoryWithFiles, StoredFile } from '../../../services/chat/storage/sessionRepository.js'
 import type { Session, SessionSummary } from '../../../services/chat/types.js'
 import type { SqlParams, SqlRow, SqlValue, SqliteDriverPort, SqliteTransactionScope } from './driver.js'
-import { assertSupportedSchemaVersion, tableSchemaVersion } from './schema.js'
+import {
+  assertSupportedSchemaVersion,
+  migrateFileObjectsStoragePathColumn,
+  tableSchemaVersion,
+} from './schema.js'
+import type { ContentAddressedStorePort } from '@jingluo/contracts/files'
 
 /**
  * 载荷不自洽（不是「查不到」）：payload 不是合法 JSON、块没有 type、时间戳不是整数……
@@ -52,6 +57,14 @@ export type SqliteSessionRepositoryOptions = {
   readonly hasher?: (bytes: Uint8Array) => Promise<string>
   /** 写入 `file_objects.created_at` 用的时钟（默认 `Date.now`）。 */
   readonly now?: () => number
+  /**
+   * 内容寻址原件仓（P0-02）。**注入 = 新路径**：原件落仓，`file_objects` 只存
+   * `storage_path + sha256 + byte_length`；**不注入 = 兼容窗口内的老路径**：原件仍进 `bytes` 列。
+   *
+   * 为什么不给个默认值/自动探测：仓需要 `DurableFilePort` 与时钟，仓储层凭空造一个就是
+   * 「在生产里悄悄用了内存实现」。装配层（`productionAssembly`）必须显式绑定；用例按需绑定。
+   */
+  readonly objects?: ContentStoreBinding
 }
 
 export type SqliteSessionRepository = SessionRepositoryWithFiles
@@ -143,6 +156,211 @@ const pinnedAtColumn = (value: unknown, what: string): number | null => {
 }
 
 
+// ───────────────────── 原件：内容寻址仓 × 兼容窗口（P0-02） ─────────────────────
+
+/**
+ * 内容寻址原件仓的绑定。`scopeId` 是**账号（作用域）隔离边界**：仓把它的哈希拼进对象路径，
+ * 所以跨账号既不复用对象，也无法从「对方有没有这个文件」上探测（§4.4）。
+ */
+export type ContentStoreBinding = {
+  readonly store: ContentAddressedStorePort
+  readonly scopeId: string
+}
+
+/** 原件字节的来源：读路径据此说明「走的是新存储还是兼容窗口内的老列」。 */
+export type FileObjectSource = 'content-store' | 'legacy-bytes'
+
+/** 一次落盘的结果。`storagePath === null` = 兼容窗口内的老路径（字节仍在主库）。 */
+export type PublishedFileObject = {
+  readonly sha256: string
+  readonly byteLength: number
+  readonly storagePath: string | null
+  readonly deduplicated: boolean
+}
+
+/** 读原件的结果：字节 + 来源 + MIME（MIME 随同一行取回，省一次查询）。 */
+export type StoredFileObject = {
+  readonly bytes: Uint8Array
+  readonly source: FileObjectSource
+  readonly mimeType: string
+}
+
+/** 带来源标注的 Blob（`loadFile` 的返回值）：属性非枚举，不改变 Blob 的可见形状。 */
+export type SourcedFileBlob = Blob & { readonly originalSource?: FileObjectSource }
+
+/**
+ * 兼容窗口内**新行**的 `bytes` 占位值（0 字节）。
+ *
+ * 为什么必须有：v1 的 `bytes BLOB NOT NULL` 是表定义的一部分，SQLite 不能就地放宽它，
+ * 窗口期内也不允许重建表（见 `schema.ts` 文件头）。读路径只认非空 `storage_path`，
+ * 永远不会把这个占位读成原件；Phase 7 删列时它随列一起消失。
+ */
+export const LEGACY_BYTES_PLACEHOLDER: Uint8Array = new Uint8Array(0)
+
+/** 只读句柄的形状：驱动与事务 scope 都满足（新老两条写路径都要用它）。 */
+type SqlPreparer = Pick<SqliteTransactionScope, 'prepare'>
+
+/**
+ * 把一份原件写进内容寻址仓并回读校验；返回「要登记到 `file_objects` 的三件事」。
+ *
+ * **先落盘后提交引用**：`putObject`（staging → 原子发布 → 回读重算哈希）与 `verifyObject`
+ * 都成功之后，调用方才可能把 `storage_path` 写进主库。反过来（先写引用再落盘）会留下
+ * 「引用指向不存在的对象」，那是 L1 明令禁止的形态；本顺序最坏只留一个**孤儿对象**
+ * （没人引用它），由 `sweepUnreferenced` 回收。
+ *
+ * 两处摘要核对都不能省：`putObject` 返回的摘要必须等于这里算出的那份（仓与仓储的哈希口径
+ * 不一致就当场停），`verifyObject` 必须回 `'ok'`（长度或内容不符都算失败）。
+ * 不绑仓（兼容窗口）时不落盘，只给出摘要与长度 —— 那条路径的原件仍进 `bytes` 列。
+ */
+export const publishFileObject = async (
+  bytes: Uint8Array,
+  hasher: ((bytes: Uint8Array) => Promise<string>) | undefined,
+  binding: ContentStoreBinding | undefined,
+  label: string,
+): Promise<PublishedFileObject> => {
+  const digest = hasher ?? sha256Hex
+  const sha256 = await digest(bytes)
+  if (sha256.length !== 64) {
+    throw new StorageIntegrityError(`${label} 的 sha256 长度 ${sha256.length}，期望 64`)
+  }
+  if (binding === undefined) {
+    return { sha256, byteLength: bytes.byteLength, storagePath: null, deduplicated: false }
+  }
+  const receipt = await binding.store.putObject(binding.scopeId, bytes)
+  if (receipt.sha256 !== sha256) {
+    throw new StorageIntegrityError(
+      `${label} 落盘摘要 ${receipt.sha256} 与本地计算 ${sha256} 不一致：仓的哈希口径与仓储不同，拒绝登记`,
+    )
+  }
+  if (receipt.byteLength !== bytes.byteLength) {
+    throw new StorageIntegrityError(
+      `${label} 落盘长度 ${receipt.byteLength} 与源 ${bytes.byteLength} 不一致：拒绝登记一份已被改过的原件`,
+    )
+  }
+  const state = await binding.store.verifyObject(binding.scopeId, sha256, bytes.byteLength)
+  if (state !== 'ok') {
+    throw new StorageIntegrityError(`${label} 落盘后回读校验失败（${state}）：不把引用写进主库`)
+  }
+  return {
+    sha256,
+    byteLength: bytes.byteLength,
+    storagePath: receipt.storagePath,
+    deduplicated: receipt.deduplicated,
+  }
+}
+
+/**
+ * `file_objects` 的行写入：新老两条路径的**合流点**。
+ * `published.storagePath` 非空 → 原件在仓里，`bytes` 写占位；为空 → 兼容窗口老路径，`bytes` 写真字节。
+ *
+ * 先查再写（不用 `INSERT OR REPLACE`）：REPLACE 会先删行再插，把别处写的列（例如 `created_at`
+ * 的既有值）一起抹掉。与 `attachment_meta` 的处理同口径。
+ */
+export const writeFileObjectRow = async (
+  scope: SqlPreparer,
+  input: {
+    readonly attachmentId: string
+    readonly mimeType: string
+    readonly bytes: Uint8Array
+    readonly published: PublishedFileObject
+    readonly createdAt: number
+  },
+): Promise<void> => {
+  const { attachmentId, mimeType, published, createdAt } = input
+  const bytesValue = published.storagePath === null ? input.bytes : LEGACY_BYTES_PLACEHOLDER
+  const existing = await (
+    await scope.prepare('SELECT attachment_id FROM file_objects WHERE attachment_id = ?')
+  ).get([attachmentId])
+  if (existing === undefined) {
+    await (
+      await scope.prepare(
+        `INSERT INTO file_objects (attachment_id, sha256, byte_length, mime_type, bytes, storage_path, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+    ).run([
+      attachmentId,
+      published.sha256,
+      published.byteLength,
+      mimeType,
+      bytesValue,
+      published.storagePath,
+      createdAt,
+    ])
+    return
+  }
+  await (
+    await scope.prepare(
+      `UPDATE file_objects
+          SET sha256 = ?, byte_length = ?, mime_type = ?, bytes = ?, storage_path = ?, created_at = ?
+        WHERE attachment_id = ?`,
+    )
+  ).run([
+    published.sha256,
+    published.byteLength,
+    mimeType,
+    bytesValue,
+    published.storagePath,
+    createdAt,
+    attachmentId,
+  ])
+}
+
+/**
+ * 读原件字节：`storage_path` 非空 → 内容寻址仓；为空 → 兼容窗口内的 `bytes` 列。
+ *
+ * 为什么把 `source` 一起返回：调用方（尤其用例与诊断页）必须能分辨「已迁到仓」还是
+ * 「还在主库」，而不是靠猜 —— 兼容窗口能不能结束，看的就是这条分布。
+ *
+ * **不回退**：`storage_path` 非空但仓里对象不见了 → 抛错，绝不拿 `bytes` 顶替。新行的 `bytes`
+ * 是 0 字节占位，静默顶替等于把「原件丢了」伪装成「原件是空的」（DS01 明令禁止的降级）。
+ */
+export const readFileObjectBytes = async (
+  scope: SqlPreparer,
+  binding: ContentStoreBinding | undefined,
+  attachmentId: string,
+): Promise<StoredFileObject | undefined> => {
+  const row = await (
+    await scope.prepare(
+      'SELECT bytes, sha256, byte_length, mime_type, storage_path FROM file_objects WHERE attachment_id = ?',
+    )
+  ).get([attachmentId])
+  if (row === undefined) {
+    return undefined
+  }
+  const mimeType = asText(row.mime_type, 'file_objects.mime_type')
+  const storagePath = typeof row.storage_path === 'string' && row.storage_path !== '' ? row.storage_path : null
+  if (storagePath !== null) {
+    const sha256 = asText(row.sha256, 'file_objects.sha256')
+    if (binding === undefined) {
+      throw new StorageIntegrityError(
+        `附件 ${attachmentId} 的原件已迁到内容寻址仓（storage_path=${storagePath}），但仓储没有绑定 ContentAddressedStorePort：拒绝降级去读 bytes 占位`,
+      )
+    }
+    // 端口以 sha256 定位对象（路径就是该摘要的投影），所以这里用摘要取、不用 storage_path 拼路径。
+    const bytes = await binding.store.getObjectBytes(binding.scopeId, sha256)
+    if (bytes === undefined) {
+      throw new StorageIntegrityError(
+        `附件 ${attachmentId} 的原件在仓里不存在（storage_path=${storagePath}，sha256=${sha256}）：引用还在、对象没了，必须失败关闭`,
+      )
+    }
+    const byteLength = row.byte_length
+    if (typeof byteLength === 'number' && bytes.byteLength !== byteLength) {
+      throw new StorageIntegrityError(
+        `附件 ${attachmentId} 的原件长度 ${bytes.byteLength} 与登记的 byte_length ${byteLength} 不符`,
+      )
+    }
+    // 给调用方一份独立副本：动自己手里那份不能影响仓里的字节（合同 ISOLATION 同口径）。
+    return { bytes: Uint8Array.from(bytes), source: 'content-store', mimeType }
+  }
+  const raw = row.bytes
+  if (!(raw instanceof Uint8Array)) {
+    throw new StorageIntegrityError(
+      `附件 ${attachmentId} 既没有 storage_path，原件也不是 BLOB（${describeSqlValue(raw)}）`,
+    )
+  }
+  return { bytes: Uint8Array.from(raw), source: 'legacy-bytes', mimeType }
+}
+
 /**
  * 消息的代理主键：`session_id + \u001f + id`。
  * 为什么不用裸 id：消息 id 只保证会话内唯一（三个会话共用 id 'u' 在真实数据与合同 fixture 里都出现）。
@@ -226,6 +444,8 @@ export const createSqliteSessionRepository = (
 ): SqliteSessionRepository => {
   const hasher = options.hasher ?? sha256Hex
   const now = options.now ?? Date.now
+  /** 未绑定 = 兼容窗口内的老路径（原件仍进 `bytes`），见 `SqliteSessionRepositoryOptions.objects`。 */
+  const objects = options.objects
   const sessionsVersion = tableSchemaVersion('sessions')
   const messagesVersion = tableSchemaVersion('messages')
   const blocksVersion = tableSchemaVersion('message_blocks')
@@ -431,35 +651,23 @@ export const createSqliteSessionRepository = (
     )
   }
 
+  /**
+   * 写一份原件：落盘已经在 `saveSession` 里先做完了（`publishFileObject`），这里只负责
+   * 「把引用写进 `file_objects`」—— 顺序就是 P0-02 要求的**先落盘、后提交引用**。
+   */
   const writeFileObject = async (
     scope: SqliteTransactionScope,
     attachmentId: string,
     payload: FilePayload,
+    published: PublishedFileObject,
   ): Promise<void> => {
-    const bytes = payload.bytes
-    const mimeType = payload.mimeType
-    const sha256 = await hasher(bytes)
-    if (sha256.length !== 64) {
-      throw new StorageIntegrityError(`附件 ${attachmentId} 的 sha256 长度 ${sha256.length}，期望 64`)
-    }
-    const createdAt = now()
-    const existing = await get(scope, 'SELECT attachment_id FROM file_objects WHERE attachment_id = ?', [attachmentId])
-    if (existing === undefined) {
-      await run(
-        scope,
-        `INSERT INTO file_objects (attachment_id, sha256, byte_length, mime_type, bytes, created_at)
-          VALUES (?, ?, ?, ?, ?, ?)`,
-        [attachmentId, sha256, bytes.byteLength, mimeType, bytes, createdAt],
-      )
-      return
-    }
-    await run(
-      scope,
-      `UPDATE file_objects
-          SET sha256 = ?, byte_length = ?, mime_type = ?, bytes = ?, created_at = ?
-        WHERE attachment_id = ?`,
-      [sha256, bytes.byteLength, mimeType, bytes, createdAt, attachmentId],
-    )
+    await writeFileObjectRow(scope, {
+      attachmentId,
+      mimeType: payload.mimeType,
+      bytes: payload.bytes,
+      published,
+      createdAt: now(),
+    })
   }
 
   const writeMessage = async (
@@ -616,6 +824,20 @@ export const createSqliteSessionRepository = (
     await driver.transaction(async (scope) => {
       const provided = await readProvidedFiles(files)
 
+      // P0-02：原件先落盘（内容寻址仓 + 回读校验），再写引用。
+      // 为什么放在事务**内**而不是事务之前：`driver.transaction` 在调用瞬间取队列位次，
+      // 这个位次就是本仓储 last-write-wins 语义的一部分；把 Blob 读取/落盘挪到事务外会改变
+      // 「谁先发起谁先写」的可复现性。代价是文件 IO 期间持有写事务（真机上会挡住别的写者），
+      // 换来的是**引用与对象不会错位**：事务回滚最多留一个孤儿对象（GC 回收），绝不会留下
+      // 指向不存在文件的行。
+      const publishedFiles = new Map<string, PublishedFileObject>()
+      for (const [attachmentId, payload] of provided.entries()) {
+        publishedFiles.set(
+          attachmentId,
+          await publishFileObject(payload.bytes, hasher, objects, `附件 ${attachmentId} 的原件`),
+        )
+      }
+
       const existing = await get(scope, 'SELECT schema_version FROM sessions WHERE id = ?', [sessionId])
       if (existing !== undefined) {
         // 库里那份是更高版本写的：拒绝覆盖（否则会把新版本数据静默改写成旧语义）。
@@ -634,7 +856,11 @@ export const createSqliteSessionRepository = (
       for (const attachmentId of referenced.keys()) {
         const payload = provided.get(attachmentId)
         if (payload !== undefined) {
-          await writeFileObject(scope, attachmentId, payload)
+          const published = publishedFiles.get(attachmentId)
+          if (published === undefined) {
+            throw new StorageIntegrityError(`附件 ${attachmentId} 没有落盘结果（saveSession 内部状态不一致）`)
+          }
+          await writeFileObject(scope, attachmentId, payload, published)
         }
       }
       // 传了字节、但会话里没有引用它的附件：`file_objects` 的外键要求元数据行先存在，
@@ -652,7 +878,11 @@ export const createSqliteSessionRepository = (
         }
         const payload = provided.get(attachmentId)
         if (payload !== undefined) {
-          await writeFileObject(scope, attachmentId, payload)
+          const published = publishedFiles.get(attachmentId)
+          if (published === undefined) {
+            throw new StorageIntegrityError(`附件 ${attachmentId} 没有落盘结果（saveSession 内部状态不一致）`)
+          }
+          await writeFileObject(scope, attachmentId, payload, published)
         }
       }
 
@@ -717,17 +947,21 @@ export const createSqliteSessionRepository = (
     })
   }
 
-  const loadFile = async (id: string): Promise<Blob | undefined> => {
-    const row = await get(readScope, 'SELECT bytes, mime_type FROM file_objects WHERE attachment_id = ?', [id])
-    if (row === undefined) {
+  const loadFile = async (id: string): Promise<SourcedFileBlob | undefined> => {
+    const stored = await readFileObjectBytes(readScope, objects, id)
+    if (stored === undefined) {
       return undefined
     }
-    const bytes = row.bytes
-    if (!(bytes instanceof Uint8Array)) {
-      throw new StorageIntegrityError(`附件 ${id} 的原件不是 BLOB（${describeSqlValue(bytes)}）`)
-    }
-    // 每次返回新 Blob + 新视图：调用方动自己手里那份不能影响库里的字节（合同 ISOLATION）。
-    return new Blob([Uint8Array.from(bytes)], { type: asText(row.mime_type, 'file_objects.mime_type') })
+    // 每次返回新 Blob + 新视图（`readFileObjectBytes` 已复制）：调用方动自己手里那份不影响库/仓里的字节。
+    const blob = new Blob([Uint8Array.from(stored.bytes)], { type: stored.mimeType }) as SourcedFileBlob
+    // 来源标注（P0-02「返回值上标注来源」）：**非枚举**属性，Blob 的可见形状不变
+    // （三方比对 / 深比较看到的仍是同一个 Blob），但用例与诊断能读到 bytes 到底来自哪里。
+    Object.defineProperty(blob, 'originalSource', {
+      value: stored.source,
+      enumerable: false,
+      configurable: true,
+    })
+    return blob
   }
 
   return {
@@ -738,5 +972,195 @@ export const createSqliteSessionRepository = (
     renameSession,
     deleteSession,
     loadFile,
+  }
+}
+
+// ───────────────────── v2 第 ② 步：把老行的 bytes 迁进内容寻址仓（P0-02） ─────────────────────
+
+/** 迁出用的 journal 尝试 ID。固定值 = 重跑**就地覆写**同一条记录（一次迁移一条，不追加流水）。 */
+export const FILE_OBJECTS_MIGRATION_ATTEMPT = 'file-objects-v2-content-store'
+
+export type MigrateFileObjectsOptions = {
+  readonly store: ContentAddressedStorePort
+  readonly scopeId: string
+  /** 摘要算法（默认与仓储同一份 WebCrypto SHA-256）。 */
+  readonly hasher?: (bytes: Uint8Array) => Promise<string>
+  readonly now?: () => number
+  /** 本批最多迁多少行（默认不限）。被截断时 `remaining > 0`，下次接着跑。 */
+  readonly batchLimit?: number
+  readonly attemptId?: string
+}
+
+export type FileObjectsMigrationResult = {
+  readonly attemptId: string
+  /** 本批开始时还没迁的行数（`storage_path IS NULL`）。 */
+  readonly pendingBefore: number
+  readonly migrated: number
+  readonly remaining: number
+  readonly deduplicated: number
+  /** 最后一个**真正迁完**的 attachment_id（journal 上记的就是它，续跑从它的下一行开始）。 */
+  readonly lastCompletedStep: string | null
+  readonly note: string
+}
+
+/** journal 的 `failure` 列只存一句可读原因：长栈没有价值，截断保长度可控。 */
+const describeFailure = (error: unknown): string =>
+  (error instanceof Error ? error.message : String(error)).slice(0, 500)
+
+/**
+ * **v2 第 ② 步：把 `file_objects.bytes` 里的原件迁进内容寻址仓。**
+ *
+ * 逐行流程（顺序不可调换）：
+ *   读 `bytes` → `putObject` 落盘并回读校验 → 校对摘要与长度 → `UPDATE storage_path`
+ *   → journal 记 `last_completed_step`。**只有 `storage_path` 落库才算这行迁完**。
+ *
+ * 幂等（跑第二次不重复迁）：待迁集合就是 `WHERE storage_path IS NULL`，迁完的行天然不在里面，
+ * 不需要额外状态；第二次调用 `pendingBefore = 0`、下发 0 次 UPDATE，仓那边也不会多出对象
+ * （内容寻址：同内容重复 `putObject` 是去重命中）。
+ *
+ * 续跑（中途失败不半迁）：任何一行失败 → 该行的 `UPDATE`（以及它的事务）没有提交，
+ * 行的 `storage_path` 仍是 NULL；journal 立即记 `failed` + 失败原因 + 最后完成行，然后
+ * **把错误原样抛出**（不吞）。下次从 `storage_path IS NULL` 接着跑，从失败那行重新开始。
+ *
+ * 为什么不把「回写 bytes = 空」也算进来：P0-02 铁律要求 `bytes` 列留到兼容窗口结束
+ * （老行只有这一份副本）。清空/删列是 Phase 7 的动作，不是迁移的一部分。
+ *
+ * 失败边界如实说明：落盘与回写之间进程被杀，会留下一个**没人引用**的对象（孤儿），
+ * 由 GC 的 `sweepUnreferenced`（存活集合 = 主库里仍被引用的 sha256）回收；
+ * 绝不会出现「引用还在、对象没有」的反向破损。
+ */
+export const migrateFileObjectsToContentStore = async (
+  driver: SqliteDriverPort,
+  options: MigrateFileObjectsOptions,
+): Promise<FileObjectsMigrationResult> => {
+  const binding: ContentStoreBinding = { store: options.store, scopeId: options.scopeId }
+  const hasher = options.hasher
+  const now = options.now ?? Date.now
+  const attemptId = options.attemptId ?? FILE_OBJECTS_MIGRATION_ATTEMPT
+  const journalVersion = tableSchemaVersion('migration_journal')
+  const fromVersion = 1
+  const toVersion = tableSchemaVersion('file_objects')
+
+  // 前置：先保证列在（第 ① 步）。老库没跑过建库路径时，`storage_path IS NULL` 会直接是语法错，
+  // 所以这里显式补一次幂等加列，并把它的结论带进 note（不吞证据）。
+  const columnMigration = await migrateFileObjectsStoragePathColumn(driver)
+
+  // 待迁清单：`storage_path IS NULL` 就是「还没迁」。顺序固定（按 id），进度可复现。
+  const pendingRows = await (
+    await driver.prepare('SELECT attachment_id FROM file_objects WHERE storage_path IS NULL ORDER BY attachment_id ASC')
+  ).all()
+  const pending = pendingRows.map((row) => asText(row.attachment_id, 'file_objects.attachment_id'))
+  const batch = options.batchLimit === undefined ? pending : pending.slice(0, Math.max(0, options.batchLimit))
+  const startedAt = now()
+
+  const journalWrite = async (sql: string, params: readonly (string | number | null)[]): Promise<void> => {
+    await (await driver.prepare(sql)).run(params as readonly SqlValue[])
+  }
+
+  // journal 开一条（同 attempt 就地覆写）：进程被杀后，「最后一次尝试走到哪、结论是什么」可读。
+  await journalWrite(
+    `INSERT OR REPLACE INTO migration_journal
+       (attempt_id, from_version, to_version, phase, outcome, failure, last_completed_step, started_at, updated_at, schema_version)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [attemptId, fromVersion, toVersion, 'running', 'running', null, null, startedAt, startedAt, journalVersion],
+  )
+
+  let migrated = 0
+  let deduplicated = 0
+  let lastCompleted: string | null = null
+
+  try {
+    for (const attachmentId of batch) {
+      // ① 读整份原件（事务外：这是老数据的唯一副本，读失败就整批停在这行）。
+      const row = await (
+        await driver.prepare('SELECT sha256, byte_length, bytes FROM file_objects WHERE attachment_id = ?')
+      ).get([attachmentId])
+      if (row === undefined) {
+        throw new StorageIntegrityError(`迁移时附件 ${attachmentId} 的行不见了（清单与数据不一致）`)
+      }
+      const bytes = row.bytes
+      if (!(bytes instanceof Uint8Array)) {
+        throw new StorageIntegrityError(`附件 ${attachmentId} 的原件不是 BLOB（${describeSqlValue(bytes)}），无法迁出`)
+      }
+      const rowSha256 = asText(row.sha256, 'file_objects.sha256')
+      const rowLength = asInteger(row.byte_length, 'file_objects.byte_length')
+      // 长度先自检：`byte_length` 是写入时的投影，与 BLOB 实长不符说明这行已经被改过/写坏了。
+      if (rowLength !== bytes.byteLength) {
+        throw new StorageIntegrityError(
+          `附件 ${attachmentId} 的 byte_length=${rowLength} 与 BLOB 实长 ${bytes.byteLength} 不符：拒绝把一份对不上的原件写进仓`,
+        )
+      }
+
+      // ② 落盘 + 回读校验（事务外：文件 IO 不占写锁）。
+      const published = await publishFileObject(bytes, hasher, binding, `附件 ${attachmentId} 的原件`)
+      const storagePath = published.storagePath
+      if (storagePath === null) {
+        throw new StorageIntegrityError(`附件 ${attachmentId} 的迁出没有拿到 storage_path（内部状态不一致）`)
+      }
+      // 摘要核对：BLOB 的摘要必须等于登记值。不等 = 原件在库里已经被改过，迁出去只会把错误固化。
+      if (published.sha256 !== rowSha256) {
+        throw new StorageIntegrityError(
+          `附件 ${attachmentId} 的 BLOB 摘要 ${published.sha256} 与登记的 sha256 ${rowSha256} 不符：原件已被改过，拒绝迁出`,
+        )
+      }
+
+      // ③ 切引用：一行一个事务，只有 storage_path 提交了才算这行迁完。
+      const changes = await driver.transaction(async (scope) => {
+        const statement = await scope.prepare(
+          'UPDATE file_objects SET storage_path = ? WHERE attachment_id = ? AND storage_path IS NULL',
+        )
+        const result = await statement.run([storagePath, attachmentId])
+        return result.changes
+      })
+      if (changes !== 1) {
+        throw new StorageIntegrityError(
+          `附件 ${attachmentId} 的 storage_path 回写影响了 ${changes} 行（期望 1）：并发迁移或行已变，停在这一行`,
+        )
+      }
+      migrated += 1
+      if (published.deduplicated) {
+        deduplicated += 1
+      }
+      lastCompleted = attachmentId
+
+      // ④ 进度落 journal（续跑的锚点：下次从「storage_path IS NULL」里这行之后继续）。
+      await journalWrite(
+        'UPDATE migration_journal SET last_completed_step = ?, updated_at = ? WHERE attempt_id = ?',
+        [attachmentId, now(), attemptId],
+      )
+    }
+  } catch (error) {
+    // 失败：整批停在这里。**不回滚已迁完的行** —— 它们各自是一个已提交、已校验过的单行迁移，
+    // 回滚只会把已经落盘校验好的成果丢掉。journal 记下失败与最后完成行，续跑读它就知道进度。
+    await journalWrite(
+      `UPDATE migration_journal
+          SET phase = ?, outcome = ?, failure = ?, last_completed_step = ?, updated_at = ?
+        WHERE attempt_id = ?`,
+      ['failed', 'failed', describeFailure(error), lastCompleted, now(), attemptId],
+    )
+    throw error
+  }
+
+  const remaining = pending.length - migrated
+  // 结论：跑完（哪怕 pendingBefore = 0）一律记 committed/succeeded ——「这次尝试结束了」，
+  // 而不是「还剩几行」。`remaining` 只作为返回值告诉调用方要不要再来一轮。
+  await journalWrite(
+    `UPDATE migration_journal
+        SET phase = ?, outcome = ?, failure = ?, last_completed_step = ?, updated_at = ?
+      WHERE attempt_id = ?`,
+    ['committed', 'succeeded', null, lastCompleted, now(), attemptId],
+  )
+
+  return {
+    attemptId,
+    pendingBefore: pending.length,
+    migrated,
+    remaining,
+    deduplicated,
+    lastCompletedStep: lastCompleted,
+    note:
+      pending.length === 0
+        ? `没有待迁的行（storage_path 全部非空）：本次下发 0 次回写；加列结论：${columnMigration.note}`
+        : `迁出 ${migrated}/${pending.length} 行（去重命中 ${deduplicated} 行），剩余 ${remaining} 行；加列结论：${columnMigration.note}`,
   }
 }
