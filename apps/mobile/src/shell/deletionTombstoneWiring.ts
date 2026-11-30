@@ -26,9 +26,23 @@
 import {
   objectRef,
   objectTombstone,
+  parseObjectRef,
   readTombstone,
 } from '../../../../src/services/chat/protection/deletionContract.js'
 import type { DeletionTombstone } from '../../../../src/services/chat/protection/deletionContract.js'
+import {
+  TOMBSTONE_ROW_SCHEMA_VERSION,
+  scopeTombstoneView,
+  type ScopeTombstoneView,
+  type StoredTombstoneRow,
+} from '@jingluo/contracts/storage'
+import type { SqliteDriverPort } from '@jingluo/infrastructure/storage/sqlite'
+import {
+  createSqliteTombstoneRepository,
+  migrateLegacyTombstones,
+  type LegacyTombstoneSource,
+  type TombstoneMigrationReport,
+} from '@jingluo/infrastructure/storage/tombstone'
 
 /**
  * 「没有账号体系」时墓碑的归属（与 `protection/activeScope.ts` 的 `DEVICE_SCOPE_ID` 同一个值）。
@@ -163,3 +177,223 @@ export const createDeletionTombstoneWiring = (deps: DeletionTombstoneDeps): Dele
     onHistoryCleared: async () => ({ ok: true, written: 0, skipped: HISTORY_CLEAR_POLICY, reason: HISTORY_CLEAR_REASON }),
   }
 }
+
+// ───────────────────────────────────────────── S06：原生墓碑仓储接线（Web 保留 IDB，双端共用删除契约）
+
+/**
+ * 为什么这一段必须存在：上面那套注入式接线在**原生上从来没真正接通** —— 生产入口
+ * （`_layout`）注入的 `readPersistedTombstones()` 来自 `tombstoneStore.ts`，底层是浏览器
+ * IndexedDB；原生环境没有 IDB，第一次读就 `indexeddb-unavailable`。于是移动端要么启动期就抛、
+ * 要么（如果谁把它折成空集）把「本机没删过东西」当成事实 —— 删掉的会话照旧被旧快照装回来。
+ *
+ * 接法：**原生读 SQLite 墓碑表**（`@jingluo/infrastructure/storage/tombstone`），旧 IDB 墓碑
+ * 只以「旧源」身份参与一次迁移（只读、永不删除、主键判重 ⇒ 失败不丢、重跑不重）。Web 侧
+ * 仍保留 IDB 实现，两端共用 `@jingluo/contracts/storage` 的行契约与 `deletionContract` 的语义。
+ */
+
+/** 恢复判定端口（与 `infrastructure/backup/private-dir` 的 `TombstonePort` 同形）。 */
+export type TombstoneReadPort = {
+  listDeletedSessionIds(): Promise<ReadonlySet<string>>
+}
+
+export type TombstoneScopeViewSource = {
+  readForScope(scopeId: string): Promise<ScopeTombstoneView>
+}
+
+/**
+ * 删除契约（`deletionContract.DeletionTombstone`）→ 存储行。
+ *
+ * scope 墓碑的 `collected` 会**展开成对象行**：只留一条 scope 行的话，「这个账号到底删了什么」
+ * 就只剩一句「整个没了」，审计答不出来；展开之后 scope 级判定仍然由 scope 行负责（双保险）。
+ */
+export const toStoredTombstoneRows = (
+  raw: readonly unknown[],
+  options: { readonly revision?: number } = {},
+): readonly StoredTombstoneRow[] => {
+  const revision = options.revision ?? 1
+  const rows: StoredTombstoneRow[] = []
+  for (const entry of raw) {
+    // 先过契约：形状 / 版本 / scope 缺一不可（缺 scope 的墓碑不许落盘，否则读侧只能拒用）。
+    const tombstone = readTombstone(entry)
+    if (tombstone.kind === 'scope') {
+      rows.push({
+        scopeId: tombstone.scopeId,
+        objectId: null,
+        objectType: null,
+        kind: 'scope',
+        deletedAt: tombstone.deletedAt,
+        revision,
+        schemaVersion: TOMBSTONE_ROW_SCHEMA_VERSION,
+      })
+      for (const collected of tombstone.collected) {
+        const parsed = parseObjectRef(collected)
+        if (parsed === null) {
+          throw new Error(`墓碑 collected 里出现了非法对象引用：${collected}`)
+        }
+        rows.push({
+          scopeId: tombstone.scopeId,
+          objectId: collected,
+          objectType: parsed.kind,
+          kind: 'object',
+          deletedAt: tombstone.deletedAt,
+          revision,
+          schemaVersion: TOMBSTONE_ROW_SCHEMA_VERSION,
+        })
+      }
+      continue
+    }
+    const objectId = tombstone.objectId
+    const parsed = objectId === null ? null : parseObjectRef(objectId)
+    if (objectId === null || parsed === null) {
+      throw new Error('对象墓碑缺少可解析的 objectId')
+    }
+    rows.push({
+      scopeId: tombstone.scopeId,
+      objectId,
+      objectType: parsed.kind,
+      kind: 'object',
+      deletedAt: tombstone.deletedAt,
+      revision,
+      schemaVersion: TOMBSTONE_ROW_SCHEMA_VERSION,
+    })
+  }
+  return rows
+}
+
+export type MobileTombstoneStore = {
+  /** 建表 + 一次性迁移旧墓碑（幂等；迁移失败会让读取失败关闭，见下）。 */
+  readonly ready: () => Promise<void>
+  readonly readForScope: (scopeId: string) => Promise<ScopeTombstoneView>
+  readonly appendRaw: (raw: readonly unknown[]) => Promise<readonly StoredTombstoneRow[]>
+  readonly readAll: () => Promise<readonly StoredTombstoneRow[]>
+  /** 本次进程的迁移结论（没配旧源 = `null`）。 */
+  readonly migration: () => Promise<TombstoneMigrationReport | null>
+}
+
+/**
+ * 原生墓碑仓（SQLite）+ 旧后端迁移。
+ *
+ * 失败语义：**迁移没完成 ⇒ 读取抛**。理由和「读不出来折成空集」一样：迁移没做完时，
+ * 新库里缺的那部分墓碑恰恰是「用户删过、但还没搬过来」的对象，此时放行恢复就是复活它们。
+ */
+export const createMobileTombstoneStore = (input: {
+  readonly driver: SqliteDriverPort
+  readonly now: () => number
+  /** 旧墓碑源（Web = `openTombstoneStore().readAll()`；不配 = 没有旧后端要迁）。 */
+  readonly legacy?: LegacyTombstoneSource
+  readonly onMigration?: (report: TombstoneMigrationReport) => void
+}): MobileTombstoneStore => {
+  const repository = createSqliteTombstoneRepository({ driver: input.driver })
+  let readyRun: Promise<void> | null = null
+  let migrationReport: TombstoneMigrationReport | null = null
+
+  const migrate = async (): Promise<void> => {
+    if (input.legacy === undefined) {
+      return
+    }
+    const legacy = input.legacy
+    // 旧源给的是**删除契约**的墓碑（`version/reason/collected`），存储行是另一套形状：
+    // 逐条转换，转不动的写一个哨兵让迁移把它记成「拒收」（保住下标，不静默丢记录）。
+    const source: LegacyTombstoneSource = {
+      sourceId: legacy.sourceId,
+      read: async () => {
+        const raw = await legacy.read()
+        const rows: unknown[] = []
+        for (const entry of raw) {
+          try {
+            rows.push(...toStoredTombstoneRows([entry]))
+          } catch {
+            rows.push({ __invalidLegacyTombstone: true })
+          }
+        }
+        return rows
+      },
+    }
+    const report = await migrateLegacyTombstones({ source, repository, now: input.now })
+    migrationReport = report
+    input.onMigration?.(report)
+  }
+
+  const ready = (): Promise<void> => {
+    if (readyRun === null) {
+      readyRun = (async () => {
+        await repository.ensureSchema()
+        await migrate()
+      })()
+    }
+    return readyRun
+  }
+
+  const assertMigrationSettled = (): void => {
+    if (migrationReport !== null && !migrationReport.ok) {
+      throw new Error(
+        `旧墓碑迁移未完成（${migrationReport.detail}）：不知道本机删过什么，拒绝按墓碑判定恢复`,
+      )
+    }
+  }
+
+  return {
+    ready,
+    migration: async () => {
+      await ready()
+      return migrationReport
+    },
+    readForScope: async (scopeId) => {
+      await ready()
+      assertMigrationSettled()
+      return repository.readForScope(scopeId)
+    },
+    appendRaw: async (raw) => {
+      await ready()
+      const rows = toStoredTombstoneRows(raw)
+      if (rows.length === 0) {
+        return []
+      }
+      return repository.append(rows)
+    },
+    readAll: async () => {
+      await ready()
+      return repository.readAll()
+    },
+  }
+}
+
+/**
+ * 装配层注入给数据保护层的墓碑端口：**同时**判对象墓碑与 scope 墓碑，且不带账号归属就不判。
+ *
+ * 四条失败关闭（都抛，绝不返回空集）：
+ *   · 活动 scope 判不出来 ⇒ 抛（不知道是谁，就不知道这些墓碑算谁的）；
+ *   · 读到的行里有别的 scope ⇒ 抛（拿别人的删除事实判自己的数据 = 双向事故）；
+ *   · scope 墓碑命中 ⇒ 抛（整个账号已被注销擦除，任何恢复都不许做）；
+ *   · 迁移没完成 ⇒ 由 store 抛（见上）。
+ */
+export const createScopedTombstoneReadPort = (input: {
+  readonly backend: TombstoneScopeViewSource
+  readonly readScopeId: () => string
+}): TombstoneReadPort => ({
+  listDeletedSessionIds: async () => {
+    const scopeId = (input.readScopeId() ?? '').trim()
+    if (scopeId === '') {
+      throw new Error('墓碑判定需要可判定的活动 scope：当前判定不了，拒绝恢复')
+    }
+    const view = await input.backend.readForScope(scopeId)
+    if (view.scopeId !== scopeId) {
+      throw new Error(`墓碑视图属于 ${view.scopeId}，与活动 scope ${scopeId} 不一致，拒绝恢复`)
+    }
+    if (view.foreignScopeRows > 0) {
+      throw new Error(`墓碑读取里混入了 ${view.foreignScopeRows} 条别的账号的记录，拒绝按它判定`)
+    }
+    if (view.scopeErased) {
+      throw new Error(`账号 scope ${scopeId} 已被永久删除（scope 墓碑命中）：整 scope 拒绝恢复`)
+    }
+    return new Set(view.sessionIds)
+  },
+})
+
+/**
+ * 没有 SQLite 的宿主（例如纯 Web 调试壳）只能读旧后端：仍然是**scope 感知**的只读视图，
+ * 不是「把数组塞进 Set」。行缺 scopeId 时 `scopeTombstoneView` 会抛（拒用）。
+ */
+export const createLegacyTombstoneViewSource = (read: () => Promise<readonly unknown[]>): TombstoneScopeViewSource => ({
+  readForScope: async (scopeId) => scopeTombstoneView(await read(), scopeId),
+})

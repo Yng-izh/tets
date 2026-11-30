@@ -20,4 +20,13 @@ export * from './backup.js'
 export * from './points.js'
 export * from './status.js'
 export * from './retention.js'
+// ── S08：磁盘空间与文件生命周期（操作前空间预算：按真实体积分项算 + 差额）──
+export * from './spaceBudget.js'
 export * from './writeSpaceJudge.js'
+// ── S07：五层冗余备份收口（操作日志策略不在 core；这里放调度 / 清单提交 / 变更前保护三块判定）──
+export * from './scheduler.js'
+export * from './manifestCommit.js'
+export * from './preChangeGuard.js'
+
+// ── S03：高风险操作事务协议（恢复 / 批量导入 / 历史迁移 / 批量删除共用同一状态机）──
+export * from './txn/index.js'

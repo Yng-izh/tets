@@ -8,8 +8,15 @@
  *      `protection.run` 的回调里，模块内没有第二条写路径）。
  *   2. **写前核对摘要**：原件在计划之后被改过（或计划被篡改）时，写进去的字节与归档记录不符；
  *      这在导入后表现为「图片打不开 / 正文是乱码」，且已经落库无法区分。所以先全量核对再写。
- *   3. **失败整体回滚**：半导入（会话有了、原件没写）比失败更糟 —— 用户看到的是「图片全丢」，
- *      而且没有任何提示。任何一步抛错都 rollback，原始错误码如实抛出。
+ *   3. **失败整体回滚，且不虚报**：半导入（会话有了、原件没写）比失败更糟 —— 用户看到的是
+ *      「图片全丢」，而且没有任何提示。任何一步抛错都 rollback，原始错误码如实抛出；而
+ *      **回滚本身有残留时**（撤销记录撤不干净），事务停在 `applying`，撤销记录与 journal 都留着，
+ *      错误文本里明说「下次启动继续结清」—— 不写成「失败但干净」。
+ *
+ * 状态机与恢复/迁移/批删**共用一套**（`packages/core/src/data-protection/txn/**`：
+ * `staged → applying → committed | rolled-back`，`applying` 未结清前禁止开放写入）。
+ * 本模块只管「按计划写」，journal / 撤销记录 / 结清都在 `ImportTransaction` 的实现里，
+ * 两者不能各写一套判据（那正是回滚虚报的来源）。
  */
 
 import { isHistoryError, HistoryError, historyFail } from './errors.js'
@@ -171,9 +178,22 @@ const writeAll = async (input: CommitInput, ports: ImportCommitPorts): Promise<I
       throw error
     }
     const reason = error instanceof Error ? error.message : String(error)
+    /**
+     * 「回滚有残留」与「回滚干净」必须分开说（S03 复审第 2 条）。
+     *
+     * 回滚有残留 = 事务停在 `applying`、撤销记录与 journal 都还在、下次启动会继续结清 ——
+     * 这时**不许**把失败讲成「已回到旧数据」。旧实现在这里只记 `rollback: 'failed'`，
+     * 而上层/日志很容易读成「失败了，但库是干净的」，正是「回滚虚报」的温床。
+     * 所以把残留原文接进 reason：它是用户可读的那句话的一部分，不是日志里的脚注。
+     */
+    const rollbackFailed = rollbackError !== undefined
     throw new HistoryError('historyTransactionFailed', {
-      reason,
-      rollback: rollbackError === undefined ? 'ok' : 'failed',
+      reason: rollbackFailed
+        ? `${reason}；回滚有残留，导入事务仍停在 applying（撤销记录与 journal 已保留，` +
+          '下次启动的 settlePending 会继续结清，未结清前不得继续写入）：' +
+          (rollbackError instanceof Error ? rollbackError.message : String(rollbackError))
+        : reason,
+      rollback: rollbackFailed ? 'failed' : 'ok',
     })
   }
 }

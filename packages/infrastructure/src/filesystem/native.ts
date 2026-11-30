@@ -415,6 +415,15 @@ export const createNativeFilePort = (
    * 宿主没有 `move()` 时抛 `unavailable`：**不提供**「删除目标 + 整份复制」的替代路径 ——
    * 那正好是原子性被破坏的形态（发布中途断电会留下半个目标文件，而调用方以为已 durable）。
    * 跨设备的 EXDEV 由 {@link classifyNativeFault} 归到 `unavailable`，同样不降级。
+   *
+   * **这条路径的强度上限（S05 要求 4，必须如实标注，不许含糊）**：
+   * `expo-file-system` 的 `File.move()` 没有暴露 `fsync(fd)` / `fsync(dirfd)`，所以这一次
+   * rename 只能保证两件事 ——
+   *   ① 「目录项替换是原子的」：目标路径不会被观察到「半个文件」；
+   *   ② 「当前能回读」：`writeAtomic` 之后的分块回读（`digestOfUri`）能读到这份字节。
+   * 它**不能**保证「掉电/内核崩溃之后这份字节还在」（文件数据与目录项可能仍在页缓存里）。
+   * 因此本端口与上层的措辞一律是「已发布 + 已回读校验」，**不声称已持久化（durable）**；
+   * 真正的 durable 需要有 fsync 能力的宿主端口 —— 那是宿主能力补齐，不是本文件能补的。
    */
   const moveFile = async (
     mod: NativeFileSystemModule,

@@ -34,17 +34,180 @@ import type {
   CreateBackupSetResult,
   PrivateDirBackupAdapter,
 } from '@jingluo/infrastructure/backup/private-dir'
-import type { BackupOutcome, RetentionPlan } from '@jingluo/core/data-protection'
+import type { BackupOutcome, DataVolume, RetentionPlan, SpaceOperation } from '@jingluo/core/data-protection'
 import type { ArchiveInspection, ArchiveInspectionInput } from './archiveImport.js'
 import { inspectArchiveImport } from './archiveImport.js'
 import type { BackupSpaceView } from './backupSpace.js'
-import { planBackupSpace } from './backupSpace.js'
+import { planBackupSpace, planOperationSpace } from './backupSpace.js'
 import type { EncryptionState, ProtectionCardView } from './protectionStatusCard.js'
 import { buildProtectionStatusCard } from './protectionStatusCard.js'
 import type { RecoveryPointInput, RecoveryPointListView } from './recoveryPointsView.js'
 import { buildRecoveryPointList } from './recoveryPointsView.js'
 import type { RestorePlanOk, RestoreResultView } from './restoreFlow.js'
 import { buildRestoreResult, planRestore } from './restoreFlow.js'
+
+/**
+ * S08：把「这次要写多少字节」从**真实数据源**算出来（而不是写死 0）。
+ *
+ * 数据来源只有两处，都是已落盘的真值：
+ *   · 主库：`features.sessions.open(id)` 读回整条会话（含所有分支消息），按 UTF-8 字节计长；
+ *   · 附件与素材：消息里 `files[]` 的 `size`（原件实际字节数），按**附件 id 去重**后求和
+ *     —— 附件 id 是内容寻址（`att:<sha256>`），同一份原件在多条消息里只算一次。
+ *
+ * 三条「不许编数字」的规矩：
+ *   1. 没接线（拿不到会话仓储）→ `not-wired`；
+ *   2. 列表或某一条会话读不出来 → `unreadable`（**不**把读不出的部分当 0 字节）；
+ *   3. 某条附件的 size 不是有限非负数 → `invalid-measurement`。
+ *
+ * 三种失败都不是 0：0 是「空库」这个**事实**，未知是「不知道」。把它们混起来，
+ * 空间预算就会重新变成那个「payloadBytes: 0 永远放行」的 bug。
+ */
+export type DataVolumeReading =
+  | {
+      readonly ok: true
+      readonly mainStoreBytes: number
+      readonly assetBytes: number
+      readonly totalBytes: number
+      readonly sessions: number
+      readonly attachments: number
+      readonly source: 'sessions+attachment-metadata'
+    }
+  | {
+      readonly ok: false
+      readonly reason: 'not-wired' | 'unreadable' | 'invalid-measurement'
+      readonly detail: string
+    }
+
+export interface DataVolumeProbe {
+  /** 列出当前库里全部会话 id（生产 = `features.sessions.list()`）。 */
+  readonly listSessionIds?: () => Promise<readonly string[]>
+  /** 打开一条会话拿正文（生产 = `features.sessions.open(id)`）。 */
+  readonly openSession?: (id: string) => Promise<unknown>
+}
+
+/** UTF-8 字节数：不依赖 Buffer（RN 与 Node 都有 TextEncoder）。 */
+const utf8Length = (text: string): number => new TextEncoder().encode(text).length
+
+const readAttachmentSizes = (session: unknown): { readonly ids: readonly string[]; readonly sizes: readonly number[] } => {
+  if (typeof session !== 'object' || session === null) {
+    return { ids: [], sizes: [] }
+  }
+  const messages = (session as { messages?: unknown }).messages
+  if (!Array.isArray(messages)) {
+    return { ids: [], sizes: [] }
+  }
+  const ids: string[] = []
+  const sizes: number[] = []
+  for (const message of messages) {
+    if (typeof message !== 'object' || message === null) {
+      continue
+    }
+    const files = (message as { files?: unknown }).files
+    if (!Array.isArray(files)) {
+      continue
+    }
+    for (const file of files) {
+      if (typeof file !== 'object' || file === null) {
+        continue
+      }
+      const id = (file as { id?: unknown }).id
+      const size = (file as { size?: unknown }).size
+      if (typeof id !== 'string' || id === '') {
+        continue
+      }
+      // size 不是有限非负数 = 这条测量不可信：整次测量作废，不拿 0 顶。
+      if (typeof size !== 'number' || !Number.isFinite(size) || size < 0) {
+        return { ids: [id], sizes: [Number.NaN] }
+      }
+      ids.push(id)
+      sizes.push(size)
+    }
+  }
+  return { ids, sizes }
+}
+
+/** 真实体积探测（纯异步、无宿主依赖，可被 node:test 直接驱动）。 */
+export const probeDataVolume = async (probe: DataVolumeProbe): Promise<DataVolumeReading> => {
+  const list = probe?.listSessionIds
+  const open = probe?.openSession
+  if (typeof list !== 'function' || typeof open !== 'function') {
+    return {
+      ok: false,
+      reason: 'not-wired',
+      detail: '会话仓储没有接上：读不到主库与附件的实际字节，不能把「不知道」当成 0 字节',
+    }
+  }
+
+  let ids: readonly string[]
+  try {
+    ids = await list()
+  } catch (error) {
+    return {
+      ok: false,
+      reason: 'unreadable',
+      detail: `会话列表读不出来：${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+
+  let mainStoreBytes = 0
+  const assetSizes = new Map<string, number>()
+  for (const id of ids) {
+    let session: unknown
+    try {
+      session = await open(id)
+    } catch (error) {
+      return {
+        ok: false,
+        reason: 'unreadable',
+        detail: `会话 ${id} 读不出来：${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+    if (session === undefined || session === null) {
+      return {
+        ok: false,
+        reason: 'unreadable',
+        detail: `会话 ${id} 读回来是空的（存储返回 undefined）：主库体积无法确认`,
+      }
+    }
+    mainStoreBytes += utf8Length(JSON.stringify(session))
+    const { ids: fileIds, sizes } = readAttachmentSizes(session)
+    for (const [index, fileId] of fileIds.entries()) {
+      const size = sizes[index]
+      if (typeof size !== 'number' || !Number.isFinite(size) || size < 0) {
+        return {
+          ok: false,
+          reason: 'invalid-measurement',
+          detail: `附件 ${fileId} 的字节数不可用（${String(size)}）：体积测量作废，不按 0 处理`,
+        }
+      }
+      // 内容寻址：同一份原件只算一次（多会话重复引用不重复占盘）。
+      if (!assetSizes.has(fileId)) {
+        assetSizes.set(fileId, size)
+      }
+    }
+  }
+
+  let assetBytes = 0
+  for (const size of assetSizes.values()) {
+    assetBytes += size
+  }
+
+  return {
+    ok: true,
+    mainStoreBytes,
+    assetBytes,
+    totalBytes: mainStoreBytes + assetBytes,
+    sessions: ids.length,
+    attachments: assetSizes.size,
+    source: 'sessions+attachment-metadata',
+  }
+}
+
+/** 把一次成功的测量折成 `DataVolume`；失败时给 `null`（**不是** 0）。 */
+export const toDataVolume = (reading: DataVolumeReading | null): DataVolume | null =>
+  reading !== null && reading.ok
+    ? { mainStoreBytes: reading.mainStoreBytes, assetBytes: reading.assetBytes }
+    : null
 
 /** 从备份集读回并待写回目标存储的完整负载（会话正文 + 附件原件）。 */
 export interface RestoredPayload {
@@ -94,7 +257,12 @@ export interface DataProtectionFeatureLike {
 
 export interface BackupNowRuntimeInput {
   readonly freeBytes?: number | null
+  /** 只给 `payloadBytes` 时按 W13-07 的四档判定（保留既有入口） */
   readonly payloadBytes?: number | null
+  /** S08：**真实体积来源**（主库 + 附件/素材）。给了它就按操作预算算，不再看 `payloadBytes`。 */
+  readonly volume?: DataVolume | null
+  readonly dedupeRatio?: number | null
+  readonly encrypted?: boolean | null
   readonly headroomRatio?: number | null
   readonly readOnly?: boolean
   /** 容器的 `features.dataProtection`（优先或与 `privateDirAdapter` 二选一） */
@@ -128,11 +296,23 @@ export type BackupNowRuntimeResult =
  * 立即备份：先过 `planBackupSpace`（`judgeWriteSpace`），允许时才调备份端口。
  */
 export const executeBackupNow = async (input: BackupNowRuntimeInput): Promise<BackupNowRuntimeResult> => {
-  const space = planBackupSpace({
-    freeBytes: input.freeBytes ?? null,
-    payloadBytes: input.payloadBytes ?? null,
-    headroomRatio: input.headroomRatio ?? null,
-  })
+  // 有真实体积来源时按「备份」操作算分项预算；没有才退回只吃一个字节数的旧判定。
+  // 两条路径都不会把「体积未知」当成 0：未知 → allow:false → 备份端口零调用。
+  const space: BackupSpaceView =
+    input.volume !== undefined && input.volume !== null
+      ? planOperationSpace({
+          operation: 'backup',
+          volume: input.volume,
+          freeBytes: input.freeBytes ?? null,
+          dedupeRatio: input.dedupeRatio ?? null,
+          encrypted: input.encrypted ?? null,
+          headroomRatio: input.headroomRatio ?? null,
+        })
+      : planBackupSpace({
+          freeBytes: input.freeBytes ?? null,
+          payloadBytes: input.payloadBytes ?? null,
+          headroomRatio: input.headroomRatio ?? null,
+        })
 
   if (input.readOnly === true) {
     return {
@@ -242,6 +422,17 @@ export interface RestoreFlowRuntimeInput {
    * 可选：容器的 `features.dataProtection`（当没有 `privateDirAdapter` 时走 `feature.restorePoint`）。
    */
   readonly feature?: DataProtectionFeatureLike | null
+  /**
+   * S08：恢复前的空间预算（真实体积 + 剩余空间）。给了它就必须过闸：
+   * 不足 → `space-blocked`（有数字）；无法确认 → `space-blocked`（没数字，但同样拒绝）。
+   * 恢复是高风险操作（会覆盖现场），所以「无法确认」绝不当放行。
+   */
+  readonly space?: {
+    readonly volume?: DataVolume | null
+    readonly freeBytes?: number | null
+    readonly dedupeRatio?: number | null
+    readonly encrypted?: boolean | null
+  } | null
 }
 
 export type RestoreFlowRuntimeResult =
@@ -258,7 +449,16 @@ export type RestoreFlowRuntimeResult =
     }
   | {
       readonly ok: false
-      readonly code: 'read-only' | 'not-found' | 'not-usable' | 'safety-backup-failed' | 'read-failed' | 'writeback-failed' | 'verify-failed' | 'restore-failed'
+      readonly code:
+        | 'read-only'
+        | 'space-blocked'
+        | 'not-found'
+        | 'not-usable'
+        | 'safety-backup-failed'
+        | 'read-failed'
+        | 'writeback-failed'
+        | 'verify-failed'
+        | 'restore-failed'
       readonly plan: RestorePlanOk | null
       readonly resultView: RestoreResultView
       readonly protectIds: readonly string[]
@@ -304,6 +504,37 @@ export const executeRestoreFlow = async (input: RestoreFlowRuntimeInput): Promis
         { targetRetained: true },
       ),
       protectIds: previousProtected,
+    }
+  }
+
+  // Step 0（S08）：恢复前先过空间预算 —— 恢复会把现场覆盖成备份那一代，
+  // 中途没盘可写就会留下「写了一半」的现场，所以宁可先拒绝。
+  if (input.space !== undefined && input.space !== null) {
+    const budgetView = planOperationSpace({
+      operation: 'restore',
+      volume: input.space.volume ?? null,
+      freeBytes: input.space.freeBytes ?? null,
+      dedupeRatio: input.space.dedupeRatio ?? null,
+      encrypted: input.space.encrypted ?? null,
+    })
+    if (!budgetView.allow) {
+      const unknown = budgetView.blockedBy === 'unknown'
+      return {
+        ok: false,
+        code: 'space-blocked',
+        plan: null,
+        resultView: buildRestoreResult(
+          {
+            ok: false,
+            reason: unknown ? 'space-unknown' : 'space-insufficient',
+            phase: 'confirm',
+            code: unknown ? 'E_SPACE_UNKNOWN' : 'E_SPACE_INSUFFICIENT',
+            detail: budgetView.detailText ?? budgetView.titleKey,
+          },
+          { targetRetained: true },
+        ),
+        protectIds: previousProtected,
+      }
     }
   }
 
@@ -585,6 +816,13 @@ export const executeRestoreFlow = async (input: RestoreFlowRuntimeInput): Promis
 export interface ArchiveImportRuntimeInput {
   readonly archive: ArchiveInspectionInput
   readonly readOnly?: boolean
+  /** S08：导入前的空间预算（真实体积 + 剩余空间）。不足 / 无法确认都拒绝写库。 */
+  readonly space?: {
+    readonly volume?: DataVolume | null
+    readonly freeBytes?: number | null
+    readonly dedupeRatio?: number | null
+    readonly encrypted?: boolean | null
+  } | null
   /** 只有通过六类校验后才会调用的导入写回回调；任何校验失败时保证零调用。 */
   readonly writeBackImportedArchive?: (acceptedEntries: readonly string[]) => Promise<void> | void
 }
@@ -633,6 +871,25 @@ export const executeArchiveImport = async (
     }
   }
 
+  if (input.space !== undefined && input.space !== null) {
+    const budgetView = planOperationSpace({
+      operation: 'import',
+      volume: input.space.volume ?? null,
+      freeBytes: input.space.freeBytes ?? null,
+      dedupeRatio: input.space.dedupeRatio ?? null,
+      encrypted: input.space.encrypted ?? null,
+    })
+    if (!budgetView.allow) {
+      return {
+        ok: false,
+        inspection,
+        titleKey: budgetView.titleKey,
+        hintKey: budgetView.bodyKey,
+        writtenBack: false,
+      }
+    }
+  }
+
   let writtenBack = false
   if (input.writeBackImportedArchive) {
     await input.writeBackImportedArchive(inspection.accepted)
@@ -660,6 +917,15 @@ export const buildProtectionScreenBundle = (input: {
   readonly encryption?: EncryptionState
   readonly freeBytes?: number | null
   readonly payloadBytes?: number | null
+  /**
+   * S08：**真实体积来源**（会话正文 + 附件/素材实际字节）。给了它，空间判断就按操作类型
+   * 算分项预算；不给（`null` = 读不到）时按「无法确认」处理 —— 绝不回落到 0。
+   */
+  readonly volume?: DataVolume | null
+  /** 这个预算按哪种操作算：页面默认看「备份」（点的是「立即备份」）。 */
+  readonly operation?: SpaceOperation | null
+  readonly dedupeRatio?: number | null
+  readonly encrypted?: boolean | null
   readonly points: readonly RecoveryPointInput[]
   readonly unreadable?: boolean
   readonly protectIds?: readonly string[] | null
@@ -677,19 +943,41 @@ export const buildProtectionScreenBundle = (input: {
     .sort((a, b) => b.generation - a.generation || b.createdAtMs - a.createdAtMs)
   const latest = committedValid[0] ?? null
 
+  // 卡片要显示的「这次要写多少」：优先用调用方给的整数字节，其次从真实体积里加出来；
+  // 都没有就是 null（显示破折号），**不是 0**。
+  const payloadBytes =
+    input.payloadBytes !== undefined && input.payloadBytes !== null
+      ? input.payloadBytes
+      : input.volume !== undefined &&
+          input.volume !== null &&
+          typeof input.volume.mainStoreBytes === 'number' &&
+          typeof input.volume.assetBytes === 'number'
+        ? input.volume.mainStoreBytes + input.volume.assetBytes
+        : null
+
   const card = buildProtectionStatusCard({
     encryption: input.encryption ?? 'unknown',
     lastBackupAtMs: latest ? latest.createdAtMs : null,
     generation: latest ? latest.generation : null,
     points: input.unreadable ? 0 : input.points.length,
     freeBytes: input.freeBytes ?? null,
-    payloadBytes: input.payloadBytes ?? null,
+    payloadBytes,
   })
 
-  const space = planBackupSpace({
-    freeBytes: input.freeBytes ?? null,
-    payloadBytes: input.payloadBytes ?? 0,
-  })
+  const space: BackupSpaceView =
+    input.volume !== undefined && input.volume !== null
+      ? planOperationSpace({
+          operation: input.operation ?? 'backup',
+          volume: input.volume,
+          freeBytes: input.freeBytes ?? null,
+          dedupeRatio: input.dedupeRatio ?? null,
+          encrypted: input.encrypted ?? null,
+        })
+      : planBackupSpace({
+          // 体积读不到 → null（「无法确认」），不是 0（「不需要空间」）。
+          freeBytes: input.freeBytes ?? null,
+          payloadBytes,
+        })
 
   return {
     card,

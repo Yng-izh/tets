@@ -23,11 +23,7 @@ import {
 import type { SessionRepositoryWithFiles, StoredFile } from '../../../services/chat/storage/sessionRepository.js'
 import type { Session, SessionSummary } from '../../../services/chat/types.js'
 import type { SqlParams, SqlRow, SqlValue, SqliteDriverPort, SqliteTransactionScope } from './driver.js'
-import {
-  assertSupportedSchemaVersion,
-  migrateFileObjectsStoragePathColumn,
-  tableSchemaVersion,
-} from './schema.js'
+import { assertSupportedSchemaVersion, tableSchemaVersion } from './schema.js'
 import type { ContentAddressedStorePort } from '@jingluo/contracts/files'
 
 /**
@@ -975,15 +971,71 @@ export const createSqliteSessionRepository = (
   }
 }
 
-// ───────────────────── v2 第 ② 步：把老行的 bytes 迁进内容寻址仓（P0-02） ─────────────────────
+// ───────────────────── v2 第 ② 步：把老行的 bytes 迁进内容寻址仓（P0-02 / S05 生产编排） ─────────────────────
 
-/** 迁出用的 journal 尝试 ID。固定值 = 重跑**就地覆写**同一条记录（一次迁移一条，不追加流水）。 */
-export const FILE_OBJECTS_MIGRATION_ATTEMPT = 'file-objects-v2-content-store'
+/**
+ * **门面**：迁出编排的真源在
+ * `packages/infrastructure/src/storage/sqlite/migrateFileObjects.ts`。
+ *
+ * 为什么真源在包里、门面在这里：编排本身只依赖「驱动端口 + 内容寻址仓端口 + 文件端口 + 保护点端口」，
+ * 全是注入的，没有任何业务依赖，也没有平台库 —— 它本来就属于基础设施包。而本文件（根 `src/`）
+ * 依赖 `src/services/chat/storage/integrity.ts` 的 `StorageIntegrityError` 类对象（用例用
+ * `instanceof` 钉「三方同一个类」），所以**包内不许反向依赖本文件**，两边的错误类型各是各的，
+ * 接线由门面这一层做（与本目录 `driver.ts` 的门面方式一致）。
+ *
+ * 生产入口是 {@link runFileObjectsMigration}（`files` / `protection` 类型必填）；
+ * {@link migrateFileObjectsToContentStore} 是**兼容层**的批处理口径（允许不注入这两者），
+ * 保留它是为了不改动已有调用方与用例 —— 它内部走的仍是同一份编排，不是第二套实现。
+ *
+ * 装配层调用位置建议（本切片不改装配文件，只给结论）：
+ *   1. `applySqliteSchema(driver)` 之后 —— 建库/加列完成、`file_objects_migration_conflicts` 已在；
+ *   2. `createContentAddressedStore({ files, now, hash })` 与 `scopeId` 就绪之后；
+ *   3. 也就是与「迁移前的恢复点/快照」同一个启动阶段，早于任何 `createSqliteSessionRepository` 读路径；
+ *   4. 拿到返回值后按 `remaining > 0` 决定是否再来一轮，按 `conflicts.length > 0` 出诊断，
+ *      并把 `pendingBytesBefore` 作为「兼容窗口还剩多少字节」的监控指标；
+ *   5. **不要**在同一次启动里调 {@link approveAndClearLegacyBlobs} —— 那是兼容窗口结束后、带独立审批的独立动作。
+ */
+import { runFileObjectsMigrationBatch } from '../../../../packages/infrastructure/src/storage/sqlite/migrateFileObjects.js'
 
+export {
+  FILE_OBJECTS_CLEAR_LEGACY_BYTES_ATTEMPT,
+  FILE_OBJECTS_MIGRATION_ATTEMPT,
+  FILE_OBJECTS_MIGRATION_CHUNK_BYTES,
+  FILE_OBJECTS_MIGRATION_STAGES,
+  FileObjectsMigrationError,
+  approveAndClearLegacyBlobs,
+  fileObjectsMigrationStageIndex,
+  runFileObjectsMigration,
+  runFileObjectsMigrationBatch,
+} from '../../../../packages/infrastructure/src/storage/sqlite/migrateFileObjects.js'
+
+export type {
+  ClearLegacyBytesApproval,
+  ClearLegacyBytesOptions,
+  ClearLegacyBytesResult,
+  FileObjectsMigrationConflict,
+  FileObjectsMigrationConflictKind,
+  FileObjectsMigrationDigestPolicy,
+  FileObjectsMigrationErrorCode,
+  FileObjectsMigrationOptions,
+  FileObjectsMigrationResolution,
+  FileObjectsMigrationRun,
+  FileObjectsMigrationStage,
+  MigrationProtectionPort,
+  MigrationProtectionRequest,
+  ProductionFileObjectsMigrationOptions,
+} from '../../../../packages/infrastructure/src/storage/sqlite/migrateFileObjects.js'
+
+/**
+ * 兼容层的选项形状（**与原实现逐字一致**，已有调用方/用例不用改）。
+ *
+ * 注意这里刻意**不**暴露 `files` / `protection`：兼容层是「批处理」口径，走一次性字节发布；
+ * 需要「临时文件 + 分块回读 + 操作前保护点」的生产路径请调 {@link runFileObjectsMigration}。
+ */
 export type MigrateFileObjectsOptions = {
   readonly store: ContentAddressedStorePort
   readonly scopeId: string
-  /** 摘要算法（默认与仓储同一份 WebCrypto SHA-256）。 */
+  /** 摘要算法（一次性口径）。不传则由编排走分块增量实现。 */
   readonly hasher?: (bytes: Uint8Array) => Promise<string>
   readonly now?: () => number
   /** 本批最多迁多少行（默认不限）。被截断时 `remaining > 0`，下次接着跑。 */
@@ -991,6 +1043,7 @@ export type MigrateFileObjectsOptions = {
   readonly attemptId?: string
 }
 
+/** 兼容层的返回值形状（**与原实现逐字一致**）。 */
 export type FileObjectsMigrationResult = {
   readonly attemptId: string
   /** 本批开始时还没迁的行数（`storage_path IS NULL`）。 */
@@ -1003,16 +1056,13 @@ export type FileObjectsMigrationResult = {
   readonly note: string
 }
 
-/** journal 的 `failure` 列只存一句可读原因：长栈没有价值，截断保长度可控。 */
-const describeFailure = (error: unknown): string =>
-  (error instanceof Error ? error.message : String(error)).slice(0, 500)
-
 /**
- * **v2 第 ② 步：把 `file_objects.bytes` 里的原件迁进内容寻址仓。**
+ * **兼容层批处理**：把 `file_objects.bytes` 里的原件迁进内容寻址仓（一次一批）。
  *
- * 逐行流程（顺序不可调换）：
- *   读 `bytes` → `putObject` 落盘并回读校验 → 校对摘要与长度 → `UPDATE storage_path`
- *   → journal 记 `last_completed_step`。**只有 `storage_path` 落库才算这行迁完**。
+ * 语义与迁移前逐条一致（幂等、可续跑、失败原样抛出、`bytes` 一个字节都不动），
+ * 但实现已经不是第二套循环 —— 它调用的是包里那份编排的批处理入口
+ * （{@link runFileObjectsMigrationBatch}），所以「摘要重算 / 冲突记录 / 逐字节对账」这些
+ * 新增阶段在这里**也照样生效**，不会出现「生产路径修好了、兼容层还是老行为」的裂缝。
  *
  * 幂等（跑第二次不重复迁）：待迁集合就是 `WHERE storage_path IS NULL`，迁完的行天然不在里面，
  * 不需要额外状态；第二次调用 `pendingBefore = 0`、下发 0 次 UPDATE，仓那边也不会多出对象
@@ -1022,9 +1072,6 @@ const describeFailure = (error: unknown): string =>
  * 行的 `storage_path` 仍是 NULL；journal 立即记 `failed` + 失败原因 + 最后完成行，然后
  * **把错误原样抛出**（不吞）。下次从 `storage_path IS NULL` 接着跑，从失败那行重新开始。
  *
- * 为什么不把「回写 bytes = 空」也算进来：P0-02 铁律要求 `bytes` 列留到兼容窗口结束
- * （老行只有这一份副本）。清空/删列是 Phase 7 的动作，不是迁移的一部分。
- *
  * 失败边界如实说明：落盘与回写之间进程被杀，会留下一个**没人引用**的对象（孤儿），
  * 由 GC 的 `sweepUnreferenced`（存活集合 = 主库里仍被引用的 sha256）回收；
  * 绝不会出现「引用还在、对象没有」的反向破损。
@@ -1033,134 +1080,21 @@ export const migrateFileObjectsToContentStore = async (
   driver: SqliteDriverPort,
   options: MigrateFileObjectsOptions,
 ): Promise<FileObjectsMigrationResult> => {
-  const binding: ContentStoreBinding = { store: options.store, scopeId: options.scopeId }
-  const hasher = options.hasher
-  const now = options.now ?? Date.now
-  const attemptId = options.attemptId ?? FILE_OBJECTS_MIGRATION_ATTEMPT
-  const journalVersion = tableSchemaVersion('migration_journal')
-  const fromVersion = 1
-  const toVersion = tableSchemaVersion('file_objects')
-
-  // 前置：先保证列在（第 ① 步）。老库没跑过建库路径时，`storage_path IS NULL` 会直接是语法错，
-  // 所以这里显式补一次幂等加列，并把它的结论带进 note（不吞证据）。
-  const columnMigration = await migrateFileObjectsStoragePathColumn(driver)
-
-  // 待迁清单：`storage_path IS NULL` 就是「还没迁」。顺序固定（按 id），进度可复现。
-  const pendingRows = await (
-    await driver.prepare('SELECT attachment_id FROM file_objects WHERE storage_path IS NULL ORDER BY attachment_id ASC')
-  ).all()
-  const pending = pendingRows.map((row) => asText(row.attachment_id, 'file_objects.attachment_id'))
-  const batch = options.batchLimit === undefined ? pending : pending.slice(0, Math.max(0, options.batchLimit))
-  const startedAt = now()
-
-  const journalWrite = async (sql: string, params: readonly (string | number | null)[]): Promise<void> => {
-    await (await driver.prepare(sql)).run(params as readonly SqlValue[])
-  }
-
-  // journal 开一条（同 attempt 就地覆写）：进程被杀后，「最后一次尝试走到哪、结论是什么」可读。
-  await journalWrite(
-    `INSERT OR REPLACE INTO migration_journal
-       (attempt_id, from_version, to_version, phase, outcome, failure, last_completed_step, started_at, updated_at, schema_version)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [attemptId, fromVersion, toVersion, 'running', 'running', null, null, startedAt, startedAt, journalVersion],
-  )
-
-  let migrated = 0
-  let deduplicated = 0
-  let lastCompleted: string | null = null
-
-  try {
-    for (const attachmentId of batch) {
-      // ① 读整份原件（事务外：这是老数据的唯一副本，读失败就整批停在这行）。
-      const row = await (
-        await driver.prepare('SELECT sha256, byte_length, bytes FROM file_objects WHERE attachment_id = ?')
-      ).get([attachmentId])
-      if (row === undefined) {
-        throw new StorageIntegrityError(`迁移时附件 ${attachmentId} 的行不见了（清单与数据不一致）`)
-      }
-      const bytes = row.bytes
-      if (!(bytes instanceof Uint8Array)) {
-        throw new StorageIntegrityError(`附件 ${attachmentId} 的原件不是 BLOB（${describeSqlValue(bytes)}），无法迁出`)
-      }
-      const rowSha256 = asText(row.sha256, 'file_objects.sha256')
-      const rowLength = asInteger(row.byte_length, 'file_objects.byte_length')
-      // 长度先自检：`byte_length` 是写入时的投影，与 BLOB 实长不符说明这行已经被改过/写坏了。
-      if (rowLength !== bytes.byteLength) {
-        throw new StorageIntegrityError(
-          `附件 ${attachmentId} 的 byte_length=${rowLength} 与 BLOB 实长 ${bytes.byteLength} 不符：拒绝把一份对不上的原件写进仓`,
-        )
-      }
-
-      // ② 落盘 + 回读校验（事务外：文件 IO 不占写锁）。
-      const published = await publishFileObject(bytes, hasher, binding, `附件 ${attachmentId} 的原件`)
-      const storagePath = published.storagePath
-      if (storagePath === null) {
-        throw new StorageIntegrityError(`附件 ${attachmentId} 的迁出没有拿到 storage_path（内部状态不一致）`)
-      }
-      // 摘要核对：BLOB 的摘要必须等于登记值。不等 = 原件在库里已经被改过，迁出去只会把错误固化。
-      if (published.sha256 !== rowSha256) {
-        throw new StorageIntegrityError(
-          `附件 ${attachmentId} 的 BLOB 摘要 ${published.sha256} 与登记的 sha256 ${rowSha256} 不符：原件已被改过，拒绝迁出`,
-        )
-      }
-
-      // ③ 切引用：一行一个事务，只有 storage_path 提交了才算这行迁完。
-      const changes = await driver.transaction(async (scope) => {
-        const statement = await scope.prepare(
-          'UPDATE file_objects SET storage_path = ? WHERE attachment_id = ? AND storage_path IS NULL',
-        )
-        const result = await statement.run([storagePath, attachmentId])
-        return result.changes
-      })
-      if (changes !== 1) {
-        throw new StorageIntegrityError(
-          `附件 ${attachmentId} 的 storage_path 回写影响了 ${changes} 行（期望 1）：并发迁移或行已变，停在这一行`,
-        )
-      }
-      migrated += 1
-      if (published.deduplicated) {
-        deduplicated += 1
-      }
-      lastCompleted = attachmentId
-
-      // ④ 进度落 journal（续跑的锚点：下次从「storage_path IS NULL」里这行之后继续）。
-      await journalWrite(
-        'UPDATE migration_journal SET last_completed_step = ?, updated_at = ? WHERE attempt_id = ?',
-        [attachmentId, now(), attemptId],
-      )
-    }
-  } catch (error) {
-    // 失败：整批停在这里。**不回滚已迁完的行** —— 它们各自是一个已提交、已校验过的单行迁移，
-    // 回滚只会把已经落盘校验好的成果丢掉。journal 记下失败与最后完成行，续跑读它就知道进度。
-    await journalWrite(
-      `UPDATE migration_journal
-          SET phase = ?, outcome = ?, failure = ?, last_completed_step = ?, updated_at = ?
-        WHERE attempt_id = ?`,
-      ['failed', 'failed', describeFailure(error), lastCompleted, now(), attemptId],
-    )
-    throw error
-  }
-
-  const remaining = pending.length - migrated
-  // 结论：跑完（哪怕 pendingBefore = 0）一律记 committed/succeeded ——「这次尝试结束了」，
-  // 而不是「还剩几行」。`remaining` 只作为返回值告诉调用方要不要再来一轮。
-  await journalWrite(
-    `UPDATE migration_journal
-        SET phase = ?, outcome = ?, failure = ?, last_completed_step = ?, updated_at = ?
-      WHERE attempt_id = ?`,
-    ['committed', 'succeeded', null, lastCompleted, now(), attemptId],
-  )
-
+  const run = await runFileObjectsMigrationBatch(driver, {
+    store: options.store,
+    scopeId: options.scopeId,
+    ...(options.hasher === undefined ? {} : { hasher: options.hasher }),
+    ...(options.now === undefined ? {} : { now: options.now }),
+    ...(options.batchLimit === undefined ? {} : { batchLimit: options.batchLimit }),
+    ...(options.attemptId === undefined ? {} : { attemptId: options.attemptId }),
+  })
   return {
-    attemptId,
-    pendingBefore: pending.length,
-    migrated,
-    remaining,
-    deduplicated,
-    lastCompletedStep: lastCompleted,
-    note:
-      pending.length === 0
-        ? `没有待迁的行（storage_path 全部非空）：本次下发 0 次回写；加列结论：${columnMigration.note}`
-        : `迁出 ${migrated}/${pending.length} 行（去重命中 ${deduplicated} 行），剩余 ${remaining} 行；加列结论：${columnMigration.note}`,
+    attemptId: run.attemptId,
+    pendingBefore: run.pendingBefore,
+    migrated: run.migrated,
+    remaining: run.remaining,
+    deduplicated: run.deduplicated,
+    lastCompletedStep: run.lastCompletedStep,
+    note: run.note,
   }
 }

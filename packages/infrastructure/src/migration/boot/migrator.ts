@@ -169,7 +169,7 @@ export const runMigration = async (
   if (!SUPPORTED_SOURCE_VERSIONS.includes(version)) {
     throw new MigrationRefusedError(
       'unsupported-version',
-      `旧库版本 v${version} 不在支持范围（v12–v14），按 08 §5.2 失败关闭，不猜也不硬迁`,
+      `旧库版本 v${version} 不在支持范围（v12–v15），按 08 §5.2 失败关闭，不猜也不硬迁`,
     )
   }
 

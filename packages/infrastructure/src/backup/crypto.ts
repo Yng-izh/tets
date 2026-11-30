@@ -81,6 +81,8 @@ export const BACKUP_KDF = 'pbkdf2-sha256'
 export const BACKUP_NONCE_BYTES = 12
 /** GCM tag 长度：128 bit 全长度，不截断（截断 tag 会削弱认证性）。 */
 const GCM_TAG_BITS = 128
+/** GCM tag 的固定字节数（16）。引擎层与容器层共用这一个口径，不各自写 16。 */
+export const BACKUP_GCM_TAG_BYTES = GCM_TAG_BITS / 8
 
 export type BackupKdfParams = {
   readonly kdf: typeof BACKUP_KDF
@@ -483,7 +485,7 @@ const invalid = (detail: string): never => {
   throw new BackupCryptoError('invalid-input', detail)
 }
 
-const assertKeyRef = (keyRef: BackupKeyRef): BackupKeyRef => {
+export const assertKeyRef = (keyRef: BackupKeyRef): BackupKeyRef => {
   if (keyRef === null || typeof keyRef !== 'object') {
     return invalid('keyRef 必须是对象（密钥只能由装配层注入）')
   }
@@ -506,7 +508,7 @@ const assertKeyRef = (keyRef: BackupKeyRef): BackupKeyRef => {
   return keyRef
 }
 
-const assertIterations = (iterations: number, registered: BackupKdfRegistryEntry): number => {
+export const assertIterations = (iterations: number, registered: BackupKdfRegistryEntry): number => {
   if (!Number.isSafeInteger(iterations) || iterations < 1) {
     return invalid(`PBKDF2 迭代次数不是正整数：${String(iterations)}`)
   }
@@ -521,7 +523,7 @@ const assertIterations = (iterations: number, registered: BackupKdfRegistryEntry
   return iterations
 }
 
-const assertNonce = (nonce: Uint8Array): Uint8Array => {
+export const assertNonce = (nonce: Uint8Array): Uint8Array => {
   if (!(nonce instanceof Uint8Array) || nonce.length !== BACKUP_NONCE_BYTES) {
     return invalid(`nonce 必须是 ${BACKUP_NONCE_BYTES} 字节的 Uint8Array`)
   }
@@ -537,7 +539,7 @@ const assertNonce = (nonce: Uint8Array): Uint8Array => {
  * **v1 的 AAD 字符串永不改**（`'aes-256-gcm|kv=<n>|kdf=<n>'`）：已经写出去的备份是按它认证的，
  * 改一个字老备份就永久打不开。v2 加了 `cv=` 与 `created=`，与 v1 无法互相伪装。
  */
-const aadOf = (input: {
+const backupAadOf = (input: {
   readonly containerVersion: number
   readonly kdfVersion: number
   readonly keyVersion: number
@@ -554,6 +556,108 @@ const aadOf = (input: {
 }
 
 // ───────────────────────────────────────────────────────── 端口实现
+
+// ───────────────────────────────────────────────────────── 引擎（可替换的底层实现）
+
+/**
+ * 引擎持有的密钥句柄。WebCrypto 给的是不透明 `CryptoKey`，原生实现给的是 32 字节 KEK ——
+ * 本层不认识它的形状，只把它原样从 `deriveAesKey` 交给 `seal` / `open`。
+ */
+export type BackupEngineKey = unknown
+
+/**
+ * 认证加密的**底层实现**。
+ *
+ * 为什么要有这一层（S02）：`BackupCryptoPort` 的调用方（备份适配器、可移植归档）不该关心
+ * 「AES-GCM 到底由 WebCrypto 还是原生模块算」。把「封一个字节数组 / 开一个字节数组」抽成引擎后，
+ * 换实现只换引擎，**格式层一个字节都不动**：容器头（`JBK1` / v2）、AAD 字符串、nonce 长度、
+ * KDF 参数登记与逐项校验全部留在本文件。谁想「顺手」在引擎里换 AAD 或换 tag 长度，
+ * 本文件的容器解析会当场解不开 —— 那正是我们希望的失败方式。
+ *
+ * 引擎必须自己保证：
+ *   · `deriveAesKey` 失败就抛（**绝不**返回全零 / 截断的密钥）；
+ *   · `seal` 返回「密文 || 16 字节 tag」（与 WebCrypto 的 AES-GCM 输出同一布局）；
+ *   · `open` 在认证失败时抛错（绝不返回任何明文片段）。
+ */
+export type BackupCryptoEngine = {
+  /** 引擎标识（进日志/诊断；不落进容器，容器头只认 `algo` / 版本号）。 */
+  readonly id: string
+  /**
+   * 可用性自检。**真实自检**（往返 + 篡改被拒 + 随机性），不是属性存在性检查；
+   * 不通过就抛 `BackupCryptoError('unavailable')`。
+   */
+  ensureAvailable(): Promise<void>
+  /** nonce 的唯一来源（CSPRNG）。 */
+  randomBytes(length: number): Uint8Array
+  deriveAesKey(
+    passphrase: string,
+    salt: Uint8Array,
+    params: BackupKdfParams,
+    usage: 'encrypt' | 'decrypt',
+  ): Promise<BackupEngineKey>
+  /** AES-256-GCM 封包：返回 `密文 || tag`。 */
+  seal(key: BackupEngineKey, nonce: Uint8Array, aad: Uint8Array, plaintext: Uint8Array): Promise<Uint8Array>
+  /** AES-256-GCM 开包；认证失败抛错。 */
+  open(key: BackupEngineKey, nonce: Uint8Array, aad: Uint8Array, ciphertext: Uint8Array): Promise<Uint8Array>
+}
+
+/** WebCrypto 引擎的标识（默认引擎）。 */
+export const WEB_CRYPTO_ENGINE_ID = 'webcrypto'
+
+/**
+ * 默认引擎：宿主 WebCrypto（`crypto.subtle`）。
+ *
+ * 行为与引入引擎抽象之前**逐字相同**：`ensureAvailable` 就是原来的
+ * 「`requireSubtle()` + `requireCapability()`」，所以「宿主没有 subtle ⇒ 抛 unavailable，
+ * 绝不降级明文」那条口径没有变；`randomBytes` 仍然只来自 `crypto.getRandomValues`。
+ */
+export const createWebCryptoEngine = (): BackupCryptoEngine => ({
+  id: WEB_CRYPTO_ENGINE_ID,
+  ensureAvailable: async () => {
+    requireSubtle()
+    await requireCapability()
+  },
+  randomBytes: (length) => randomBytes(length),
+  deriveAesKey: async (passphrase, salt, params, usage) => {
+    const subtle = requireSubtle()
+    // 口令 NFKC 归一后 UTF-8 编码：同一句口令在不同输入法 / 组合字符下必须派生出同一把 KEK。
+    const material = new TextEncoder().encode(passphrase.normalize('NFKC'))
+    const baseKey = await subtle.importKey('raw', asBufferSource(material), 'PBKDF2', false, ['deriveKey'])
+    return subtle.deriveKey(
+      { name: 'PBKDF2', salt: asBufferSource(salt), iterations: params.iterations, hash: 'SHA-256' },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      [usage],
+    )
+  },
+  seal: async (key, nonce, aad, plaintext) =>
+    new Uint8Array(
+      await requireSubtle().encrypt(
+        {
+          name: 'AES-GCM',
+          iv: asBufferSource(nonce),
+          additionalData: asBufferSource(aad),
+          tagLength: GCM_TAG_BITS,
+        },
+        key as CryptoKey,
+        asBufferSource(plaintext),
+      ),
+    ),
+  open: async (key, nonce, aad, ciphertext) =>
+    new Uint8Array(
+      await requireSubtle().decrypt(
+        {
+          name: 'AES-GCM',
+          iv: asBufferSource(nonce),
+          additionalData: asBufferSource(aad),
+          tagLength: GCM_TAG_BITS,
+        },
+        key as CryptoKey,
+        asBufferSource(ciphertext),
+      ),
+    ),
+})
 
 export type BackupCryptoOptions = {
   /** KDF 登记版本，缺省 {@link DEFAULT_BACKUP_KDF_VERSION}。 */
@@ -574,10 +678,17 @@ export type BackupCryptoOptions = {
    * 生产装配不要传 —— 新备份必须带 createdAt，否则「容器头逐项校验」这一项就落了空。
    */
   readonly containerVersion?: 1 | 2
+  /**
+   * 底层加密引擎。缺省 = 宿主 WebCrypto（{@link createWebCryptoEngine}）。
+   *
+   * 原生适配器（`crypto/native/**`）传自己的引擎进来，**格式与校验仍走本文件**；
+   * 传 `engine` 时本文件不再要求宿主有 `crypto.subtle`（可用性由引擎自检负责）。
+   */
+  readonly engine?: BackupCryptoEngine
 }
 
 /** 容器头里的 createdAt 必须是「能当时间用的安全整数」（不猜、不截断、不用 NaN 顶上）。 */
-const assertCreatedAt = (createdAt: unknown): number => {
+export const assertCreatedAt = (createdAt: unknown): number => {
   const max = 8.64e15
   if (typeof createdAt !== 'number' || !Number.isSafeInteger(createdAt) || createdAt < 0 || createdAt > max) {
     throw new BackupCryptoError('invalid-input', `容器头 createdAt 不是合法时间戳：${String(createdAt)}`)
@@ -586,7 +697,7 @@ const assertCreatedAt = (createdAt: unknown): number => {
 }
 
 /** 只认登记过写入口径的容器版本；未登记的直接抛（不按「最新的那个」猜）。 */
-const assertContainerVersion = (version: unknown): number => {
+export const assertContainerVersion = (version: unknown): number => {
   if (version === 1 || version === 2) {
     return version
   }
@@ -606,24 +717,8 @@ export const createBackupCrypto = (options: BackupCryptoOptions = {}): BackupCry
   const kdf: BackupKdfParams = Object.freeze({ kdf: BACKUP_KDF, iterations, version: kdfVersion })
   const containerVersion = assertContainerVersion(options.containerVersion ?? BACKUP_CIPHER_CONTAINER_VERSION)
   const now = options.now ?? (() => Date.now())
-
-  const deriveAesKey = async (
-    subtle: SubtleCrypto,
-    keyRef: BackupKeyRef,
-    params: BackupKdfParams,
-    usage: 'encrypt' | 'decrypt',
-  ): Promise<CryptoKey> => {
-    // 口令 NFKC 归一后 UTF-8 编码：同一句口令在不同输入法 / 组合字符下必须派生出同一把 KEK。
-    const material = new TextEncoder().encode(keyRef.passphrase.normalize('NFKC'))
-    const baseKey = await subtle.importKey('raw', asBufferSource(material), 'PBKDF2', false, ['deriveKey'])
-    return subtle.deriveKey(
-      { name: 'PBKDF2', salt: asBufferSource(keyRef.salt), iterations: params.iterations, hash: 'SHA-256' },
-      baseKey,
-      { name: 'AES-GCM', length: 256 },
-      false,
-      [usage],
-    )
-  }
+  /** 底层实现：缺省 WebCrypto；原生适配器换掉它，格式层不变。 */
+  const engine = options.engine ?? createWebCryptoEngine()
 
   const encrypt = async (
     plainBytes: Uint8Array,
@@ -633,27 +728,27 @@ export const createBackupCrypto = (options: BackupCryptoOptions = {}): BackupCry
       return invalid('plainBytes 必须是 Uint8Array')
     }
     const key = assertKeyRef(keyRef)
-    // 先做廉价的存在性检查（宿主连 subtle 都没有时立刻失败），再做真实自检（缓存）。
-    const subtle = requireSubtle()
-    await requireCapability()
+    // 先做廉价的存在性检查（引擎连底层实现都没有时立刻失败），再做真实自检（缓存）。
+    await engine.ensureAvailable()
     const createdAt = containerVersion >= 2 ? assertCreatedAt(now()) : undefined
     // 每次加密一个新 nonce：**唯一的随机性来源**，不缓存、不计数器、不可预测。
     const nonce = randomBytes(BACKUP_NONCE_BYTES)
-    const aes = await deriveAesKey(subtle, key, kdf, 'encrypt')
-    const cipherBytes = new Uint8Array(
-      await subtle.encrypt(
-        {
-          name: 'AES-GCM',
-          iv: asBufferSource(nonce),
-          additionalData: asBufferSource(
-            aadOf({ containerVersion, kdfVersion: kdf.version, keyVersion: key.keyVersion, createdAt }),
-          ),
-          tagLength: GCM_TAG_BITS,
-        },
-        aes,
-        asBufferSource(plainBytes),
-      ),
+    assertNonce(nonce)
+    const aes = await engine.deriveAesKey(key.passphrase, key.salt, kdf, 'encrypt')
+    const cipherBytes = await engine.seal(
+      aes,
+      nonce,
+      backupAadOf({ containerVersion, kdfVersion: kdf.version, keyVersion: key.keyVersion, createdAt }),
+      plainBytes,
     )
+    if (!(cipherBytes instanceof Uint8Array) || cipherBytes.length !== plainBytes.length + BACKUP_GCM_TAG_BYTES) {
+      // 引擎给回来的东西不是「密文 || 16 字节 tag」⇒ 不许把它当密文写进备份。
+      throw new BackupCryptoError(
+        'unavailable',
+        `引擎产出的密文形状不对（长度 ${cipherBytes instanceof Uint8Array ? cipherBytes.length : -1}，` +
+          `期望 ${plainBytes.length + BACKUP_GCM_TAG_BYTES}）：拒绝把它当成加密结果`,
+      )
+    }
     return { cipherBytes, nonce, algo: BACKUP_CIPHER_ALGO, keyVersion: key.keyVersion, kdf, containerVersion, createdAt }
   }
 
@@ -691,27 +786,24 @@ export const createBackupCrypto = (options: BackupCryptoOptions = {}): BackupCry
     const iterations = assertIterations(cipher.kdf.iterations, registered)
     const params: BackupKdfParams = { kdf: BACKUP_KDF, iterations, version: registered.version }
 
-    const subtle = requireSubtle()
-    await requireCapability()
-    const aes = await deriveAesKey(subtle, key, params, 'decrypt')
+    await engine.ensureAvailable()
+    const aes = await engine.deriveAesKey(key.passphrase, key.salt, params, 'decrypt')
     try {
-      const plain = await subtle.decrypt(
-        {
-          name: 'AES-GCM',
-          iv: asBufferSource(nonce),
-          additionalData: asBufferSource(
-            aadOf({
-              containerVersion: resolvedContainerVersion,
-              kdfVersion: params.version,
-              keyVersion: key.keyVersion,
-              createdAt,
-            }),
-          ),
-          tagLength: GCM_TAG_BITS,
-        },
+      const plain = await engine.open(
         aes,
-        asBufferSource(cipher.cipherBytes),
+        nonce,
+        backupAadOf({
+          containerVersion: resolvedContainerVersion,
+          kdfVersion: params.version,
+          keyVersion: key.keyVersion,
+          createdAt,
+        }),
+        cipher.cipherBytes,
       )
+      if (!(plain instanceof Uint8Array)) {
+        // 引擎没给明文字节：结果不可信，按认证失败处理（不回退、不重试别的实现）。
+        throw new BackupCryptoError('auth-failed', '认证失败：引擎没有返回明文字节（已失败关闭）')
+      }
       return new Uint8Array(plain)
     } catch {
       // 篡改 1 个字节 / 错口令 / AAD 不符都会被 GCM tag 挡住，且**不返回任何明文片段**。

@@ -42,7 +42,6 @@ import {
 } from '@jingluo/infrastructure/backup/crypto'
 import {
   BACKUP_KEY_RECORD_SCHEMA,
-  BACKUP_KEY_RECORD_VERSION,
   createBackupKeyStore,
   keyRefOfRecord,
   stringifyBackupKeyRecord,
@@ -57,7 +56,14 @@ import {
   type PortRegistry,
   type SqliteSlotPorts,
 } from '../featureWiring.js'
+import { createAccountScopeHandles, createScopedSessionStore, requireAccountScopeStorage } from '../accountScopeGuard.js'
+import { createSqliteScopeOwnership } from '@jingluo/infrastructure/storage/tombstone'
 import { createMobileAccountsDeps, type MobileTokenSource } from './accounts.js'
+import {
+  createMobileTombstoneStore,
+  createScopedTombstoneReadPort,
+  type TombstoneReadPort,
+} from '../deletionTombstoneWiring.js'
 import {
   ANNOUNCEMENT_READ_KEY,
   createAnnouncementGateBookStore,
@@ -69,6 +75,7 @@ import { createMobileTitleGenerator } from './autoTitleDeps.js'
 import { createMobileChatDeps } from './chatDeps.js'
 import { chatRequestPreferences } from './chatRequestPreferences.js'
 import {
+  DEFAULT_RESTORE_STAGING_DIR,
   createMobileDataProtectionDeps,
   scopeKeyOf,
   type BackupKeyRef,
@@ -479,6 +486,12 @@ export type TombstoneRecord = {
   readonly objectId: string | null
 }
 
+/**
+ * 旧墓碑后端（Web IDB `chat-demo-deletion@v1`）在迁移登记里的稳定标识：
+ * 同一个后端必须给同一个 id，否则每次启动都会被当成「没迁过的源」重跑一遍。
+ */
+export const LEGACY_TOMBSTONE_SOURCE_ID = 'idb:chat-demo-deletion@v1'
+
 /** 备份加密密钥引用在 SecureStore 里的键名（只存「口令 + 盐 + 版本号」，不存派生后的 KEK）。 */
 export const BACKUP_KEY_REF_STORE_KEY = 'jingluo.backup.keyRef.v1'
 /** 首次生成时写入的密钥版本号（轮换 = 换版本号；旧备份按头里记的版本仍可解）。 */
@@ -638,9 +651,19 @@ const migrateLegacyBackupKeyRecord = async (deps: BackupKeyResolveDeps): Promise
   ) {
     return null
   }
+  /**
+   * 写回的是**带版本头的 v1 记录**：这条无版本头记录本来就只描述一代密钥，本次迁移只补
+   * `schema` / `version` / `kdfVersion` / `createdAt` 四个头字段，口令与盐一个字节都不动
+   * （换口令或换盐 ⇒ 已经写出去的备份永久打不开）。
+   *
+   * 为什么**不**顺手升级成 v2（`keys[]` + `activeKeyVersion`）：v2 是「按代登记 + 轮换」的
+   * 形状，写它要求 `keys` 齐全（缺了 `stringifyBackupKeyRecord` 直接拒写）。把一条刚学会读的
+   * 旧记录悄悄改形，既没有新代可登记，也让「迁移 = 只补头字段」这条承诺失真 —— 那一刀属于
+   * 密钥轮换切片，不属于这里。v1 仍是登记在册的可读版本（`BACKUP_KEY_RECORD_VERSIONS`）。
+   */
   const record = {
     schema: BACKUP_KEY_RECORD_SCHEMA,
-    version: BACKUP_KEY_RECORD_VERSION,
+    version: 1,
     keyVersion: legacy.keyVersion,
     kdfVersion: DEFAULT_BACKUP_KDF_VERSION,
     passphrase: legacy.passphrase,
@@ -884,10 +907,15 @@ export type FullMobileHostInput = {
    */
   readonly backupKeyRef?: BackupKeyRef
   /**
-   * 已永久删除的会话墓碑（P0-07）。生产 = `tombstoneStore.readPersistedTombstones` 的映射。
-   * **不注入 = 端口拒绝服务**：不知道本机删过什么就不许恢复，绝不折成「没删过」。
+   * 旧墓碑后端（P0-07 / S06）：生产 = `tombstoneStore.readPersistedTombstones()`（Web 的 IDB 实现）。
+   *
+   * S06 起它**不再是恢复判定的读口**，只是「旧源」：原生墓碑落在 SQLite
+   * （`@jingluo/infrastructure/storage/tombstone`），旧 IDB 记录在这里被一次性迁进去，之后只读新库。
+   * 传入的是**原始记录**（`unknown[]`），由 `deletionContract.readTombstone` 重新校验 ——
+   * 折成「只取 objectId」的窄形状会让恢复判定丢掉账号归属（谁删的算到谁头上）。
+   * 不注入 = 没有旧后端可迁；新库读不出来仍然抛，绝不折成「没删过」。
    */
-  readonly readTombstones?: () => Promise<readonly TombstoneRecord[]>
+  readonly readTombstones?: () => Promise<readonly unknown[]>
   readonly tokens?: MobileTokenSource
   /**
    * 会话真失效（refresh token 被服务端拒 / 刷新后仍 401）的壳回调：壳负责清登录态并提示重新登录。
@@ -955,11 +983,36 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
   const revision = input.revision ?? createRevisionStore({ driver: input.driver })
   const driver = revision.driver
 
+  /**
+   * S06：账号 scope 的**句柄端口**（切号第 2 步的关闭/打开 + 第 4 步的校验都跑在它上面）。
+   *
+   * 三个落点全部按 `scopeKeyOf(scopeId)` 分区，与真正写盘的地方逐一对应：
+   *   · 暂存区  `<DEFAULT_RESTORE_STAGING_DIR>/<scopeKey>`（`dataProtectionDeps` 的 journal 根）
+   *   · 快照索引 `<backups>.index/<scopeKey>.json`（目录计数的索引文件）
+   *   · 原件仓  `objects/<scopeKey>`（内容寻址仓的 scope 根）
+   * 只要其中任意两个 scope 派生出同一处，`createAccountScopeHandles` 会在 open 时直接抛
+   * （`scope-shared-storage`）—— 隔离没成立就不许切。
+   *
+   * `requireAccountScopeStorage` 是**失败关闭**的那一道：拿不到句柄端口时装配直接抛，
+   * 而不是让账号层退化成「只取消在途 + 清内存」（那等于半切，且从数据上看不出来）。
+   */
+  const accountScopeHandles = requireAccountScopeStorage(
+    createAccountScopeHandles({
+      stagingRoot: (scopeId: string): string => `${DEFAULT_RESTORE_STAGING_DIR}/${scopeKeyOf(scopeId)}`,
+      snapshotIndexKey: (scopeId: string): string => `${DEFAULT_BACKUP_DIR}.index/${scopeKeyOf(scopeId)}.json`,
+      objectsRoot: (scopeId: string): string => `objects/${scopeKeyOf(scopeId)}`,
+    }),
+    '暂存区/快照索引/原件仓的 scope 根无法派生',
+  )
+
   const accounts = createMobileAccountsDeps({
     network: input.network,
     secureStore: input.secureStore,
     baseUrl: input.baseUrl,
     nowMs,
+    // S06：切号必须真的关/开/校验 scope 句柄（缺了就装配失败关闭，见 requireScopeStorage）。
+    scopeStorage: accountScopeHandles,
+    requireScopeStorage: true,
     ...(input.tokens === undefined ? {} : { tokens: input.tokens }),
     ...(input.onSessionLost === undefined ? {} : { onSessionLost: input.onSessionLost }),
   })
@@ -975,16 +1028,38 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
    */
   const readScopeId = (): string => accounts.readAccountId()
 
+
+  /**
+   * S06：主库归属登记（单库强制 scope 的判定材料）。
+   * 主库（`sessions`…）物理上是同一个库，没有 scope 列；「这条会话属于谁」只能靠这张登记表回答，
+   * 没有登记 = 归属未确认 = **不归入当前账号**。
+   */
+  const scopeOwnership = createSqliteScopeOwnership({ driver })
+
   const objects = createMobileObjectBinding(input, {
     hash: hashBytes,
     now: nowMs,
     readScopeId,
   })
 
-  const sessionStore = createMobileSessionStore(driver, {
-    hasher: hashBytes,
+  /**
+   * S06：主库会话仓的 **scope 强制层**。
+   *
+   * 只给备份目录加 `<scopeKey>` 前缀是不够的 —— 主库里 `loadSessionSummaries()` 仍然会把
+   * 所有账号的会话列出来（备份、导入、导出都基于它）。这一层把「归属」接进读写：
+   *   · 归属已确认且不是当前 scope ⇒ 读/改名/删除抛 `scope-mismatch`；
+   *   · 归属未确认（升级前写下的历史数据）⇒ 只有游客视图可见，登录后的账号**不自动继承**；
+   *   · 写之前先核对：已经属于别人的对象不许被当前 scope 覆盖写（改归属比读漏更致命）。
+   */
+  const sessionStore = createScopedSessionStore({
+    store: createMobileSessionStore(driver, {
+      hasher: hashBytes,
+      now: nowMs,
+      ...(objects === undefined ? {} : { objects }),
+    }),
+    readScopeId,
+    ownership: scopeOwnership,
     now: nowMs,
-    ...(objects === undefined ? {} : { objects }),
   })
 
   const announcements = {
@@ -1282,6 +1357,22 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
    */
   const backupFiles = createScopedBackupFiles({ files: input.files, readScopeId })
 
+  /**
+   * S06：原生墓碑仓。Web 的 IDB 后端只作为**旧源**参与一次迁移（只读、判重、登记与写入同事务）；
+   * 恢复判定从此读 SQLite 墓碑表 —— 原生环境没有 IDB，旧读口在真机上第一条语句就炸。
+   */
+  const tombstoneStore = createMobileTombstoneStore({
+    driver,
+    now: nowMs,
+    ...(input.readTombstones === undefined
+      ? {}
+      : { legacy: { sourceId: LEGACY_TOMBSTONE_SOURCE_ID, read: input.readTombstones } }),
+  })
+  const tombstoneReadPort: TombstoneReadPort = createScopedTombstoneReadPort({
+    backend: tombstoneStore,
+    readScopeId,
+  })
+
   const dataProtectionWiring = createMobileDataProtectionDeps({
     files: backupFiles.files,
     dir: backupFiles.legacyDir,
@@ -1290,27 +1381,14 @@ export const assembleFullFeaturePorts = (input: FullMobileHostInput): {
     crypto: createBackupCrypto(),
     keyRef: backupKeyRef,
     /**
-     * 墓碑（P0-07）：接 `tombstoneStore` 的真读取入口。**读不出来就抛** ——
-     * 折成空集等于「本机没删过东西」，恢复会把用户删掉的会话装回来。
+     * 墓碑（P0-07 / S06）：SQLite 原生墓碑仓 + **scope 感知**的判定口。
+     *
+     * 四条失败关闭都在端口实现里（`createScopedTombstoneReadPort`）：scope 判不出来、混入别的
+     * 账号的记录、scope 墓碑命中（整账号已擦除）、迁移没完成 —— 一律抛，绝不折成空集。
+     * 顺带修掉了旧实现的两个真实缺陷：它读的是 IDB（原生没有），且把 `session:<id>` 原样当成
+     * 会话 id 去比（清单里的 doc id 是裸 id ⇒ 墓碑从来没命中过）。
      */
-    tombstones: {
-      listDeletedSessionIds: async (): Promise<ReadonlySet<string>> => {
-        const read = input.readTombstones
-        if (read === undefined) {
-          // 失败关闭：没有墓碑读取口就不知道本机删过什么，折成空集 = 恢复会把删除的会话装回来。
-          throw new Error(
-            '墓碑读取端口未注入（readTombstones）：无法判定本机删过什么，拒绝恢复（P0-07）',
-          )
-        }
-        const ids = new Set<string>()
-        for (const row of await read()) {
-          if (row.kind === 'object' && row.objectId !== null) {
-            ids.add(row.objectId)
-          }
-        }
-        return ids
-      },
-    },
+    tombstones: tombstoneReadPort,
     // 账号 scope：游客 → 正式用户由账号层给值；备份与恢复都按它比对归属（每次调用时现读）。
     scopeId: readScopeId,
     revision: revisionPort,

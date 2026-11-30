@@ -96,6 +96,9 @@ export default {
     'expo-router',
     './plugins/withMobileCapabilities.ts',
     './plugins/withAndroidNativeModules.ts',
+    // S02：原生备份加密引擎的 config plugin（node:crypto 形状的 JSI 实现；
+    // 没有它 prebuild 出来的工程里没有这个原生模块，加密备份在设备上直接不可用）。
+    'react-native-quick-crypto',
   ],
   experiments: { typedRoutes: true },
   extra: {

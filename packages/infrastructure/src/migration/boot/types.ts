@@ -21,9 +21,15 @@ export const MIGRATION_ENGINE_VERSION = 1
 export const JOURNAL_SCHEMA_VERSION = 1
 export const STATE_SCHEMA_VERSION = 1
 
-/** 演练与真实迁移的版本边界：源 v12/v13/v14（08 §5.2「至少覆盖 v12–v15 的支持路径」）→ 目标 v15。 */
+/**
+ * 演练与真实迁移的版本边界：源 v12/v13/v14/v15 → 目标 v15（08 §5.2「至少覆盖 v12–v15 的支持路径」）。
+ *
+ * v15 必须在内：目标库自己也是 v15，所以「已经在 v15 结构上的库」（上一版本装过、且迁移已完成）
+ * 走启动判定时读到的源版本就是 15。漏掉它，第二次启动就会被判成「版本不支持 ⇒ 拒启动」，
+ * 已迁完的用户开不了机 —— 这正是 w5-boot-migration 那条红。
+ */
 export const TARGET_SCHEMA_VERSION = 15
-export const SUPPORTED_SOURCE_VERSIONS: readonly number[] = [12, 13, 14]
+export const SUPPORTED_SOURCE_VERSIONS: readonly number[] = [12, 13, 14, 15]
 
 /**
  * 每份 journal 保留的最近尝试条数（有界）。

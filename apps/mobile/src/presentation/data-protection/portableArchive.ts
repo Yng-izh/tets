@@ -956,3 +956,550 @@ export const formatImportReceipt = (result: Extract<PortableCommitResult, { ok: 
   `导入完成：新增 ${String(result.added)} 个会话、覆盖 ${String(result.replaced)} 个、合并 ${String(result.merged)} 个、` +
   `跳过 ${String(result.skipped)} 个；写入附件原件 ${String(result.attachments)} 个。` +
   '这份归档文件本身没有被改动，也没有被上传。'
+
+// ═══════════════════════════════════════════════════════════════════════════════════
+// S02：能力分级（可用 / 只能救援读 / 彻底不可用）+ 临时敏感数据的访问限制与生命周期
+// ═══════════════════════════════════════════════════════════════════════════════════
+//
+// 为什么这两件事放在同一层（可移植归档的**决定与校验**层）：
+//   · 「加密不可用」不是一个布尔值，它要回答三件不同的事：**能不能加密导出**、
+//     **能不能仍然读/导出旧东西（救援）**、**能不能创建保护点**。把三者折成一个
+//     `cryptoAvailable` 布尔，就一定会出现「要么全禁（用户被锁死，连导出都做不了，
+//     而导出恰恰是他保住数据的唯一办法），要么全放过（明文保护点被当成加密备份）」。
+//   · 导出/导入过程中的暂存区与撤销记录里是**明文用户数据**。它们必须：scope 隔离
+//     （跨账号读不到）、路径受限于本事务目录（不能写到别处）、到期即清（不留在磁盘上过夜）、
+//     提交/回滚后立即清（不靠「下次再说」）。
+
+/** 能力分级：**只三档**，每档的许可集合都写死在下表里，不在调用点临场判断。 */
+export type PortableCapabilityLevel =
+  /** 认证加密可用：可加密导出、可导入、可创建保护点。 */
+  | 'full'
+  /**
+   * 只能救援：加密不可用，但打包/交付通道还在。
+   * 允许读旧归档、允许导出**明文**（用户唯一的自保手段）；**禁止创建保护点**。
+   */
+  | 'read-only-rescue'
+  /** 彻底不可用：连打包/交付都做不了（此时什么也不做，并如实说清原因）。 */
+  | 'blocked'
+
+/** 一档能力到底允许什么。`false` 就是禁止，调用点不许改写这张表。 */
+export type PortableCapabilityRights = {
+  /** 加密导出（口令 + AES-256-GCM）。 */
+  readonly encryptedExport: boolean
+  /** 明文救援导出（**仅供用户自保，不算保护点**）。 */
+  readonly plaintextRescueExport: boolean
+  /**
+   * 创建保护点（本 App 里的加密快照 / 备份集）。
+   * 加密不可用时**恒为 false**：写一个明文保护点会让用户以为「已经有一份加密备份」。
+   */
+  readonly createProtectionPoint: boolean
+  /** 读取既有归档（列表 / 预览 / 校验；只读，不改主库）。 */
+  readonly readArchive: boolean
+  /** 导入（写主库）。加密不可用时无法解密，恒为 false。 */
+  readonly importArchive: boolean
+}
+
+export const PORTABLE_CAPABILITY_RIGHTS: Readonly<Record<PortableCapabilityLevel, PortableCapabilityRights>> =
+  Object.freeze({
+    full: Object.freeze({
+      encryptedExport: true,
+      plaintextRescueExport: false,
+      createProtectionPoint: true,
+      readArchive: true,
+      importArchive: true,
+    }),
+    'read-only-rescue': Object.freeze({
+      encryptedExport: false,
+      plaintextRescueExport: true,
+      createProtectionPoint: false,
+      readArchive: true,
+      importArchive: false,
+    }),
+    blocked: Object.freeze({
+      encryptedExport: false,
+      plaintextRescueExport: false,
+      createProtectionPoint: false,
+      readArchive: false,
+      importArchive: false,
+    }),
+  })
+
+export type PortableCapabilityEvidence = {
+  /** 认证加密**真实自检**的结论（不是「`crypto.subtle` 存不存在」）。 */
+  readonly cryptoAvailable: boolean
+  /** 加密不可用的原因码（原样上报：`no-subtle` / `aes-gcm-unavailable` / 原生自检失败…）。 */
+  readonly cryptoReason?: string
+  /** 打包 + 交付通道（fflate + 分享面板）可用。缺了连明文救援都做不了。 */
+  readonly packAndDeliverAvailable: boolean
+  /** 读取既有归档的能力（历史明文 ZIP 备份也要能读）。 */
+  readonly readArchiveAvailable?: boolean
+}
+
+export interface PortableCapability {
+  readonly level: PortableCapabilityLevel
+  readonly rights: PortableCapabilityRights
+  /** 给界面用的一句话（不含技术细节）。 */
+  readonly label: string
+  /** 进日志/诊断的原因（不含用户内容）。 */
+  readonly detail: string
+}
+
+/**
+ * 由**证据**推能力分级，不由「想要什么」推。
+ *
+ * 三档判定顺序（顺序本身就是结论的一部分）：
+ *   ① 打包+交付不可用 ⇒ `blocked`（连救援都做不到，不画饼）；
+ *   ② 加密不可用但打包可用 ⇒ `read-only-rescue`（保住用户的退路，禁明文保护点）；
+ *   ③ 都可用 ⇒ `full`。
+ */
+export const resolvePortableCapability = (evidence: PortableCapabilityEvidence): PortableCapability => {
+  const readArchiveAvailable = evidence.readArchiveAvailable ?? true
+  if (!evidence.packAndDeliverAvailable) {
+    return {
+      level: 'blocked',
+      rights: PORTABLE_CAPABILITY_RIGHTS.blocked,
+      label: '本机无法导出归档（没有打包或交付通道）',
+      detail: 'pack-and-deliver-unavailable：连明文救援导出都做不了，此时不提供任何导出入口',
+    }
+  }
+  if (!evidence.cryptoAvailable) {
+    return {
+      level: 'read-only-rescue',
+      rights: { ...PORTABLE_CAPABILITY_RIGHTS['read-only-rescue'], readArchive: readArchiveAvailable },
+      label: '本机不支持加密备份：可以读旧备份、可以导出明文自保，但不会创建保护点',
+      detail: `crypto-unavailable:${evidence.cryptoReason ?? 'unknown'}`,
+    }
+  }
+  return {
+    level: 'full',
+    rights: { ...PORTABLE_CAPABILITY_RIGHTS.full, readArchive: readArchiveAvailable },
+    label: '已加密（AES-256-GCM，口令只在你手里）',
+    detail: 'crypto-available',
+  }
+}
+
+/**
+ * 保护点闸门：加密不可用时**抛错**，而不是返回一个「看起来成功」的结果。
+ *
+ * 为什么单独一个函数：创建保护点的入口不止一个（自动备份、用户手动备份、恢复前快照）。
+ * 每个入口各写一遍 `if (!available) return` 一定会漏一个 —— 漏的那个正好会写出明文保护点。
+ * 这里把「禁止」做成一个会抛的断言，漏掉就等于没编译过。
+ */
+export const assertPortableProtectionPoint = (capability: PortableCapability): void => {
+  if (!capability.rights.createProtectionPoint) {
+    throw new PortableArchiveError('crypto-unavailable', {
+      detail: `能力等级 ${capability.level}（${capability.detail}）不允许创建保护点：加密不可用时只允许读旧备份 / 导出明文救援，绝不写明文保护点`,
+    })
+  }
+}
+
+/** 导出入口的闸门：加密导出与明文救援导出各走各的许可位。 */
+export const assertPortableExportAllowed = (
+  capability: PortableCapability,
+  mode: 'encrypted' | 'plaintext-rescue',
+): void => {
+  const allowed =
+    mode === 'encrypted' ? capability.rights.encryptedExport : capability.rights.plaintextRescueExport
+  if (!allowed) {
+    throw new PortableArchiveError('crypto-unavailable', {
+      detail: `能力等级 ${capability.level} 不允许 ${mode} 导出（${capability.detail}）`,
+    })
+  }
+}
+
+/** 本层的统一错误类型（只带失败码与诊断细节，不带用户内容）。 */
+export class PortableArchiveError extends Error {
+  /** 失败码（与 `PortableFailureCode` 同族；这里放宽成字符串，好让「暂存区满/过期」这类过程态也能带码）。 */
+  readonly code: string
+  readonly detail: string
+
+  constructor(code: string, options: { readonly detail: string }) {
+    super(`${code}: ${options.detail}`)
+    this.name = 'PortableArchiveError'
+    this.code = code
+    this.detail = options.detail
+  }
+}
+
+// ───────────────────────── 临时敏感数据：暂存区与撤销记录 ─────────────────────────
+
+/**
+ * 暂存区/撤销记录只需要文件端口的这五个方法（不引平台、不引仓储）。
+ *
+ * 与 `@jingluo/contracts/files` 的 `FilePort` 结构一致 —— 装配层直接把手上的 `FilePort`
+ * 传进来即可，本文件不 import 那个包（这一层只做决定与校验）。
+ */
+export type PortableStagingFilePort = {
+  readBytes(path: string): Promise<Uint8Array>
+  writeBytes(path: string, bytes: Uint8Array): Promise<void>
+  exists(path: string): Promise<boolean>
+  remove(path: string): Promise<void>
+  list(prefix: string): Promise<string[]>
+}
+
+/**
+ * 临时数据的一条登记（进内存索引；不落盘 —— 落盘的那份就是「谁 temporaries 在哪」的清单，
+ * 别把清单本身留在磁盘上）。
+ */
+export type PortableStagingEntry = {
+  readonly txId: string
+  readonly dir: string
+  readonly createdAt: number
+  readonly expiresAt: number
+  readonly files: readonly string[]
+}
+
+/** 临时数据的生命周期（缺省 30 分钟；到期由 `sweep()` 清）。 */
+export const PORTABLE_STAGING_TTL_MS = 30 * 60 * 1000
+/** 同一 scope 下最多同时存在几个暂存事务（超了就先把过期的清掉，仍超则拒绝新事务）。 */
+export const PORTABLE_STAGING_MAX_ENTRIES = 4
+/** 撤销记录最多保留几条（按时间从旧到新丢；旧的丢了意味着那条事务已不可回滚 —— 所以只在提交/回滚后才轮转）。 */
+export const PORTABLE_UNDO_RETENTION = 4
+
+/** 合法的事务 id：只允许这些字符，长度有界（防路径穿越与超长名）。 */
+const TX_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
+
+/** 校验事务 id。非法就抛 —— 不「净化一下继续」，那会让两个事务落到同一个目录。 */
+const assertTxId = (txId: string): string => {
+  if (typeof txId !== 'string' || !TX_ID_PATTERN.test(txId)) {
+    throw new PortableArchiveError('invalid-input', {
+      detail: `事务 id 不合法（只允许 [A-Za-z0-9_-]{1,64}）：${String(txId)}`,
+    })
+  }
+  return txId
+}
+
+/** 校验一个文件名（不含分隔符、不是 `.` / `..`）。 */
+const assertFileName = (name: string): string => {
+  if (typeof name !== 'string' || name === '' || name === '.' || name === '..' || /[\\/\u0000]/.test(name)) {
+    throw new PortableArchiveError('invalid-input', { detail: `暂存文件名不合法：${String(name)}` })
+  }
+  return name
+}
+
+export type PortableStagingAreaOptions = {
+  readonly files: PortableStagingFilePort
+  /** 暂存区根（生产 = 应用私有目录下的 `staging/portable`）。 */
+  readonly root: string
+  /** 当前账号 scope（跨账号一律读不到：目录名由 scope 派生）。 */
+  readonly scopeId: string
+  readonly now?: () => number
+  readonly ttlMs?: number
+  readonly maxEntries?: number
+}
+
+export type PortableStagingArea = {
+  /** 开一个事务目录（返回目录逻辑路径）。**不写任何内容**，只登记。 */
+  open(txId: string): Promise<PortableStagingEntry>
+  /** 写一个暂存文件（路径受限于本事务目录）。 */
+  write(txId: string, name: string, bytes: Uint8Array): Promise<string>
+  /** 读回一个暂存文件（校验用；不存在就抛）。 */
+  read(txId: string, name: string): Promise<Uint8Array>
+  /** 关掉一个事务并**立即删除**它的整个目录（提交与回滚都走这里）。 */
+  close(txId: string): Promise<number>
+  /** 清掉所有过期事务，返回删掉的目录数。 */
+  sweep(): Promise<number>
+  /** 当前登记的条目（诊断用；不含内容）。 */
+  list(): Promise<readonly PortableStagingEntry[]>
+}
+
+/**
+ * 造一个暂存区。
+ *
+ * 访问限制（四条，逐条对应一次真实泄漏）：
+ *   ① **scope 隔离**：目录是 `<root>/<scopeKey>/<txId>`，另一个账号的 scopeKey 不同 ⇒ 读不到；
+ *   ② **路径限制**：txId 与文件名都按白名单校验，不接受 `../`、绝对路径、分隔符；
+ *   ③ **不落清单**：登记表只在内存里，磁盘上只有数据本身（没有「谁在什么时候存了什么」的索引）；
+ *   ④ **单事务上限**：同一 scope 同时最多 `maxEntries` 个事务，超了先扫过期再拒绝。
+ *
+ * 生命周期：`ttlMs` 到期后 `sweep()` 删除；`close()` 在提交/回滚时立即删除 ——
+ * 不依赖「下次启动再说」。
+ */
+export const createPortableStagingArea = (options: PortableStagingAreaOptions): PortableStagingArea => {
+  const now = options.now ?? (() => Date.now())
+  const ttlMs = options.ttlMs ?? PORTABLE_STAGING_TTL_MS
+  const maxEntries = options.maxEntries ?? PORTABLE_STAGING_MAX_ENTRIES
+  const baseDir = `${options.root}/${portableScopeKey(options.scopeId)}`
+  const entries = new Map<string, { entry: PortableStagingEntry; files: string[] }>()
+
+  const dirOf = (txId: string): string => `${baseDir}/${assertTxId(txId)}`
+
+  const close = async (txId: string): Promise<number> => {
+    const dir = dirOf(txId)
+    const known = entries.get(txId)
+    const registered = known === undefined ? [] : known.files.map((name) => `${dir}/${name}`)
+    const listed = await options.files.list(dir).catch(() => [] as string[])
+    const targets = [...new Set([...registered, ...listed])]
+    let removed = 0
+    for (const path of targets) {
+      try {
+        await options.files.remove(path)
+        removed += 1
+      } catch {
+        // 删不掉的留给下一次 sweep：不因为清理失败就让事务结果变成「失败」。
+      }
+    }
+    entries.delete(txId)
+    return removed
+  }
+
+  const sweep = async (): Promise<number> => {
+    const cut = now()
+    let removed = 0
+    for (const [txId, record] of [...entries.entries()]) {
+      if (record.entry.expiresAt <= cut) {
+        await close(txId)
+        removed += 1
+      }
+    }
+    return removed
+  }
+
+  return {
+    open: async (txId) => {
+      assertTxId(txId)
+      if (entries.has(txId)) {
+        throw new PortableArchiveError('invalid-input', { detail: `事务 ${txId} 已经在暂存区里` })
+      }
+      if (entries.size >= maxEntries) {
+        const cleaned = await sweep()
+        if (cleaned === 0 && entries.size >= maxEntries) {
+          throw new PortableArchiveError('staging-full', {
+            detail: `同一 scope 下已有 ${entries.size} 个暂存事务（上限 ${maxEntries}）：先收尾再开新的`,
+          })
+        }
+      }
+      const startedAt = now()
+      const entry: PortableStagingEntry = {
+        txId,
+        dir: dirOf(txId),
+        createdAt: startedAt,
+        expiresAt: startedAt + ttlMs,
+        files: [],
+      }
+      entries.set(txId, { entry, files: [] })
+      return entry
+    },
+    write: async (txId, name, bytes) => {
+      const record = entries.get(txId)
+      if (record === undefined) {
+        throw new PortableArchiveError('invalid-input', {
+          detail: `事务 ${txId} 没有在暂存区登记：先 open() 再写（否则文件会落在没人清理的地方）`,
+        })
+      }
+      if (record.entry.expiresAt <= now()) {
+        await close(txId)
+        throw new PortableArchiveError('staging-expired', {
+          detail: `事务 ${txId} 已过期（超过 ${ttlMs}ms）：已清理，请重新开始`,
+        })
+      }
+      if (!(bytes instanceof Uint8Array)) {
+        throw new PortableArchiveError('invalid-input', { detail: '暂存内容必须是 Uint8Array' })
+      }
+      const path = `${record.entry.dir}/${assertFileName(name)}`
+      await options.files.writeBytes(path, bytes)
+      record.files.push(assertFileName(name))
+      return path
+    },
+    read: async (txId, name) => {
+      const record = entries.get(txId)
+      if (record === undefined) {
+        throw new PortableArchiveError('invalid-input', { detail: `事务 ${txId} 没有在暂存区登记` })
+      }
+      const path = `${record.entry.dir}/${assertFileName(name)}`
+      if (!(await options.files.exists(path))) {
+        throw new PortableArchiveError('corrupt-container', { detail: `暂存文件不存在：${path}` })
+      }
+      return options.files.readBytes(path)
+    },
+    close,
+    sweep,
+    list: async () => [...entries.values()].map((record) => record.entry),
+  }
+}
+
+/** scope → 目录段（与 `dataProtectionDeps.ts` 的 `scopeKeyOf` 同口径：净化 + 短哈希后缀防撞）。 */
+export const portableScopeKey = (scopeId: string): string => {
+  let clean = ''
+  for (const ch of scopeId) {
+    clean += /[A-Za-z0-9._-]/.test(ch) ? ch : '_'
+  }
+  let hash = 0x811c9dc5
+  for (let index = 0; index < scopeId.length; index += 1) {
+    hash ^= scopeId.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  const suffix = (hash >>> 0).toString(16).padStart(8, '0')
+  const head = clean.slice(0, 48)
+  return head === '' ? `scope-${suffix}` : `${head}-${suffix}`
+}
+
+// ───────────────────────── 撤销记录（前像） ─────────────────────────
+
+/** 撤销记录里的一条前像：某个对象在**写之前**长什么样（`null` = 之前不存在）。 */
+export type PortableUndoEntry = {
+  readonly id: string
+  readonly kind: 'session' | 'attachment' | 'section'
+  readonly previous: string | null
+}
+
+export type PortableUndoRecord = {
+  readonly schema: 1
+  readonly txId: string
+  readonly scopeId: string
+  readonly createdAt: number
+  readonly expiresAt: number
+  readonly entries: readonly PortableUndoEntry[]
+}
+
+export type PortableUndoJournalOptions = {
+  readonly files: PortableStagingFilePort
+  readonly root: string
+  readonly scopeId: string
+  readonly now?: () => number
+  readonly ttlMs?: number
+  readonly retention?: number
+}
+
+export type PortableUndoJournal = {
+  /** 落一条撤销记录（覆盖同 txId 的旧记录）。 */
+  write(record: Omit<PortableUndoRecord, 'schema' | 'scopeId' | 'createdAt' | 'expiresAt'>): Promise<string>
+  /** 读一条（不存在 / 读不懂 ⇒ `null`；调用方据此拒绝「假装已回滚」）。 */
+  read(txId: string): Promise<PortableUndoRecord | null>
+  /** 删一条（提交或回滚完成后立即调）。 */
+  clear(txId: string): Promise<void>
+  /** 清过期记录 + 把超出保留条数的旧记录删掉；返回删掉的文件数。 */
+  sweep(): Promise<number>
+  /** 当前存在的撤销记录 id（诊断用）。 */
+  list(): Promise<readonly string[]>
+}
+
+const isUndoRecord = (value: unknown): value is PortableUndoRecord => {
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+  const record = value as Partial<PortableUndoRecord>
+  return (
+    record.schema === 1 &&
+    typeof record.txId === 'string' &&
+    typeof record.scopeId === 'string' &&
+    typeof record.createdAt === 'number' &&
+    typeof record.expiresAt === 'number' &&
+    Array.isArray(record.entries)
+  )
+}
+
+/**
+ * 造一个撤销记录日志。
+ *
+ * 访问限制与暂存区同一套（scope 目录 + 白名单 txId），另外多两条：
+ *   · **只存前像，不存口令**：记录里没有 KEK、没有用户口令、没有明文密钥；
+ *   · **到期即失效**：`read()` 对过期记录返回 `null`（过期记录不能再用来「回滚」，
+ *     否则回滚的是几十个小时前的现场）。
+ */
+export const createPortableUndoJournal = (options: PortableUndoJournalOptions): PortableUndoJournal => {
+  const now = options.now ?? (() => Date.now())
+  const ttlMs = options.ttlMs ?? PORTABLE_STAGING_TTL_MS
+  const retention = options.retention ?? PORTABLE_UNDO_RETENTION
+  const dir = `${options.root}/${portableScopeKey(options.scopeId)}/undo`
+  const pathOf = (txId: string): string => `${dir}/${assertTxId(txId)}.undo.json`
+
+  const clear = async (txId: string): Promise<void> => {
+    try {
+      await options.files.remove(pathOf(txId))
+    } catch {
+      // 删不掉就留着：sweep 会再试，正确性不受影响。
+    }
+  }
+
+  return {
+    write: async (input) => {
+      const startedAt = now()
+      const record: PortableUndoRecord = {
+        schema: 1,
+        txId: assertTxId(input.txId),
+        scopeId: options.scopeId,
+        createdAt: startedAt,
+        expiresAt: startedAt + ttlMs,
+        entries: [...input.entries],
+      }
+      const path = pathOf(record.txId)
+      await options.files.writeBytes(path, new TextEncoder().encode(JSON.stringify(record)))
+      return path
+    },
+    read: async (txId) => {
+      const path = pathOf(txId)
+      let bytes: Uint8Array
+      try {
+        bytes = await options.files.readBytes(path)
+      } catch {
+        return null
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown
+      } catch {
+        return null
+      }
+      if (!isUndoRecord(parsed) || parsed.txId !== txId || parsed.scopeId !== options.scopeId) {
+        return null
+      }
+      if (parsed.expiresAt <= now()) {
+        // 过期的前像不能再用（回滚几十小时前的现场比不回滚更危险）。
+        return null
+      }
+      return parsed
+    },
+    clear,
+    sweep: async () => {
+      let listed: string[]
+      try {
+        listed = await options.files.list(dir)
+      } catch {
+        return 0
+      }
+      const cut = now()
+      const alive: { path: string; createdAt: number }[] = []
+      let removed = 0
+      for (const path of listed) {
+        if (!path.endsWith('.undo.json')) {
+          continue
+        }
+        let record: PortableUndoRecord | null = null
+        try {
+          const parsed: unknown = JSON.parse(new TextDecoder().decode(await options.files.readBytes(path)))
+          record = isUndoRecord(parsed) ? parsed : null
+        } catch {
+          record = null
+        }
+        if (record === null || record.expiresAt <= cut) {
+          try {
+            await options.files.remove(path)
+            removed += 1
+          } catch {
+            // 留给下一次
+          }
+          continue
+        }
+        alive.push({ path, createdAt: record.createdAt })
+      }
+      alive.sort((left, right) => right.createdAt - left.createdAt)
+      for (const stale of alive.slice(retention)) {
+        try {
+          await options.files.remove(stale.path)
+          removed += 1
+        } catch {
+          // 留给下一次
+        }
+      }
+      return removed
+    },
+    list: async () => {
+      try {
+        return (await options.files.list(dir)).filter((path) => path.endsWith('.undo.json'))
+      } catch {
+        return []
+      }
+    },
+  }
+}

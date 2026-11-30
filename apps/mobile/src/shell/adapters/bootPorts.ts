@@ -31,6 +31,7 @@ import type { DurableFilePort, FilePort } from '@jingluo/contracts/files'
 
 import { createLegacyIdbProbe } from './legacyIdbProbe.js'
 import type { LegacyIdbProbeChannel, LegacyIdbProbePort } from './legacyIdbProbe.js'
+import type { LegacyMigrationMarkerRead, LegacyMigrationMarkerStore } from './legacyMigrationBridge.js'
 
 const reasonOf = (error: unknown): string =>
   error instanceof Error ? `${error.name}: ${error.message}` : String(error)
@@ -416,6 +417,11 @@ export type BootPortsInput = {
   /** 墓碑持久化读口（生产 = `tombstoneStore.readPersistedTombstones`）。缺省 = 拒绝恢复。 */
   readonly readTombstones?: () => Promise<readonly BootTombstoneRow[]>
   /**
+   * 迁移完成标记存储（S01-3）。缺省 = 每台机器都要真探测一次 —— 老行为，不是错，
+   * 只是「已迁完的用户」也得等 WebView 通道，通道不在就启动不了。
+   */
+  readonly legacyMigrationMarker?: LegacyMigrationMarkerStore
+  /**
    * `durableFiles` 的行为证据（`await probeDurableFiles(files)` 的结果）。
    * 给了就按它判（不合约 → blocked）；没给就只做形状核验，并在决策原因里如实标注。
    */
@@ -433,6 +439,13 @@ export type BootPorts = {
   readonly legacyProbe: LegacyIdbProbePort
   readonly decisions: readonly BootPortDecision[]
   readonly hostInputs: BootHostInputs
+  /**
+   * 迁移完成标记存储（没接时**不出现**这个键）。
+   *
+   * 它**不进** `hostInputs`：装配层的入参契约里没有「标记」这一项，硬塞一个键等于
+   * 悄悄改装配层的行为。根布局把 `openDatabaseAfterLegacyProbe` 的第三个参数交给它。
+   */
+  readonly legacyMigrationMarker?: LegacyMigrationMarkerStore
 }
 
 /**
@@ -475,7 +488,10 @@ export const createBootPorts = (input: BootPortsInput): BootPorts => {
         capability.status === 'available'
           ? '旧库探测桥已接：probe() 给出 ok / not-found 等真实结论'
           : `旧库探测桥未接（${capability.reason}${capability.detail === '' ? '' : `：${capability.detail}`}）：` +
-            'probe() 返回 capability-blocked（不返回空库），预检据此拒绝打开新库',
+            'probe() 返回 capability-blocked（不返回空库），预检据此拒绝打开新库' +
+            (input.legacyMigrationMarker === undefined
+              ? '（未接迁移完成标记：已迁完的机器也要真探测一次）'
+              : '（迁移完成标记已接：标记命中的机器跳过探测直接启动）'),
     },
   ]
 
@@ -485,7 +501,12 @@ export const createBootPorts = (input: BootPortsInput): BootPorts => {
     ...(tombstones === undefined ? {} : { readTombstones: async () => toAssemblyTombstones(await tombstones()) }),
   }
 
-  return { legacyProbe, decisions, hostInputs }
+  return {
+    legacyProbe,
+    decisions,
+    hostInputs,
+    ...(input.legacyMigrationMarker === undefined ? {} : { legacyMigrationMarker: input.legacyMigrationMarker }),
+  }
 }
 
 /** 供根布局逐条打日志用的单行文案（原样输出，不改写成安慰话）。 */
@@ -506,6 +527,15 @@ export const LEGACY_PREFLIGHT_STATUSES = [
   'probe-failed',
   // 探测口可能自报「明确没探过」：同样不许碰新库（`mayOpenDatabase` 只看 ok / not-found）
   'not-probed',
+  /**
+   * 迁移完成标记命中：这台机器**已经迁完**（S01-3）。
+   *
+   * 它的存在是为了让「已完成迁移的用户」不再依赖旧 WebView 探测：覆盖安装之后
+   * WebView 通道未必还能用（内核/缓存/origin 都可能变），而「我迁过」这件事有 journal
+   * 与标记双重证据。它**只**能由真实提交过的迁移写出（见 `legacyMigrationBridge.ts` 的
+   * `createLegacyMigrationMarkerStore`），不是「探不到就当是它」。
+   */
+  'already-migrated',
 ] as const
 export type LegacyPreflightStatus = (typeof LEGACY_PREFLIGHT_STATUSES)[number]
 
@@ -515,23 +545,39 @@ export type LegacyPreflight = {
   readonly version: number | null
   readonly recordCount: number | null
   readonly reason: string | null
-  /** 只有 `ok`（有旧库，得迁）与 `not-found`（确认全新）为 true。 */
+  /**
+   * 只有 `ok`（有旧库，得迁）/ `not-found`（确认全新）/ `already-migrated`（迁过，见标记）为 true。
+   * `already-migrated` 之所以能放行，靠的是**提交过的标记**，不是「探不到」。
+   */
   readonly mayOpenDatabase: boolean
+  /** 只有 `ok`（确认有旧数据可迁）为 true；`already-migrated` 反而**不许**再迁一次。 */
   readonly mustMigrate: boolean
+  /** 本次是否**跳过**了旧库探测（只可能因为迁移完成标记命中）。 */
+  readonly probeSkipped: boolean
+  /** 标记的读取结论（没接标记存储时为 null）。原样带出去，供日志/诊断复核。 */
+  readonly marker: LegacyMigrationMarkerRead | null
   readonly detail: string
 }
 
 const preflightBase = (
   status: LegacyPreflightStatus,
   detail: string,
-  extra: { readonly version?: number | null; readonly recordCount?: number | null; readonly reason?: string | null } = {},
+  extra: {
+    readonly version?: number | null
+    readonly recordCount?: number | null
+    readonly reason?: string | null
+    readonly probeSkipped?: boolean
+    readonly marker?: LegacyMigrationMarkerRead | null
+  } = {},
 ): LegacyPreflight => ({
   status,
   version: extra.version ?? null,
   recordCount: extra.recordCount ?? null,
   reason: extra.reason ?? null,
-  mayOpenDatabase: status === 'ok' || status === 'not-found',
+  mayOpenDatabase: status === 'ok' || status === 'not-found' || status === 'already-migrated',
   mustMigrate: status === 'ok',
+  probeSkipped: extra.probeSkipped ?? false,
+  marker: extra.marker ?? null,
   detail,
 })
 
@@ -539,7 +585,36 @@ const preflightBase = (
  * 探测旧库并给出准入结论。**先问 `capability()`**：没有探测通道时连 `probe()` 都不必发，
  * 结论就是 `capability-blocked` —— 这条口子不能滑到 `not-found`（那会成为「建空库」的依据）。
  */
-export const preflightLegacyStore = async (probe: LegacyIdbProbePort): Promise<LegacyPreflight> => {
+/**
+ * 探测旧库并给出准入结论。
+ *
+ * **先问迁移完成标记**（S01-3）：标记命中（提交过、带目标 schema 版本、校验通过的记录）时
+ * 连 `capability()` 都不必问 —— 已经迁完的用户不该因为 WebView 通道没了就被拒启动。
+ * 标记缺失 / 坏 / 读不出来 ⇒ **不认**，继续走真实探测（那条路仍然 fail-closed）。
+ *
+ * 没有标记存储时行为与引入标记之前**逐字相同**：没有探测通道 ⇒ `capability-blocked`，
+ * 绝不滑到 `not-found`（那会成为「建空库」的依据）。
+ */
+export const preflightLegacyStore = async (
+  probe: LegacyIdbProbePort,
+  options: { readonly marker?: LegacyMigrationMarkerStore } = {},
+): Promise<LegacyPreflight> => {
+  if (options.marker !== undefined) {
+    let marked: LegacyMigrationMarkerRead
+    try {
+      marked = await options.marker.read()
+    } catch (error) {
+      // 标记读口自己抛错 = 读不出证据，不是「没有标记」：照旧去探测，不在这里放行。
+      marked = { status: 'read-failed', detail: `迁移标记读口抛错：${reasonOf(error)}` }
+    }
+    if (marked.status === 'migrated') {
+      return preflightBase(
+        'already-migrated',
+        '迁移完成标记命中：这台机器已经迁到当前结构 ⇒ 跳过旧 WebView 探测，直接打开新库',
+        { reason: marked.detail, probeSkipped: true, marker: marked },
+      )
+    }
+  }
   let capability
   try {
     capability = probe.capability()
@@ -581,7 +656,13 @@ export const preflightLegacyStore = async (probe: LegacyIdbProbePort): Promise<L
 }
 
 /** 启动时「碰数据库」的三步，**顺序即事实**（`openDatabaseAfterLegacyProbe` 的 trace）。 */
-export const BOOT_DATABASE_STEPS = ['probe-legacy-store', 'open-sqlite', 'init-schema'] as const
+export const BOOT_DATABASE_STEPS = [
+  /** 只有接了迁移完成标记存储才出现（命中即跳过随后的探测）。 */
+  'check-migration-marker',
+  'probe-legacy-store',
+  'open-sqlite',
+  'init-schema',
+] as const
 export type BootDatabaseStep = (typeof BOOT_DATABASE_STEPS)[number]
 
 export type BootDatabaseIo<Driver> = {
@@ -622,12 +703,18 @@ export type BootDatabaseOutcome<Driver> =
 export const openDatabaseAfterLegacyProbe = async <Driver>(
   probe: LegacyIdbProbePort,
   io: BootDatabaseIo<Driver>,
+  options: { readonly marker?: LegacyMigrationMarkerStore } = {},
 ): Promise<BootDatabaseOutcome<Driver>> => {
   const trace: BootDatabaseStep[] = []
 
+  // ①a 只有接了迁移完成标记存储，才多这一步；命中则**跳过**探测（S01-3）。
+  if (options.marker !== undefined) {
+    trace.push('check-migration-marker')
+  }
+
   // ① 只探测：这一步不碰 SQLite，也不建任何文件。
   trace.push('probe-legacy-store')
-  const preflight = await preflightLegacyStore(probe)
+  const preflight = await preflightLegacyStore(probe, options)
   if (!preflight.mayOpenDatabase) {
     return {
       kind: 'refused',

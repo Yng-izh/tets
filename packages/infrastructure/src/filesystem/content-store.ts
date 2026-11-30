@@ -17,6 +17,11 @@
  * 已经成立 —— 这正是 §4.1 L1 禁止的形态。临时文件 + 原子 rename 保证：目标路径要么不存在，
  * 要么就是完整内容。
  *
+ * **「原子发布」的边界（S05 要求 4，不许含糊）**：宿主（`expo-file-system`）没有暴露 `fsync(fd)`，
+ * 所以这里的 rename 只保证「目录项替换是原子的」且「当前能回读到这份字节」，**不能**保证掉电后
+ * 它还在。下文所有「已发布 / 已校验」都按这个强度理解，**不声称已持久化**。要真正 durable，
+ * 需要有 fsync 能力的宿主端口（`packages/infrastructure/src/filesystem/native.ts` 之上的一次补齐）。
+ *
  * **发布校验的强度（P0-02 审查指出：只核对长度不够）**：`stat` 只能证明「有个这么长的文件」，
  * 证明不了「它就是这份字节」—— 端口实现有 bug、磁盘坏块、别的进程写过同一路径，都会让
  * 「长度对、内容错」的对象出现在目标路径上。所以：
@@ -35,6 +40,13 @@
  *
  * 依赖全部注入（`DurableFilePort` / `now` / `hash`），本文件**不 import 任何平台库**：
  * 浏览器、IDB、原生走的是同一份逻辑，差异只在上层注入哪个 `DurableFilePort`。
+ *
+ * **两条发布通道（S05 补：大文件必须走分块那条）**
+ *   · 字节源（`Uint8Array`）—— 调用方手里本来就是整份字节，摘要直接喂 `hash(bytes)`，
+ *     staging 写一份、`writeAtomic` 发布一份；
+ *   · 路径源（`{ logicalPath }`）—— **大文件唯一通道**：`copyStream` 分块搬字节并边写边算摘要，
+ *     然后 `renameAtomic` 一次就位（staging 已完整，不重写字节）。峰值内存 = 一个块，
+ *     与文件大小无关。旧实现把路径源先 `readBytes` 成整份再走字节分支，等于「分块」只写在注释里。
  */
 import { FilePortError, normalizeLogicalPath } from '@jingluo/contracts/files'
 import type {
@@ -93,37 +105,6 @@ const assertDigest = (digest: unknown): string => {
   return digest
 }
 
-/**
- * 按固定块长切片。
- *
- * 取舍（本单唯一一处「边写边算」被降级的地方）：注入的 `hash` 只收整块字节，所以这里**并不是**
- * 真的「写一块喂一块」，而是把源字节切块累积、在发布前统一算一次摘要。这么做的代价是多一次
- * 满量遍历（对 200MB 上限的文件约几十毫秒），收益是：分块边界、块数、块长都由仓自己决定，
- * 将来把 `hash` 换成增量实现（`update(chunk)/digest()`）时改的只有下面两个私有函数，
- * 调用方与契约都不用动。真正的大文件路径（`copyStream`）不经过这里。
- */
-const buildChunks = (bytes: Uint8Array, chunkBytes = CONTENT_STORE_CHUNK_BYTES): Uint8Array[] => {
-  const chunks: Uint8Array[] = []
-  for (let offset = 0; offset < bytes.byteLength; offset += chunkBytes) {
-    chunks.push(bytes.subarray(offset, Math.min(offset + chunkBytes, bytes.byteLength)))
-  }
-  return chunks
-}
-
-/** 把各块拼回一份连续缓冲（注入的 hash 只收整块，故此处必须合并；顺序 = 源顺序）。 */
-const joinChunks = (chunks: readonly Uint8Array[], totalBytes: number): Uint8Array => {
-  if (chunks.length === 1) {
-    return chunks[0] as Uint8Array
-  }
-  const out = new Uint8Array(totalBytes)
-  let offset = 0
-  for (const chunk of chunks) {
-    out.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return out
-}
-
 const isNotFound = (error: unknown): boolean =>
   error instanceof FilePortError && error.kind === 'not_found'
 
@@ -141,14 +122,6 @@ export const createContentAddressedStore = (deps: ContentAddressedStoreDeps): Co
   const stagingPathOf = (scopeHash: string): string => {
     txSeq += 1
     return normalizeLogicalPath(`${STAGING_ROOT}/${scopeHash}/${now()}-${txSeq}.tmp`)
-  }
-
-  const bytesOfSource = async (source: Uint8Array | { logicalPath: string }): Promise<Uint8Array> => {
-    if (source instanceof Uint8Array) {
-      return source
-    }
-    const { logicalPath } = source as { logicalPath: string }
-    return files.readBytes(normalizeLogicalPath(logicalPath))
   }
 
   /**
@@ -183,7 +156,10 @@ export const createContentAddressedStore = (deps: ContentAddressedStoreDeps): Co
     if (bytes.byteLength !== expectedBytes) {
       return 'size-mismatch' satisfies ObjectVerifyState
     }
-    const digest = assertDigest(await hash(joinChunks(buildChunks(bytes), bytes.byteLength)))
+    // 摘要直接喂整块：本函数拿到的 `bytes` 已经在内存里，再「切块 → 拼回一份连续缓冲」
+    // 等于凭空多复制一遍整份原件（旧实现的 joinChunks 就是这个代价）。切块本身不产生新信息，
+    // 真正的分块路径是 `putObjectFromPath`（`copyStream` 边搬边算，见文件头）。
+    const digest = assertDigest(await hash(bytes))
     return digest === expectedSha256 ? ('ok' satisfies ObjectVerifyState) : ('hash-mismatch' satisfies ObjectVerifyState)
   }
 
@@ -199,12 +175,72 @@ export const createContentAddressedStore = (deps: ContentAddressedStoreDeps): Co
     throw new FilePortError('corrupt', `content store publish verification failed: ${detail}`)
   }
 
-  const putObject: ContentAddressedStorePort['putObject'] = async (scopeId, source) => {
+  /**
+   * **从逻辑路径发布**（大文件的唯一通道）：`copyStream` 按块搬字节，峰值内存 = 一个块。
+   *
+   * 为什么必须单独一条路，而不是 `readBytes(逻辑路径)` 再走字节分支：后者按定义要求整份原件进
+   * JS 堆（`readBytes` 的返回类型就是 `Uint8Array`），100MB 附件在低端机上就是一次 OOM。
+   * 这里三件事都与文件大小无关：
+   *   · 搬字节 —— `copyStream` 分块，且**边写边算** sha256（摘要不靠事后再读一遍）；
+   *   · 发布 —— `renameAtomic`：staging 已经是一份完整文件，一次改名就位，**不重写字节**；
+   *   · 校验 —— 复用 `verifyAtPath`（长度 + 摘要）。
+   *
+   * 代价如实写：`verifyAtPath` 的回读仍是整份 `readBytes`。要把它也变成分块回读，需要端口提供
+   * 「边读边算摘要」的只读能力（`copyStream` 会真写一份副本，用它做回读等于多写一次磁盘）；
+   * 那是 `@jingluo/contracts/files` 的一次契约补充，不在本切片写域内。
+   */
+  const putObjectFromPath = async (scopeId: string, logicalPath: string): Promise<StoredObjectReceipt> => {
     const scopeHash = await scopeHashOf(scopeId)
-    const bytes = await bytesOfSource(source)
-    // 分块累积 → 统一摘要（见 buildChunks 的取舍说明）
-    const chunks = buildChunks(bytes)
-    const sha256 = assertDigest(await hash(joinChunks(chunks, bytes.byteLength)))
+    const sourcePath = normalizeLogicalPath(logicalPath)
+    const storagePathStaging = stagingPathOf(scopeHash)
+    // ① 分块拷贝到 staging：整份原件不进 JS 堆，摘要随块累计
+    const copied = await files.copyStream(sourcePath, storagePathStaging)
+    const sha256 = assertDigest(copied.sha256)
+    const storagePath = objectPathOf(scopeHash, sha256)
+    try {
+      const existing = await files.stat(storagePath)
+      if (existing !== null) {
+        // 去重命中同样要回读重算：坏对象不能被当成就绪对象发收据（同字节分支的口径）
+        const state = await verifyAtPath(storagePath, sha256, copied.byteLength)
+        if (state !== 'ok') {
+          await discardAndFail(storagePath, `dedup hit is ${state} (${storagePath})`)
+        }
+        await files.remove(storagePathStaging)
+        return {
+          sha256,
+          byteLength: existing.byteLength,
+          storagePath,
+          deduplicated: true,
+        } satisfies StoredObjectReceipt
+      }
+      // ② 原子发布：一次 rename 就位。staging 已经完整且已算过摘要，不需要再写一遍字节。
+      await files.renameAtomic(storagePathStaging, storagePath)
+      // ③ 发布校验：长度 + 摘要（与字节分支同一段逻辑）
+      const state = await verifyAtPath(storagePath, sha256, copied.byteLength)
+      if (state !== 'ok') {
+        await discardAndFail(storagePath, `expected ${sha256} / ${copied.byteLength}B, published object is ${state}`)
+      }
+      return {
+        sha256,
+        byteLength: copied.byteLength,
+        storagePath,
+        deduplicated: false,
+      } satisfies StoredObjectReceipt
+    } catch (error) {
+      // 失败关闭：staging 残留由 GC（list('staging/')）清理，这里顺手删一次
+      await files.remove(storagePathStaging).catch(() => undefined)
+      throw error
+    }
+  }
+
+  const putObject: ContentAddressedStorePort['putObject'] = async (scopeId, source) => {
+    // 路径源走分块通道（见 putObjectFromPath）：**绝不**在这里 readBytes 整份原件
+    if (!(source instanceof Uint8Array)) {
+      return await putObjectFromPath(scopeId, (source as { logicalPath: string }).logicalPath)
+    }
+    const bytes = source
+    const scopeHash = await scopeHashOf(scopeId)
+    const sha256 = assertDigest(await hash(bytes))
     const storagePath = objectPathOf(scopeHash, sha256)
 
     // ① staging：先落临时文件。它存在的唯一意义是「写了多少字节是看得见的」，

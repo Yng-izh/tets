@@ -68,6 +68,25 @@ export const DEFAULT_BACKUP_DIR = 'backups'
  *  能读旧清单、旧代码读不认新字段也不会崩（它只校验自己认识的字段）。 */
 export const MANIFEST_SCHEMA_VERSION = 1
 
+/**
+ * 清单**结构**版本（S07）。加字段是**加性**的、不 bump `MANIFEST_SCHEMA_VERSION`
+ * （旧代码读新清单不会崩：它只校验自己认识的字段）；只有**结构语义**变了才升这里。
+ *
+ * 与 `@jingluo/core/data-protection/manifestCommit.ts` 的 `BACKUP_MANIFEST_FORMAT_VERSION` 同值
+ * —— `MONO-INFRA-NO-DOMAIN` 不许 infrastructure import core，所以两处各写一份常量，
+ * 由 `tests/unit/s07-five-layers.test.mjs` 做等值断言，防止两边悄悄漂移。
+ */
+export const MANIFEST_FORMAT_VERSION = 1
+
+/**
+ * 没有账号体系时的归属占位符（与 core 的 `DEVICE_SCOPE_ID` 同值，理由同上一条）。
+ * 调用方没给 `identity.scopeId` 时才用它 —— 并且**照实写进清单**，不伪装成某个账号。
+ */
+export const DEFAULT_SCOPE_ID = 'device-global'
+
+/** 清单的提交状态。只有**所有门都过了**才允许写 `COMMITTED`。 */
+export type ManifestCommitState = 'STAGING' | 'COMMITTED'
+
 /** 摘要端口：`sha256Hex(bytes)` → 小写十六进制。生产 = 平台摘要实现；用例 = 本地替身。 */
 export type ChecksumPort = {
   sha256Hex(bytes: Uint8Array): Promise<string>
@@ -149,9 +168,49 @@ export type BackupAttachmentInput = {
   readonly bytes: Uint8Array
 }
 
+/**
+ * 一份备份的**归属身份**（S07）：谁的数据、第几代、从哪一代增量、覆盖到哪一条已确认写入。
+ *
+ * 为什么必须由调用方显式给出、而不是本层自己编：`scopeId` 决定「换账号后能不能用」，
+ * `generation` / `parentBackupId` 决定增量链完不完整，`lastDurableSequence` 决定「这份备份到底
+ * 覆盖了多少写入」—— 任何一个靠猜，恢复侧都会拿着一份来路不明的备份当权威。
+ * 不注入时按「未接线的退化口径」写：`device-global` / 第 1 代 / 无父代 / 修订 0 / 未覆盖任何写入，
+ * 并且**照实写进清单**（不伪装成已接线）。
+ */
+export type BackupSetIdentity = {
+  readonly scopeId: string
+  readonly generation: number
+  readonly parentBackupId: string | null
+  readonly snapshotRevision: number
+  readonly lastDurableSequence: number | null
+}
+
+/** 对象间依赖关系（`session:s-1 → file:f-1`）。写进清单顶层，供恢复侧做关联完整性判定。 */
+export type ManifestDependency = {
+  readonly from: string
+  readonly to: string
+}
+
+/** 清单里的一个对象：id + 归档内条目名 + 字节数 + sha256 + 它依赖的对象。 */
+export type ManifestObjectRef = {
+  readonly id: string
+  readonly kind: 'document' | 'attachment'
+  readonly entry: string
+  readonly bytes: number
+  readonly sha256: string
+  readonly dependsOn: readonly string[]
+}
+
 export type BackupSetInput = {
   readonly documents: readonly BackupDocumentInput[]
   readonly attachments?: readonly BackupAttachmentInput[]
+  /** 归属身份（S07）。缺省 = 未接线退化口径，见 {@link BackupSetIdentity}。 */
+  readonly identity?: BackupSetIdentity
+  /**
+   * 对象间依赖（`from` / `to` 必须是本次备份里的文档或附件 id）。
+   * 指向不存在的对象 = 悬空引用，**直接拒单**（不写出一份「引用了一个不在包里的附件」的备份）。
+   */
+  readonly dependencies?: readonly ManifestDependency[]
 }
 
 export type ManifestDocument = {
@@ -187,9 +246,37 @@ export type ManifestCrypto = {
 }
 
 export type BackupManifest = {
+  /** 清单结构版本（S07）。新增字段的语义边界，与 `schemaVersion`（数据存储版本）分开。 */
+  readonly formatVersion: number
   readonly schemaVersion: number
+  /** 备份 id（= `id`；新字段用契约里的名字，旧字段保留只为读取方兼容）。 */
+  readonly backupId: string
   readonly id: string
+  /** 父备份 id：增量链的上一代；第一代必须显式 `null`。 */
+  readonly parentBackupId: string | null
+  readonly generation: number
+  /** 数据归属（`device-global` 或账号 scope）。 */
+  readonly scopeId: string
   readonly createdAt: number
+  /** 快照时现场的数据修订号。 */
+  readonly snapshotRevision: number
+  /** 这份备份覆盖到的最后一个**已确认落盘**的写入序号（L2 操作日志）；没有就是 `null`。 */
+  readonly lastDurableSequence: number | null
+  /** 各类记录数 + 总字节数（对象级别的真值，与 `documents` / `attachments` 对得上才算一致）。 */
+  readonly recordCounts: { readonly documents: number; readonly attachments: number; readonly bytes: number }
+  /** 兼容旧读取方的老字段（= `recordCounts` 的前两项）。 */
+  readonly counts: { readonly documents: number; readonly attachments: number }
+  /** 统一的对象摘要表（每条都带 sha256 与依赖）。 */
+  readonly objects: readonly ManifestObjectRef[]
+  /** 对象间依赖（顶层汇总，方便恢复侧一次取全）。 */
+  readonly dependencies: readonly ManifestDependency[]
+  /**
+   * 提交状态。**只有逐对象读回核验 + 认证都过了才写 `COMMITTED`**（写清单本身就是提交动作，
+   * 所以本适配器写下的清单一律是 COMMITTED；`STAGING` 只可能来自半成品/外部写入，读到即拒）。
+   */
+  readonly commitState: ManifestCommitState
+  /** 加密登记（算法 + **密钥版本**）；明文历史格式为 `{ algorithm: 'none', keyVersion: null }`。 */
+  readonly encryption: { readonly algorithm: string; readonly keyVersion: number | null }
   /**
    * 本份备份是否认证加密。
    * `false`（或旧清单里根本没有这个字段）= 明文历史格式 ⇒ 走向后兼容读取分支。
@@ -205,7 +292,6 @@ export type BackupManifest = {
   readonly mainArchive: ManifestArchive
   /** 没有附件时为 null（不写一个空归档假装「有附件」）。 */
   readonly attachmentsArchive: ManifestArchive | null
-  readonly counts: { readonly documents: number; readonly attachments: number }
   readonly documents: readonly ManifestDocument[]
   readonly attachments: readonly ManifestAttachment[]
 }
@@ -738,6 +824,52 @@ export const createPrivateDirBackupAdapter = (deps: BackupAdapterDeps): PrivateD
       seenAttachment.add(attachment.id)
     }
 
+    // ── S07：归属身份与依赖关系先验一遍（缺一不备份，别写出一份说不清来路的包）──────────
+    const identity: BackupSetIdentity = input?.identity ?? {
+      scopeId: DEFAULT_SCOPE_ID,
+      generation: 1,
+      parentBackupId: null,
+      snapshotRevision: 0,
+      lastDurableSequence: null,
+    }
+    if (!isNonEmptyString(identity.scopeId)) {
+      return { ok: false, reason: 'invalid-input', detail: 'identity.scopeId 必须是非空字符串（不得默认成某个账号）' }
+    }
+    if (!isNonNegInt(identity.generation) || identity.generation < 1) {
+      return { ok: false, reason: 'invalid-input', detail: `identity.generation 必须是 >= 1 的整数（收到 ${String(identity.generation)}）` }
+    }
+    if (identity.parentBackupId !== null && !isNonEmptyString(identity.parentBackupId)) {
+      return { ok: false, reason: 'invalid-input', detail: 'identity.parentBackupId 必须是 null 或非空字符串' }
+    }
+    if (!isNonNegInt(identity.snapshotRevision)) {
+      return { ok: false, reason: 'invalid-input', detail: `identity.snapshotRevision 必须是 >= 0 的整数（收到 ${String(identity.snapshotRevision)}）` }
+    }
+    if (identity.lastDurableSequence !== null && (!isNonNegInt(identity.lastDurableSequence) || identity.lastDurableSequence < 1)) {
+      return { ok: false, reason: 'invalid-input', detail: 'identity.lastDurableSequence 必须是 null 或 >= 1 的整数' }
+    }
+    const knownObjectIds = new Set<string>([...seenDoc, ...seenAttachment])
+    const dependencies: ManifestDependency[] = []
+    const seenDependency = new Set<string>()
+    for (const dependency of input?.dependencies ?? []) {
+      if (!dependency || !isNonEmptyString(dependency.from) || !isNonEmptyString(dependency.to)) {
+        return { ok: false, reason: 'invalid-input', detail: '依赖条目必须是 { from, to } 非空字符串' }
+      }
+      if (!knownObjectIds.has(dependency.from) || !knownObjectIds.has(dependency.to)) {
+        // 悬空引用：清单里写一条指向不在包里的对象的依赖 = 恢复时必然 `dangling-reference`。
+        return {
+          ok: false,
+          reason: 'invalid-input',
+          detail: `依赖 ${dependency.from} → ${dependency.to} 引用了本次备份里不存在的对象（悬空引用）`,
+        }
+      }
+      const mapKey = `${dependency.from}\u0000${dependency.to}`
+      if (seenDependency.has(mapKey)) {
+        continue
+      }
+      seenDependency.add(mapKey)
+      dependencies.push({ from: dependency.from, to: dependency.to })
+    }
+
     // 加密口径：crypto 与 keyRef 必须成对注入。只注入一半是装配错误，不能猜。
     const cryptoPort = deps.crypto
     const keyRef = deps.keyRef
@@ -833,10 +965,57 @@ export const createPrivateDirBackupAdapter = (deps: BackupAdapterDeps): PrivateD
     }
 
     try {
+      // 对象摘要表：documents / attachments 的 sha256 与依赖在这里各出现一次，
+      // 顶层 `dependencies` 是同一批关系的汇总视图（两处必须一致，否则恢复侧会各读一份）。
+      const dependsOnOf = (id: string): readonly string[] =>
+        dependencies.filter((dependency) => dependency.from === id).map((dependency) => dependency.to).sort()
+      const objects: ManifestObjectRef[] = [
+        ...manifestDocuments.map((doc) => ({
+          id: doc.id,
+          kind: 'document' as const,
+          entry: doc.entry,
+          bytes: doc.bytes,
+          sha256: doc.sha256,
+          dependsOn: dependsOnOf(doc.id),
+        })),
+        ...manifestAttachments.map((attachment) => ({
+          id: attachment.id,
+          kind: 'attachment' as const,
+          entry: attachment.entry,
+          bytes: attachment.bytes,
+          sha256: attachment.sha256,
+          dependsOn: dependsOnOf(attachment.id),
+        })),
+      ]
+      const totalBytes = objects.reduce((sum, object) => sum + object.bytes, 0)
       manifest = {
+        formatVersion: MANIFEST_FORMAT_VERSION,
         schemaVersion: MANIFEST_SCHEMA_VERSION,
+        backupId: id,
         id,
+        parentBackupId: identity.parentBackupId,
+        generation: identity.generation,
+        scopeId: identity.scopeId,
         createdAt,
+        snapshotRevision: identity.snapshotRevision,
+        lastDurableSequence: identity.lastDurableSequence,
+        recordCounts: {
+          documents: manifestDocuments.length,
+          attachments: manifestAttachments.length,
+          bytes: totalBytes,
+        },
+        counts: { documents: manifestDocuments.length, attachments: manifestAttachments.length },
+        objects,
+        dependencies,
+        // 清单是**提交动作本身**：它的字节只在门①（对象闭包）/ 门②（清单认证）/ 门③（读回校验）
+        // 全部通过之后才原子落地（见下面的 commit 顺序）。任一门失败就走不到落地这一步，
+        // 所以「读到一份 COMMITTED 清单」与「所有门都过了」是同一件事的两面 ——
+        // 标签不是许愿，而是对已发生事实的陈述。
+        commitState: 'COMMITTED',
+        encryption: {
+          algorithm: encrypted ? BACKUP_CIPHER_ALGO : 'none',
+          keyVersion: encrypted ? keyRef.keyVersion : null,
+        },
         encrypted,
         crypto: encrypted
           ? { algo: BACKUP_CIPHER_ALGO, keyVersion: keyRef.keyVersion, kdf: cryptoPort.kdf }
@@ -847,7 +1026,6 @@ export const createPrivateDirBackupAdapter = (deps: BackupAdapterDeps): PrivateD
           attachmentsBytes !== null && attachmentsPath !== null
             ? { path: attachmentsPath, bytes: attachmentsBytes.length, sha256: await digest(attachmentsBytes) }
             : null,
-        counts: { documents: manifestDocuments.length, attachments: manifestAttachments.length },
         documents: manifestDocuments,
         attachments: manifestAttachments,
       }
@@ -1288,16 +1466,157 @@ export const parseManifest = (
   if (documents.length === 0 && attachments.length === 0) {
     return { ok: false, detail: '清单里什么都没有（空备份不算有效备份）' }
   }
+  // ── S07 新增字段 ─────────────────────────────────────────────────────────────
+  // 兼容口径与老字段一致：**旧清单里没有这些字段**时按「当时那套语义」读（结构版本 1、无父代、
+  // 第 1 代、设备全局、修订 0、未覆盖任何写入、COMMITTED），但**只要写了就必须合法**：
+  // 半截 / 自相矛盾的新字段一律拒单，绝不带着 `undefined` 往下走。
+  if (raw.formatVersion !== undefined && raw.formatVersion !== MANIFEST_FORMAT_VERSION) {
+    return { ok: false, detail: `清单结构版本不支持：${String(raw.formatVersion)}（只认 ${MANIFEST_FORMAT_VERSION}）` }
+  }
+  const formatVersion = MANIFEST_FORMAT_VERSION
+  if (raw.backupId !== undefined && raw.backupId !== raw.id) {
+    return { ok: false, detail: `清单的 backupId（${String(raw.backupId)}）与 id（${String(raw.id)}）不一致` }
+  }
+  const backupId = raw.id
+  const parentBackupId = raw.parentBackupId === undefined ? null : raw.parentBackupId
+  if (parentBackupId !== null && !isNonEmptyString(parentBackupId)) {
+    return { ok: false, detail: '清单的 parentBackupId 必须是 null 或非空字符串' }
+  }
+  const generation = raw.generation === undefined ? 1 : raw.generation
+  if (!isNonNegInt(generation) || generation < 1) {
+    return { ok: false, detail: `清单的 generation 必须是 >= 1 的整数（收到 ${String(raw.generation)}）` }
+  }
+  const scopeId = raw.scopeId === undefined ? DEFAULT_SCOPE_ID : raw.scopeId
+  if (!isNonEmptyString(scopeId)) {
+    return { ok: false, detail: '清单的 scopeId 必须是非空字符串' }
+  }
+  const snapshotRevision = raw.snapshotRevision === undefined ? 0 : raw.snapshotRevision
+  if (!isNonNegInt(snapshotRevision)) {
+    return { ok: false, detail: `清单的 snapshotRevision 必须是 >= 0 的整数（收到 ${String(raw.snapshotRevision)}）` }
+  }
+  const lastDurableSequence = raw.lastDurableSequence === undefined ? null : raw.lastDurableSequence
+  if (lastDurableSequence !== null && (!isNonNegInt(lastDurableSequence) || lastDurableSequence < 1)) {
+    return { ok: false, detail: '清单的 lastDurableSequence 必须是 null 或 >= 1 的整数' }
+  }
+  // 提交状态：读到的清单必须是 COMMITTED。写了 STAGING（或任何别的值）= 半成品，
+  // 「文件在」不算完成 —— 这正是不能用「ZIP 存在」宣称备份完成的机械实现。
+  const commitState: ManifestCommitState = raw.commitState === undefined ? 'COMMITTED' : (raw.commitState as ManifestCommitState)
+  if (commitState !== 'COMMITTED') {
+    return { ok: false, detail: `清单还没提交（commitState=${String(raw.commitState)}）：半成品不许当有效备份` }
+  }
+  const knownObjectIds = new Set<string>([...documents.map((doc) => doc.id), ...attachments.map((item) => item.id)])
+  const dependencies: ManifestDependency[] = []
+  if (raw.dependencies !== undefined) {
+    if (!Array.isArray(raw.dependencies)) {
+      return { ok: false, detail: '清单的 dependencies 必须是数组' }
+    }
+    for (const item of raw.dependencies) {
+      if (!isPlainObject(item) || !isNonEmptyString(item.from) || !isNonEmptyString(item.to)) {
+        return { ok: false, detail: '清单里的依赖条目必须是 { from, to } 非空字符串' }
+      }
+      if (!knownObjectIds.has(item.from) || !knownObjectIds.has(item.to)) {
+        return { ok: false, detail: `清单里的依赖 ${item.from} → ${item.to} 指向清单外的对象（悬空引用）` }
+      }
+      dependencies.push({ from: item.from, to: item.to })
+    }
+  }
+  const dependsOnOf = (id: string): readonly string[] =>
+    dependencies.filter((dependency) => dependency.from === id).map((dependency) => dependency.to).sort()
+  const derivedObjects: ManifestObjectRef[] = [
+    ...documents.map((doc) => ({
+      id: doc.id,
+      kind: 'document' as const,
+      entry: doc.entry,
+      bytes: doc.bytes,
+      sha256: doc.sha256,
+      dependsOn: dependsOnOf(doc.id),
+    })),
+    ...attachments.map((item) => ({
+      id: item.id,
+      kind: 'attachment' as const,
+      entry: item.entry,
+      bytes: item.bytes,
+      sha256: item.sha256,
+      dependsOn: dependsOnOf(item.id),
+    })),
+  ]
+  const derivedBytes = derivedObjects.reduce((sum, object) => sum + object.bytes, 0)
+  if (raw.objects !== undefined) {
+    if (!Array.isArray(raw.objects) || raw.objects.length !== derivedObjects.length) {
+      return { ok: false, detail: '清单的 objects 表与 documents / attachments 条目数不一致' }
+    }
+    const declared = new Map<string, Record<string, unknown>>()
+    for (const item of raw.objects) {
+      if (!isPlainObject(item) || !isNonEmptyString(item.id) || !isNonEmptyString(item.sha256)) {
+        return { ok: false, detail: '清单 objects 表里的条目缺少 id / sha256' }
+      }
+      declared.set(item.id, item)
+    }
+    for (const object of derivedObjects) {
+      const entry = declared.get(object.id)
+      if (entry === undefined) {
+        return { ok: false, detail: `清单 objects 表缺对象 ${object.id}` }
+      }
+      if (entry.sha256 !== object.sha256 || entry.bytes !== object.bytes || entry.entry !== object.entry) {
+        return { ok: false, detail: `清单 objects 表里 ${object.id} 的摘要/长度/条目名与 documents 或 attachments 不一致` }
+      }
+      const declaredDeps = Array.isArray(entry.dependsOn) ? [...(entry.dependsOn as unknown[])].map(String).sort() : []
+      if (declaredDeps.join('\u0000') !== object.dependsOn.join('\u0000')) {
+        return { ok: false, detail: `清单 objects 表里 ${object.id} 的依赖与顶层 dependencies 不一致` }
+      }
+    }
+  }
+  const recordCounts = { documents: documents.length, attachments: attachments.length, bytes: derivedBytes }
+  if (raw.recordCounts !== undefined) {
+    if (!isPlainObject(raw.recordCounts)) {
+      return { ok: false, detail: '清单的 recordCounts 必须是对象' }
+    }
+    const declared = raw.recordCounts as Record<string, unknown>
+    if (
+      declared.documents !== recordCounts.documents ||
+      declared.attachments !== recordCounts.attachments ||
+      declared.bytes !== recordCounts.bytes
+    ) {
+      return { ok: false, detail: '清单的 recordCounts 与实际条目数 / 总字节数不符' }
+    }
+  }
+  const encryption =
+    raw.encryption === undefined
+      ? { algorithm: encrypted ? BACKUP_CIPHER_ALGO : 'none', keyVersion: encrypted ? (crypto as ManifestCrypto).keyVersion : null }
+      : raw.encryption
+  if (
+    !isPlainObject(encryption) ||
+    !isNonEmptyString((encryption as Record<string, unknown>).algorithm) ||
+    ((encryption as Record<string, unknown>).keyVersion !== null &&
+      !isNonNegInt((encryption as Record<string, unknown>).keyVersion))
+  ) {
+    return { ok: false, detail: '清单的 encryption 必须是 { algorithm, keyVersion }（keyVersion 可为 null）' }
+  }
   const manifest: BackupManifest = {
+    formatVersion,
     schemaVersion: MANIFEST_SCHEMA_VERSION,
+    backupId,
     id: raw.id,
+    parentBackupId,
+    generation,
+    scopeId,
     createdAt: raw.createdAt,
+    snapshotRevision,
+    lastDurableSequence,
+    recordCounts,
+    counts: { documents: recordCounts.documents, attachments: recordCounts.attachments },
+    objects: derivedObjects,
+    dependencies,
+    commitState,
+    encryption: {
+      algorithm: (encryption as { algorithm: string }).algorithm,
+      keyVersion: (encryption as { keyVersion: number | null }).keyVersion,
+    },
     encrypted,
     crypto,
     deletedSessions,
     mainArchive: raw.mainArchive,
     attachmentsArchive: (raw.attachmentsArchive as ManifestArchive | null) ?? null,
-    counts: { documents: raw.counts.documents as number, attachments: raw.counts.attachments as number },
     documents,
     attachments,
   }

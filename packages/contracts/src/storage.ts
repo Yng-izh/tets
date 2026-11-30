@@ -88,3 +88,187 @@ export type StorageCapabilities = {
   /** 摘要列表顺序保证。 */
   readonly summaryOrder: 'id-asc' | 'unspecified'
 }
+
+// ───────────────────────────────────────────────────────── 删除墓碑的跨端存储契约（S06）
+
+/**
+ * 删除墓碑的**存储行**契约：Web（IDB）与原生（SQLite）共用这一份形状；语义（什么算已删、
+ * 恢复时怎么判）仍然只在 `packages/core` 的 `deletionContract` 里，两边不各写一套。
+ *
+ * 为什么墓碑行必须自带 `scopeId`：墓碑是「这条数据已经永久没了」的判定材料，而判定只能发生在
+ * **某个账号的视图之内**。行上没有 scope 时，判定方只能把所有墓碑当成「全设备的」——
+ * 于是 A 删掉的会话会把 B 的同名会话一起判死（删别人的数据），或者反过来把 A 的删除事实
+ * 算到 B 头上（复活 A 的正文）。所以「缺 scopeId 的行」不是「默认全局」，而是**不可用**：
+ * {@link normalizeStoredTombstone} 直接抛，调用方据此拒绝恢复（失败关闭）。
+ *
+ * 字段集合（顺序即落盘列序，两端逐列对齐）：
+ *   scopeId / objectId / objectType / kind(object|scope) / deletedAt / revision / schemaVersion
+ */
+export const TOMBSTONE_ROW_SCHEMA_VERSION = 1
+
+export type TombstoneKind = 'object' | 'scope'
+export type TombstoneObjectType = 'session' | 'file' | 'asset'
+
+export type StoredTombstoneRow = {
+  /** 墓碑归属的账号 scope（必须非空；未知 = 不可用，不回落成任何默认账号）。 */
+  readonly scopeId: string
+  /** `kind === 'object'` 时的对象引用（`session:<id>` / `file:<id>` / `asset:<key>`）；scope 墓碑为 `null`。 */
+  readonly objectId: string | null
+  /** `objectId` 的类型段；scope 墓碑为 `null`。 */
+  readonly objectType: TombstoneObjectType | null
+  readonly kind: TombstoneKind
+  readonly deletedAt: number
+  /** 单调修订号：同一 (scope, kind, object) 的墓碑以 deletedAt 最新、其次 revision 最大者为准。 */
+  readonly revision: number
+  readonly schemaVersion: number
+}
+
+export type TombstoneRowCode = 'row-shape' | 'row-scope-missing' | 'row-version'
+
+export class TombstoneRowError extends Error {
+  readonly code: TombstoneRowCode
+
+  constructor(code: TombstoneRowCode, detail: string) {
+    super(`tombstone row (${code}): ${detail}`)
+    this.name = 'TombstoneRowError'
+    this.code = code
+  }
+}
+
+const TOMBSTONE_KINDS: readonly TombstoneKind[] = ['object', 'scope']
+const TOMBSTONE_OBJECT_TYPES: readonly TombstoneObjectType[] = ['session', 'file', 'asset']
+
+const requireText = (raw: unknown, what: string): string => {
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    throw new TombstoneRowError('row-shape', `${what} must be a non-empty string`)
+  }
+  return raw.trim()
+}
+
+const requireFinite = (raw: unknown, what: string): number => {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    throw new TombstoneRowError('row-shape', `${what} must be a finite number`)
+  }
+  return raw
+}
+
+/** 一条墓碑行在存储里的唯一键：`kind|scopeId|objectId`（scope 墓碑的 objectId 段为空）。 */
+export const tombstoneRowKeyOf = (row: StoredTombstoneRow): string =>
+  `${row.kind}|${row.scopeId}|${row.objectId ?? ''}`
+
+/**
+ * 校验并规范化一条墓碑行。落盘字节可能来自旧版本 / 被截断 / 被手改，一律重新校验：
+ * 版本不认识、形状不对、**scope 缺失**都抛（不「按现有字段尽量读」—— 猜字段等于给复活留后门）。
+ */
+export const normalizeStoredTombstone = (raw: unknown): StoredTombstoneRow => {
+  if (raw === null || typeof raw !== 'object') {
+    throw new TombstoneRowError('row-shape', 'tombstone row must be an object')
+  }
+  const source = raw as {
+    scopeId?: unknown
+    objectId?: unknown
+    objectType?: unknown
+    kind?: unknown
+    deletedAt?: unknown
+    revision?: unknown
+    schemaVersion?: unknown
+  }
+  const schemaVersion =
+    source.schemaVersion === undefined ? TOMBSTONE_ROW_SCHEMA_VERSION : requireFinite(source.schemaVersion, 'schemaVersion')
+  if (schemaVersion !== TOMBSTONE_ROW_SCHEMA_VERSION) {
+    throw new TombstoneRowError('row-version', `unsupported tombstone row version ${String(schemaVersion)}`)
+  }
+  // scope 缺失是**不可用**，不是「全局」：见文件头注释。
+  if (typeof source.scopeId !== 'string' || source.scopeId.trim() === '') {
+    throw new TombstoneRowError('row-scope-missing', 'tombstone row does not identify an account scope')
+  }
+  const scopeId = source.scopeId.trim()
+  if (typeof source.kind !== 'string' || !TOMBSTONE_KINDS.includes(source.kind as TombstoneKind)) {
+    throw new TombstoneRowError('row-shape', 'tombstone kind must be object or scope')
+  }
+  const kind = source.kind as TombstoneKind
+  const deletedAt = requireFinite(source.deletedAt, 'deletedAt')
+  const revision = requireFinite(source.revision === undefined ? 1 : source.revision, 'revision')
+  if (revision < 1) {
+    throw new TombstoneRowError('row-shape', 'revision must be >= 1')
+  }
+  if (kind === 'scope') {
+    if (source.objectId !== null && source.objectId !== undefined) {
+      throw new TombstoneRowError('row-shape', 'scope tombstone row must not carry an object id')
+    }
+    return { scopeId, objectId: null, objectType: null, kind, deletedAt, revision, schemaVersion }
+  }
+  const objectId = requireText(source.objectId, 'objectId')
+  const at = objectId.indexOf(':')
+  if (at <= 0 || at === objectId.length - 1) {
+    throw new TombstoneRowError('row-shape', `objectId ${objectId} is not a session:/file:/asset: ref`)
+  }
+  const objectType = objectId.slice(0, at)
+  if (!TOMBSTONE_OBJECT_TYPES.includes(objectType as TombstoneObjectType)) {
+    throw new TombstoneRowError('row-shape', `objectId ${objectId} has an unknown object type`)
+  }
+  const declared = source.objectType
+  if (declared !== null && declared !== undefined && declared !== objectType) {
+    throw new TombstoneRowError('row-shape', `objectType ${String(declared)} does not match objectId ${objectId}`)
+  }
+  return { scopeId, objectId, objectType: objectType as TombstoneObjectType, kind, deletedAt, revision, schemaVersion }
+}
+
+/**
+ * 同一键只留一条：`deletedAt` 更大者为准（删除事实以最后一次为准），时间相同取 revision 更大者。
+ * 去重放在契约里而不是各自的存储里，两端的「读出来几条」才不会悄悄不一致。
+ */
+export const mergeTombstoneRows = (rows: readonly StoredTombstoneRow[]): StoredTombstoneRow[] => {
+  const byKey = new Map<string, StoredTombstoneRow>()
+  for (const row of rows) {
+    const key = tombstoneRowKeyOf(row)
+    const current = byKey.get(key)
+    if (
+      current === undefined ||
+      row.deletedAt > current.deletedAt ||
+      (row.deletedAt === current.deletedAt && row.revision > current.revision)
+    ) {
+      byKey.set(key, row)
+    }
+  }
+  return [...byKey.values()].sort((a, b) => tombstoneRowKeyOf(a).localeCompare(tombstoneRowKeyOf(b)))
+}
+
+/**
+ * 某个 scope 眼里的墓碑视图：**同时**给出「整个 scope 是否已被擦除」与「该 scope 下已删的对象」。
+ *
+ * 为什么不能只返回 objectId 列表：scope 墓碑（注销擦除）不带 objectId，只取 objectId 就等于把
+ * 「这个账号整个没了」读成「这个账号什么都没删」，恢复随即把整份旧归档装回来（B12 的失效形态）。
+ * 另一侧，把别的 scope 的行悄悄并进来同样致命：所以 `foreignScopeRows` 如实计数，调用方可以据此
+ * 拒绝（宁可挡住，也不许拿别人的删除事实判自己的数据）。
+ */
+export type ScopeTombstoneView = {
+  readonly scopeId: string
+  /** 该 scope 有 scope 级墓碑：整 scope 视为已擦除。 */
+  readonly scopeErased: boolean
+  /** 该 scope 下已删除的对象引用（`session:<id>` 形式，已去重排序）。 */
+  readonly objectIds: readonly string[]
+  /** 同上，去掉 `session:` 前缀的会话 id（恢复判定直接比这个）。 */
+  readonly sessionIds: readonly string[]
+  /** 读到的、属于别的 scope 的行数（>0 说明这次读取的输入本身有问题）。 */
+  readonly foreignScopeRows: number
+}
+
+export const scopeTombstoneView = (rows: readonly unknown[], scopeId: string): ScopeTombstoneView => {
+  const wanted = requireText(scopeId, 'scopeId')
+  const own: StoredTombstoneRow[] = []
+  let foreignScopeRows = 0
+  for (const raw of rows) {
+    const row = normalizeStoredTombstone(raw)
+    if (row.scopeId === wanted) {
+      own.push(row)
+    } else {
+      foreignScopeRows += 1
+    }
+  }
+  const merged = mergeTombstoneRows(own)
+  const scopeErased = merged.some((row) => row.kind === 'scope')
+  const objectIds = [...new Set(merged.map((row) => row.objectId).filter((id): id is string => id !== null))].sort()
+  const sessionIds = objectIds.filter((id) => id.startsWith('session:')).map((id) => id.slice('session:'.length))
+  return { scopeId: wanted, scopeErased, objectIds, sessionIds: [...new Set(sessionIds)].sort(), foreignScopeRows }
+}

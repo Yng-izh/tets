@@ -68,7 +68,23 @@ import { getReplyText } from '../../../../../src/services/chat/pure/reply.js'
 import type { HashFn } from '../../../../../src/services/chat/protection/types.js'
 import type { AssistantMessage, FileAttachment, Message, Session, UserMessage } from '../../../../../src/services/contracts/chat.js'
 import type { FeaturePorts } from '../featurePorts.js'
-import { createStagingJournal, removeTree, type StagingJournalPort } from './dataProtectionDeps.js'
+import {
+  applyUndoRecord,
+  collectBeforeImages,
+  createHighRiskTxn,
+  createStagingJournal,
+  DEFAULT_PROTECT_WINDOW_MS,
+  settleAllPending,
+  settlePendingJournal,
+  summarizeSettlements,
+  type BeforeImageQuery,
+  type BeforeImageRead,
+  type HighRiskTxn,
+  type StagingJournalPort,
+  type TxnHook,
+  type TxnSettlement,
+  type UndoRecord,
+} from '@jingluo/core/data-protection'
 
 /** 默认暂存区根目录（导入与恢复各占一份 journal，互不覆盖）。 */
 export const DEFAULT_IMPORT_STAGING_DIR = 'import-staging'
@@ -179,22 +195,18 @@ export type MobileHistoryDepsInput = {
   readonly stagingDir?: string
   readonly now?: () => number
   readonly rename?: AtomicRenamePort
+  /** 关键步骤注入点（生产不注入）：单测用它模拟「进程死在第 N 步之后」。 */
+  readonly txnHook?: TxnHook
 }
 
 const encode = (text: string): Uint8Array => new TextEncoder().encode(text)
-const decode = (bytes: Uint8Array): string => new TextDecoder().decode(bytes)
 
 const describe = (error: unknown): string =>
   (error instanceof Error ? error.message : String(error)).slice(0, 200)
 
-type UndoSession = { readonly id: string; readonly existed: boolean; readonly session: Session | null }
-type UndoAttachment = { readonly id: string; readonly existed: boolean; readonly meta: AttachmentMeta | null }
-type UndoRecord = {
-  readonly schema: 1
-  readonly txId: string
-  readonly sessions: readonly UndoSession[]
-  readonly attachments: readonly UndoAttachment[]
-}
+// 撤销记录的类型只有一份：`@jingluo/core/data-protection` 的 `UndoRecord`（entries 口径，
+// 覆盖会话/附件元数据/原件字节/草稿/设置/素材/记忆，并带保护窗口 protectUntil）。
+// 本文件早期那份 `{sessions, attachments}` 的局部形状已删除 —— 两套形状正是「导入漏撤原件」的根。
 
 /** 结清结果（启动闸门与导入入口共用同一份口径；装配层据此写启动日志）。 */
 export type ImportSettlement = {
@@ -208,12 +220,21 @@ export type ImportSettlement = {
  */
 export type ImportRecoveryInput = {
   readonly sessionStore: Pick<SessionStorePort, 'saveSession' | 'deleteSession'>
-  readonly attachmentPorts?: Pick<AttachmentPorts, 'readMeta' | 'writeMeta' | 'readOriginal' | 'writeOriginal'>
+  /**
+   * `deleteMeta` / `deleteOriginal` 只在**撤销「本次新增的记录」**时才用到：
+   * 缺了它们，该撤销项就撤不掉 —— 那时协议保留 `applying`（如实报残留），不假装回滚成功。
+   */
+  readonly attachmentPorts?: Pick<AttachmentPorts, 'readMeta' | 'writeMeta' | 'readOriginal' | 'writeOriginal'> & {
+    readonly deleteMeta?: (attachmentId: string) => Promise<void>
+    readonly deleteOriginal?: (attachmentId: string) => Promise<void>
+  }
   readonly files: FilePort
   readonly scopeId: string | (() => string)
   readonly stagingDir?: string
   readonly now?: () => number
   readonly rename?: AtomicRenamePort
+  /** 摘要端口：只在写入前像 blob（旧原件字节）时需要；纯结清路径不要求接线。 */
+  readonly hash?: HashFn
 }
 
 /**
@@ -223,11 +244,16 @@ export type ImportRecoveryInput = {
  * 「什么状态算结清干净」「补偿失败要不要标 rolled-back」迟早会漂成两套口径 ——
  * 而这两个口径的分歧正是「半截数据被当成已回滚」的来源。
  */
+const notWiredHash = async (): Promise<string> => {
+  throw new Error('结清不需要重算摘要：这条 hash 端口未接线（只有写入前像 blob 时才需要）')
+}
+
 const createImportJournalKit = (input: ImportRecoveryInput) => {
   const now = input.now ?? Date.now
   const scopeOf = typeof input.scopeId === 'function' ? input.scopeId : () => input.scopeId as string
   const rename = input.rename ?? createFilePortRename(input.files)
   const stagingRoot = input.stagingDir ?? DEFAULT_IMPORT_STAGING_DIR
+  const hash = input.hash ?? notWiredHash
 
   /**
    * journal 路径**每次调用都按当前 scope 重新解析**（不缓存死一个账号的目录）：
@@ -260,127 +286,100 @@ const createImportJournalKit = (input: ImportRecoveryInput) => {
     },
   }
 
-  const undoPathOf = (txId: string): string => journal.pathOf(`undo/${txId}.json`)
-
-  const readUndo = async (txId: string): Promise<UndoRecord | undefined> => {
-    try {
-      const parsed: unknown = JSON.parse(decode(await input.files.readBytes(undoPathOf(txId))))
-      if (typeof parsed === 'object' && parsed !== null && (parsed as UndoRecord).schema === 1) {
-        return parsed as UndoRecord
+  /**
+   * 导入的撤销执行器：会话（前像回写 / 新增删除）、附件元数据（前像回写 / 新增删除）、
+   * 附件原件（旧字节回写 / 新增删除）。每一项失败都**如实返回**（协议据此保留 applying），
+   * 不吞、不跳过。
+   */
+  const applyUndoEntries = async (record: UndoRecord): Promise<readonly string[]> =>
+    applyUndoRecord(record, async (entry) => {
+      switch (entry.kind) {
+        case 'session': {
+          if (entry.existed && entry.before !== null) {
+            await input.sessionStore.saveSession(entry.before as Session)
+            return
+          }
+          await input.sessionStore.deleteSession(entry.id)
+          return
+        }
+        case 'attachment-meta': {
+          if (entry.existed && entry.before !== null) {
+            if (input.attachmentPorts === undefined) {
+              throw new Error('附件端口未接线，前像写不回去')
+            }
+            await input.attachmentPorts.writeMeta(entry.before as AttachmentMeta)
+            return
+          }
+          const deleteMeta = input.attachmentPorts?.deleteMeta
+          if (deleteMeta === undefined) {
+            throw new Error('本次新增的附件元数据无法删除（附件端口缺 deleteMeta）')
+          }
+          await deleteMeta(entry.id)
+          return
+        }
+        case 'attachment-original': {
+          if (input.attachmentPorts === undefined) {
+            throw new Error('附件端口未接线，原件撤不回去')
+          }
+          if (entry.existed) {
+            if (entry.blobPath === undefined) {
+              throw new Error('前像里没有旧原件字节（blobPath 缺失）')
+            }
+            const bytes = await input.files.readBytes(entry.blobPath)
+            await input.attachmentPorts.writeOriginal(entry.id, bytes)
+            return
+          }
+          const deleteOriginal = input.attachmentPorts.deleteOriginal
+          if (deleteOriginal === undefined) {
+            throw new Error('本次新增的原件无法删除（附件端口缺 deleteOriginal）')
+          }
+          await deleteOriginal(entry.id)
+          return
+        }
+        case 'draft':
+        case 'settings':
+        case 'app-asset':
+        case 'session-memory':
+        case 'record': {
+          throw new Error(`导入事务不该出现 ${entry.kind} 类撤销项（导入只写会话与附件）`)
+        }
       }
-      return undefined
-    } catch {
-      return undefined
-    }
-  }
-
-  const writeUndo = async (record: UndoRecord): Promise<void> => {
-    await input.files.writeBytes(undoPathOf(record.txId), encode(JSON.stringify(record)))
-  }
-
-  const removeUndo = async (txId: string): Promise<void> => {
-    try {
-      await input.files.remove(undoPathOf(txId))
-    } catch {
-      // 删不掉就留着（证据，不影响正确性）
-    }
-  }
+    })
 
   /**
-   * 按撤销记录**真的撤销已落盘的写入**（P0-05 第 2 条）：
-   *   · 会话：有前像 ⇒ 写回前像；本次新建的 ⇒ 删除；
-   *   · 附件元数据：有前像 ⇒ 写回前像（`AttachmentPorts` 没有 deleteMeta，见报告）。
-   * 逐项做、逐项收集问题：一项失败不跳过其余项 —— 能撤多少撤多少，剩下的如实报出来。
+   * 结清（幂等）：实现只有一处 —— core 的 `settlePendingJournal`（恢复/导入/迁移/批删共用）。
+   * 语义见文件头「断点续作」：`applying` 撤不干净就保留 applying 并抛错，绝不标 `rolled-back`。
    */
-  const applyUndo = async (record: UndoRecord): Promise<readonly string[]> => {
-    const problems: string[] = []
-    for (const item of record.attachments) {
-      if (item.existed && item.meta !== null && input.attachmentPorts !== undefined) {
-        try {
-          await input.attachmentPorts.writeMeta(item.meta)
-        } catch (error) {
-          problems.push(`undo-attachment:${item.id}: ${describe(error)}`)
-        }
-      }
-    }
-    for (const item of record.sessions) {
-      try {
-        if (item.existed && item.session !== null) {
-          await input.sessionStore.saveSession(item.session)
-        } else {
-          await input.sessionStore.deleteSession(item.id)
-        }
-      } catch (error) {
-        problems.push(`undo-session:${item.id}: ${describe(error)}`)
-      }
-    }
-    return problems
-  }
-
-  /** 结清（幂等）：见文件头「断点续作」那一节的状态语义。 */
-  const settle = async (): Promise<ImportSettlement> => {
-    const record = await journal.read()
-    if (record === null) {
-      return { state: 'none', note: '没有未完成的导入事务' }
-    }
-    if (record.state === 'committed') {
-      return { state: 'committed', note: `上次导入（${record.txId}）已提交，无需结清` }
-    }
-    if (record.state === 'rolled-back') {
-      return { state: 'rolled-back', note: `上次导入（${record.txId}）已回滚，无残留` }
-    }
-    if (record.state !== 'applying') {
-      // staged / 其它：激活还没开始，主库一个字节都没动，标回滚即可（不需要撤销记录）。
-      await journal.write({
-        ...record,
-        state: 'rolled-back',
-        updatedAt: now(),
-        note: '上次导入未进入激活阶段，主库未动',
-      })
-      return { state: 'rolled-back', note: `上次导入（${record.txId}）停在 ${record.state}，主库未动，已标回滚` }
-    }
-
-    const undo = await readUndo(record.txId)
-    if (undo === undefined) {
-      // 撤销记录缺失 = 不知道该撤什么。不标 rolled-back（标了就是假装干净），直接拒绝。
-      throw new Error(
-        `导入事务 ${record.txId} 停在 applying 但撤销记录缺失：主库可能处于半截状态，拒绝继续` +
-          '（journal 保持 applying，下次启动/下次导入会再次拒绝）',
-      )
-    }
-    const problems = await applyUndo(undo)
-    if (problems.length > 0) {
-      // 关键：补偿失败**不**写 rolled-back。写了的话下一次结清会读到「已回滚」直接放行，
-      // 用户就在半截数据上继续写 —— 这正是复审指出的「事后补偿不够」的翻版。
-      await journal.write({
-        ...record,
-        state: 'applying',
-        updatedAt: now(),
-        note: `结清有 ${problems.length} 项失败（保留 applying 以便下次重试）：${problems.join('; ')}`,
-      })
-      throw new Error(`上次导入结清有残留：${problems.join('; ')}`)
-    }
-    await journal.write({
-      ...record,
-      state: 'rolled-back',
-      updatedAt: now(),
-      note: '判定上次导入未提交，已按撤销记录回滚',
+  const settle = async (): Promise<TxnSettlement> =>
+    settlePendingJournal({
+      journal: journalOf(),
+      files: input.files,
+      hash,
+      now,
+      applyUndo: applyUndoEntries,
     })
-    await removeUndo(record.txId)
-    return { state: 'rolled-back', note: `上次导入（${record.txId}）停在 applying，已按撤销记录回滚` }
-  }
 
-  return { journal, readUndo, writeUndo, removeUndo, applyUndo, settle }
+  return { journal, applyUndoEntries, settle }
 }
 
 /**
- * 启动闸门（P0-05 复审第 2 条）：**在开放任何业务写入之前**结清上次停在 `applying` 的导入事务。
+ * 启动闸门（**统一**版）：结清**所有**高风险事务 —— 导入 + 恢复 + 迁移 + 批删。
  *
- * 调用时点由装配层负责（`assembleFullMobileEnvironment` 里，交出任一 feature 端口之前）。
- * 语义是失败关闭：结清不清就抛错，调用方必须拒绝进入正常模式，不许「先让用户用着，后台再说」。
+ * 缺陷（复审第 4 条）：旧版只 `settlePendingImport()`，恢复事务停在 `applying` 时启动照样放行。
+ * 现在恢复侧在装配 `createMobileDataProtectionDeps` 时把自己的结清器登记进
+ * core 的 settlement 表（见 `registerSettlementParticipant`），这里用同一个
+ * `settleAllPending()` 一起跑 —— 两套语义不可能再分叉。
+ *
+ * 语义仍是失败关闭：任何一个结清器不清就抛错，装配层据此拒绝进入正常模式。
  */
-export const settlePendingImport = async (input: ImportRecoveryInput): Promise<ImportSettlement> =>
-  createImportJournalKit(input).settle()
+export const settlePending = async (input: ImportRecoveryInput): Promise<TxnSettlement> => {
+  const importSettlement = await createImportJournalKit(input).settle()
+  const others = await settleAllPending()
+  return summarizeSettlements([importSettlement, ...others])
+}
+
+/** 历史名字（装配层按它调用）：语义已升级为「结清所有高风险事务」。 */
+export const settlePendingImport = settlePending
 
 export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeaturePorts['history'] => {
   const now = input.now ?? Date.now
@@ -417,7 +416,7 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
    * 不允许「启动时按一套判、导入时按另一套判」。
    */
   const kit = createImportJournalKit(input)
-  const { writeUndo, removeUndo, applyUndo } = kit
+  const { applyUndoEntries } = kit
 
   const beginTransaction = async (): Promise<ImportTransaction> => {
     const journal = kit.journal
@@ -428,12 +427,10 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
     const stagedSessions = new Map<string, ArchiveSession>()
     const stagedAttachments = new Map<string, AttachmentMeta>()
     const stagedOriginals = new Map<string, Uint8Array>()
-    const stagingBase = journal.pathOf(`staging/${txId}`)
 
     let state: 'open' | 'committed' | 'rolled-back' = 'open'
-    let applied = false
-    let undo: UndoRecord | null = null
-    let planDigest = ''
+    /** 事务本体（协议句柄）：只有 commit() 真正开始写主库时才建。 */
+    let txn: HighRiskTxn | null = null
 
     const rollback = async (): Promise<void> => {
       if (state === 'rolled-back') {
@@ -443,30 +440,18 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
         // 已提交的事务不在这里撤销：上游不会这么调；真撤销要另开一次导入。
         throw new Error('导入事务已提交，不能用 rollback() 撤销（请重新导入覆盖）')
       }
-      const problems = undo === null ? [] : await applyUndo(undo)
-      if (applied || undo !== null) {
-        await journal.write({
-          schema: 1,
-          operation: 'import',
-          scopeId: scopeOf(),
-          txId,
-          targetId: txId,
-          state: 'rolled-back',
-          startedAt: now(),
-          updatedAt: now(),
-          objectCount: stagedSessions.size + stagedAttachments.size + stagedOriginals.size,
-          planDigest,
-          note: problems.length === 0 ? '导入失败已回滚' : `导入回滚有残留：${problems.join('; ')}`,
-        })
+      if (txn === null) {
+        // 还没激活（暂存都没开始）：主库一个字节都没动。
+        state = 'rolled-back'
+        return
       }
-      if (undo !== null) {
-        await removeUndo(txId)
-      }
-      await removeTree(input.files, stagingBase)
+      const outcome = await txn.rollback('导入失败')
       state = 'rolled-back'
-      applied = false
-      if (problems.length > 0) {
-        throw new Error(`导入回滚有残留：${problems.join('; ')}`)
+      if (!outcome.ok) {
+        // 回滚有残留 ⇒ 保留 applying + 撤销记录（协议已写好 journal），如实抛错。
+        throw new Error(
+          `导入回滚有残留 ${outcome.problems.length} 项（journal 保留 applying，下次启动继续结清）：${outcome.problems.join('; ')}`,
+        )
       }
     }
 
@@ -474,113 +459,100 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
       if (state !== 'open') {
         throw new Error(`导入事务状态是 ${state}，不能重复提交`)
       }
-      const objects: { id: string; path: string; bytes: Uint8Array; sha256: string }[] = []
-      const stage = async (id: string, bytes: Uint8Array): Promise<void> => {
-        const path = `${stagingBase}/${objects.length.toString().padStart(4, '0')}.bin`
-        const sha256 = (await input.hash(bytes)).toLowerCase()
-        await input.files.writeBytes(path, bytes)
-        objects.push({ id, path, bytes, sha256 })
-      }
+      const created = createHighRiskTxn({
+        operation: 'import',
+        scopeId: scopeOf(),
+        txId,
+        targetId: txId,
+        journal,
+        files: input.files,
+        hash: input.hash,
+        now,
+        applyUndo: applyUndoEntries,
+        ...(input.txnHook === undefined ? {} : { hook: input.txnHook }),
+      })
+      txn = created
 
       try {
         // ① 暂存：全部对象写进暂存区（主库未动）
-        for (const [id, session] of stagedSessions.entries()) {
-          await stage(`session:${id}`, encode(JSON.stringify(session)))
-        }
-        for (const [id, meta] of stagedAttachments.entries()) {
-          await stage(`attachment-meta:${id}`, encode(JSON.stringify(meta)))
-        }
-        for (const [id, bytes] of stagedOriginals.entries()) {
-          await stage(`attachment-original:${id}`, bytes)
-        }
-        planDigest = (await input.hash(encode(JSON.stringify(objects.map((item) => `${item.id}:${item.sha256}`))))).toLowerCase()
+        const staged = await created.stageObjects([
+          ...[...stagedSessions.entries()].map(([id, session]) => ({
+            id: `session:${id}`,
+            bytes: encode(JSON.stringify(session)),
+          })),
+          ...[...stagedAttachments.entries()].map(([id, meta]) => ({
+            id: `attachment-meta:${id}`,
+            bytes: encode(JSON.stringify(meta)),
+          })),
+          ...[...stagedOriginals.entries()].map(([id, bytes]) => ({ id: `attachment-original:${id}`, bytes })),
+        ])
 
-        await journal.write({
-          schema: 1,
-          operation: 'import',
-          scopeId: scopeOf(),
-          txId,
-          targetId: txId,
-          state: 'staged',
-          startedAt: now(),
-          updatedAt: now(),
-          objectCount: objects.length,
-          planDigest,
-          note: '暂存区已写入，主库未动',
+        // ② journal `staged`
+        await created.markStaged({
+          objectCount: staged.length,
+          planDigest: (
+            await input.hash(encode(JSON.stringify(staged.map((item) => `${item.id}:${item.sha256}`))))
+          ).toLowerCase(),
         })
 
-        // ② 校验：逐对象回读、比 sha256 与字节数（不通过就不激活）
-        const problems: string[] = []
-        for (const item of objects) {
-          try {
-            const back = await input.files.readBytes(item.path)
-            if (back.length !== item.bytes.length) {
-              problems.push(`${item.id}: 暂存字节数 ${back.length} ≠ ${item.bytes.length}`)
-              continue
-            }
-            if ((await input.hash(back)).toLowerCase() !== item.sha256) {
-              problems.push(`${item.id}: 暂存 sha256 与计划不符`)
-            }
-          } catch (error) {
-            problems.push(`${item.id}: 暂存区读不回来（${describe(error)}）`)
-          }
-        }
-        if (problems.length > 0) {
-          throw new Error(`暂存区校验失败：${problems.join('; ')}`)
-        }
+        // ③ 校验：逐对象回读、比 sha256 与字节数（不通过就不激活）
+        await created.verifyStaged(staged)
 
-        // ③ 撤销记录（前像）必须在写主库之前落盘
-        const sessionIds = [...stagedSessions.keys()]
-        const attachmentIds = [...stagedAttachments.keys()]
-        undo = {
-          schema: 1,
-          txId,
-          sessions: await Promise.all(
-            sessionIds.map(async (id) => {
-              let before: Session | undefined
-              try {
-                before = await input.sessionStore.loadSession(id)
-              } catch {
-                before = undefined
-              }
-              return { id, existed: before !== undefined, session: before ?? null }
-            }),
-          ),
-          attachments: await Promise.all(
-            attachmentIds.map(async (id) => {
-              let before: AttachmentMeta | undefined
-              try {
-                before = await input.attachmentPorts?.readMeta(id)
-              } catch {
-                before = undefined
-              }
-              return { id, existed: before !== undefined, meta: before ?? null }
-            }),
-          ),
-        }
-        await writeUndo(undo)
-        await journal.write({
+        // ④ 前像：读失败即**终止**（不把异常当成「记录不存在」）
+        const queries: BeforeImageQuery[] = [
+          ...[...stagedSessions.keys()].map((id): BeforeImageQuery => ({ kind: 'session', id })),
+          ...[...stagedAttachments.keys()].map((id): BeforeImageQuery => ({ kind: 'attachment-meta', id })),
+          ...[...stagedOriginals.keys()].map((id): BeforeImageQuery => ({ kind: 'attachment-original', id })),
+        ]
+        const entries = await collectBeforeImages({
+          queries,
+          undo: created.undo,
+          read: async (query): Promise<BeforeImageRead> => {
+            if (query.kind === 'session') {
+              const session = await input.sessionStore.loadSession(query.id)
+              return session === undefined ? { existed: false } : { existed: true, before: session }
+            }
+            if (query.kind === 'attachment-meta') {
+              const meta = await input.attachmentPorts?.readMeta(query.id)
+              return meta === undefined ? { existed: false } : { existed: true, before: meta }
+            }
+            if (query.kind === 'attachment-original') {
+              const bytes = await input.attachmentPorts?.readOriginal(query.id)
+              return bytes === undefined ? { existed: false } : { existed: true, before: null, blob: bytes }
+            }
+            throw new Error(`导入事务不采这类前像：${query.kind}`)
+          },
+        })
+        await created.point('before-images')
+
+        // ⑤ 撤销记录 + journal `applying`（必须在写主库之前都落盘）
+        await created.markApplying({
           schema: 1,
           operation: 'import',
-          scopeId: scopeOf(),
           txId,
-          targetId: txId,
-          state: 'applying',
-          startedAt: now(),
-          updatedAt: now(),
-          objectCount: objects.length,
-          planDigest,
-          note: '撤销记录已落盘，开始写主库',
+          scopeId: scopeOf(),
+          createdAt: now(),
+          protectUntil: now() + DEFAULT_PROTECT_WINDOW_MS,
+          entries,
         })
 
-        // ④ 激活：原件 → 元数据 → 会话
-        applied = true
+        // ⑥ CAS 原件先发布并校验哈希（旧原件不动：保护窗口内不回收）
         for (const [id, bytes] of stagedOriginals.entries()) {
           if (input.attachmentPorts === undefined) {
             throw new Error(`附件原件 ${id} 无法写入：attachmentPorts 未接线`)
           }
           await input.attachmentPorts.writeOriginal(id, bytes)
+          const back = await input.attachmentPorts.readOriginal(id)
+          if (!(back instanceof Uint8Array)) {
+            throw new Error(`原件 ${id} 写完读不回来`)
+          }
+          if ((await input.hash(back)).toLowerCase() !== (await input.hash(bytes)).toLowerCase()) {
+            throw new Error(`原件 ${id} 回读 sha256 不符`)
+          }
         }
+        await created.point('publish-originals')
+
+        // ⑦ 结构化记录：元数据 → 会话
         for (const meta of stagedAttachments.values()) {
           if (input.attachmentPorts === undefined) {
             throw new Error(`附件元数据 ${meta.id} 无法写入：attachmentPorts 未接线`)
@@ -590,8 +562,9 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
         for (const archiveSession of stagedSessions.values()) {
           await input.sessionStore.saveSession(archiveSessionToSession(archiveSession))
         }
+        await created.point('apply-structured')
 
-        // ⑤ 回读核对：写进去的必须读得回来
+        // ⑧ 回读核对：写进去的必须读得回来
         const verifyProblems: string[] = []
         for (const [id, archiveSession] of stagedSessions.entries()) {
           try {
@@ -620,26 +593,11 @@ export const createMobileHistoryDeps = (input: MobileHistoryDepsInput): FeatureP
         if (verifyProblems.length > 0) {
           throw new Error(`导入后回读核对失败：${verifyProblems.join('; ')}`)
         }
+        await created.point('verify-readback')
 
-        // ⑥ 提交标记
-        const committedAt = now()
-        await journal.write({
-          schema: 1,
-          operation: 'import',
-          scopeId: scopeOf(),
-          txId,
-          targetId: txId,
-          state: 'committed',
-          startedAt: committedAt,
-          updatedAt: committedAt,
-          objectCount: objects.length,
-          planDigest,
-          committedAt,
-          note: `已提交：会话 ${stagedSessions.size}、附件 ${stagedAttachments.size}`,
-        })
+        // ⑨ 提交标记
+        await created.markCommitted(`已提交：会话 ${stagedSessions.size}、附件 ${stagedAttachments.size}`)
         state = 'committed'
-        await removeTree(input.files, stagingBase)
-        await removeUndo(txId)
       } catch (error) {
         // 失败一律回滚（raw error 照常抛出，commitImport 会再调一次 rollback，幂等）
         let rollbackError: unknown

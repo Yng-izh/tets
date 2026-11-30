@@ -230,6 +230,14 @@ export type MobileAccountsDepsInput = {
   readonly onSessionLost?: () => void
   /** P0-06：scope 句柄/视图端口（不给就不校验，见 {@link MobileAccountScopeStorage}）。 */
   readonly scopeStorage?: MobileAccountScopeStorage
+  /**
+   * S06：**要求必须注入** `scopeStorage`（生产装配 = `true`，见 `productionAssembly.ts`）。
+   *
+   * 为什么需要这个开关：没有句柄端口时本层只能做「取消在途任务 + 清内存态」两步，
+   * 切换照样返回成功（`verified: false`）—— 真机上就留下「A 的句柄还开着、scope 已是 B」的
+   * 半切状态，而且从数据本身看不出来。生产装配宁可**装配期就失败关闭**，也不许以这种状态启动。
+   */
+  readonly requireScopeStorage?: boolean
 }
 
 export const createMobileAccountsDeps = (
@@ -243,6 +251,14 @@ export const createMobileAccountsDeps = (
   /** 最近一次 scope 切换的记录（诊断 / 测试用）。 */
   readonly lastScopeSwitch: () => AccountScopeSwitchRecord | null
 } => {
+  // S06：装配失败关闭。缺 scopeStorage = 切号不关/不开/不校验句柄 = 半切，绝不允许静默降级。
+  if (input.requireScopeStorage === true && input.scopeStorage === undefined) {
+    throw new AccountScopeError(
+      'scope-verification-missing',
+      '未注入 scopeStorage 端口（scope 句柄的关闭/打开/校验）：拒绝在「切号不校验」的状态下装配账号层',
+    )
+  }
+
   const store = input.store ?? createMobileAccountSessionStore(input.secureStore)
   const cache = input.cache ?? createAccountCache()
   let latestAccessToken: string | null = null

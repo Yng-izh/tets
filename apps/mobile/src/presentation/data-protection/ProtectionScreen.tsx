@@ -14,7 +14,8 @@ import { ScrollView, StyleSheet, View } from 'react-native'
 import { AppText, Button, Input, contentColumnStyle, itemTestId, pickTokens, useTokens, testId } from '@jingluo/ui-native'
 
 import { formatByteSize } from '../../../../../src/utils/formatBytes.js'
-import type { BackupSpaceView } from './backupSpace.js'
+import type { BackupSpaceView, OperationSpaceView } from './backupSpace.js'
+import { isOperationSpaceView } from './backupSpace.js'
 import type { ProtectionCardRow, ProtectionCardView } from './protectionStatusCard.js'
 import type { RecoveryPointListView } from './recoveryPointsView.js'
 import type { RestoreResultView, RestoreStepView } from './restoreFlow.js'
@@ -112,6 +113,50 @@ const fillSpaceText = (text: string, space: BackupSpaceView): string =>
     .replace(/\{payload\}/g, formatBytes(space.payloadBytes))
     .replace(/\{free\}/g, formatBytes(space.freeBytes))
     .replace(/\{required\}/g, formatBytes(space.requiredBytes))
+
+/**
+ * 空间正文（S08）：预算视图自带 `detailText`（带真实数字、还差多少、缺哪几项）时优先用它 ——
+ * 那是**这次真的算出来的**结论；i18n 模板只兜底「只有负载字节数」的旧入口。
+ */
+const spaceBodyText = (space: BackupSpaceView, t: (key: string) => string): string => {
+  if (isOperationSpaceView(space) && space.detailText !== null) {
+    return space.detailText
+  }
+  return fillSpaceText(t(space.bodyKey), space)
+}
+
+/**
+ * 阻断原因是**互斥**的两条路（S08）：
+ *   · `insufficient` → 引导清理（还差多少，数字写在正文里）；
+ *   · `unknown`      → 引导确认 / 重试探测（说清「读不到的是什么」），**不许**写成「不足」。
+ * 两者在给按钮的 `disabled` 上一致（都不许点），但在文案、色调与建议上必须分开。
+ */
+const spaceBlockedHint = (space: BackupSpaceView): string | null => {
+  if (!isOperationSpaceView(space)) {
+    return null
+  }
+  if (space.blockedBy === 'insufficient') {
+    return space.deltaBytes === null
+      ? '空间不足：请先清理可重建缓存与过期备份后重试。'
+      : `空间不足：还差 ${formatBytes(Math.abs(space.deltaBytes))}，请先清理再重试。`
+  }
+  if (space.blockedBy === 'unknown') {
+    return `无法确认空间是否足够（缺：${space.unknownParts.join('、') || '未知'}）。这不是「空间不足」——重新探测余量后再试。`
+  }
+  return null
+}
+
+/** 预算分项明细：每一项都带「几份」，让用户看得懂「为什么需要这么多」。 */
+const spaceBudgetLines = (space: BackupSpaceView): readonly { id: string; text: string }[] => {
+  if (!isOperationSpaceView(space)) {
+    return []
+  }
+  const view: OperationSpaceView = space
+  return view.lines.map((line) => ({
+    id: line.id,
+    text: `${line.id} · ${line.note} = ${formatBytes(line.bytes)}`,
+  }))
+}
 
 /**
  * 毫秒时间戳 → 本地可读时间 `YYYY-MM-DD HH:mm`。
@@ -245,8 +290,22 @@ export function ProtectionScreen(props: ProtectionScreenProps) {
           {t(space.titleKey)}
         </AppText>
         <AppText variant="caption" tone={space.allow ? 'secondary' : 'danger'} selectable>
-          {fillSpaceText(t(space.bodyKey), space)}
+          {spaceBodyText(space, t)}
         </AppText>
+        {spaceBlockedHint(space) === null ? null : (
+          <AppText variant="caption" tone="danger" selectable>
+            {spaceBlockedHint(space)}
+          </AppText>
+        )}
+        {spaceBudgetLines(space).length === 0 ? null : (
+          <View style={styles.budget}>
+            {spaceBudgetLines(space).map((line) => (
+              <AppText variant="caption" tone="secondary" selectable key={line.id}>
+                {line.text}
+              </AppText>
+            ))}
+          </View>
+        )}
       </View>
 
       {/* B3 恢复点列表（含受保护标记） */}
@@ -506,4 +565,5 @@ const styles = StyleSheet.create({
   point: {
     gap: base.space.xxs,
   },
+  budget: { gap: 2, marginTop: 2 },
 })

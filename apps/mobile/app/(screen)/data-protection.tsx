@@ -30,7 +30,10 @@ import {
   buildProtectionScreenBundle,
   executeBackupNow,
   executeRestoreFlow,
+  probeDataVolume,
+  toDataVolume,
 } from '../../src/presentation/data-protection/protectionRuntime.js'
+import type { DataVolumeReading } from '../../src/presentation/data-protection/protectionRuntime.js'
 import {
   describeProtectionArchiveWiring,
   useProtectionArchive,
@@ -60,6 +63,42 @@ const probeFreeBytes = (): number | null => {
   } catch {
     return null
   }
+}
+
+/**
+ * S08：探测**真实数据体积**（主库正文 + 附件/素材实际字节）。
+ *
+ * 之前这里是 `payloadBytes: 0` —— 零负载永远放行，等于没做预算。现在从会话仓储里逐条读回
+ * 会话与消息里的附件元数据（`files[].size`，附件 id 内容寻址、按 id 去重），算出真实字节数。
+ *
+ * 读不到就如实返回失败（`not-wired` / `unreadable` / `invalid-measurement`），
+ * **不**回落成 0：0 的意思是「库里没有数据」，这和「量不出来」是两件事。
+ * 失败时下游空间判断得到「无法确认」，备份 / 恢复这类高风险操作会被拒绝执行。
+ */
+const probeVolume = async (
+  features: { sessions?: { list?: unknown; open?: unknown } } | null | undefined,
+): Promise<DataVolumeReading> => {
+  const list = features?.sessions?.list
+  const open = features?.sessions?.open
+  if (typeof list !== 'function' || typeof open !== 'function') {
+    return { ok: false, reason: 'not-wired', detail: '会话仓储没有接上：读不到主库与附件的实际字节' }
+  }
+  return probeDataVolume({
+    listSessionIds: async () => {
+      const listed = await (list as () => Promise<{ ok: boolean; value?: readonly { id: string }[] }>)()
+      if (!listed.ok || listed.value === undefined) {
+        throw new Error('会话列表读不出来（store 失败）')
+      }
+      return listed.value.map((summary) => summary.id)
+    },
+    openSession: async (id: string) => {
+      const opened = await (open as (sessionId: string) => Promise<{ ok: boolean; value?: unknown }>)(id)
+      if (!opened.ok) {
+        throw new Error(`会话 ${id} 打不开（store 失败）`)
+      }
+      return opened.value
+    },
+  })
 }
 
 /** 一次动作的可见反馈（成功/失败都要有，绝不「点了什么都不发生」） */
@@ -92,6 +131,8 @@ export default function DataProtectionRoute(): ReactNode {
   const [protectIds, setProtectIds] = useState<readonly string[]>([])
   const [restoreResult, setRestoreResult] = useState<RestoreResultView | null>(null)
   const [freeBytes, setFreeBytes] = useState<number | null>(null)
+  /** 真实数据体积（会话正文 + 附件/素材）；失败态如实保留，界面据此显示「无法确认」 */
+  const [volume, setVolume] = useState<DataVolumeReading | null>(null)
   const [actionNotice, setActionNotice] = useState<ActionNotice | null>(null)
   /** 恢复进行中：确认按钮置灰，避免重复点出两轮写回 */
   const [restoreBusy, setRestoreBusy] = useState(false)
@@ -120,6 +161,12 @@ export default function DataProtectionRoute(): ReactNode {
     let alive = true
     // 每次重读都重新探一次余量：备份 / 恢复之后真实余量变了，缓存旧值等于报假数
     setFreeBytes(probeFreeBytes())
+    // 体积同理：备份 / 恢复之后库里的字节数也变了，不能沿用上一次的量
+    void probeVolume(runtime.container?.features).then((next) => {
+      if (alive) {
+        setVolume(next)
+      }
+    })
     void buildDataProtectionView(deps).then((next) => {
       if (alive) {
         setView(next)
@@ -128,7 +175,7 @@ export default function DataProtectionRoute(): ReactNode {
     return () => {
       alive = false
     }
-  }, [deps])
+  }, [deps, runtime.container])
 
   useEffect(() => reload(), [reload])
 
@@ -143,14 +190,16 @@ export default function DataProtectionRoute(): ReactNode {
         encryption: 'unknown',
         // 真实剩余空间；读不到才是 null（界面如实说「系统没有返回剩余空间」）
         freeBytes,
-        // 没有真实快照大小来源：保持 0，不按历史备份大小猜一个数字
-        payloadBytes: 0,
+        // S08：真实数据体积（主库 + 附件/素材）。读不到就是 null → 空间判断落「无法确认」，
+        // 而不是 0 →「不需要空间」。备份页看的是「备份」这一操作的预算。
+        volume: toDataVolume(volume),
+        operation: 'backup',
         points: pointsInput,
         unreadable,
         protectIds,
         selectedId,
       }),
-    [pointsInput, unreadable, protectIds, selectedId, freeBytes],
+    [pointsInput, unreadable, protectIds, selectedId, freeBytes, volume],
   )
 
   const restoreView: ProtectionRestoreView = useMemo(() => {
@@ -184,7 +233,8 @@ export default function DataProtectionRoute(): ReactNode {
     setActionNotice(null)
     void executeBackupNow({
       freeBytes,
-      payloadBytes: 0,
+      // 真实体积（读不到 = null → 空间判断「无法确认」→ 拒绝备份，不按 0 放行）
+      volume: toDataVolume(volume),
       readOnly: view?.readOnly ?? runtime.readOnly,
       feature: runtime.container?.features.dataProtection ?? null,
     })
@@ -218,13 +268,15 @@ export default function DataProtectionRoute(): ReactNode {
         })
         reload()
       })
-  }, [freeBytes, view?.readOnly, runtime.readOnly, runtime.container, reload])
+  }, [freeBytes, volume, view?.readOnly, runtime.readOnly, runtime.container, reload])
 
   /** 恢复失败码 → 人话：界面上只讲「哪一步没成、现场动没动」，错误码留在 resultView 明细里 */
   const restoreFailureText = (code: string): string => {
     switch (code) {
       case 'read-only':
         return '只读安全模式下不能恢复'
+      case 'space-blocked':
+        return '空间不够或无法确认剩余空间：恢复没有开始，现场未被改动'
       case 'not-found':
         return '这一代恢复点已经不在了'
       case 'not-usable':
@@ -260,6 +312,8 @@ export default function DataProtectionRoute(): ReactNode {
       previouslyProtected: protectIds,
       readOnly: view?.readOnly ?? runtime.readOnly,
       feature: runtime.container?.features.dataProtection ?? null,
+      // S08：恢复是高风险操作（覆盖现场），先按真实体积 + 剩余空间过闸
+      space: { volume: toDataVolume(volume), freeBytes },
       runSafetyBackup: async () => {
         if (!runtime.container) {
           return { ok: true }
@@ -294,7 +348,7 @@ export default function DataProtectionRoute(): ReactNode {
     }).finally(() => {
       setRestoreBusy(false)
     })
-  }, [selectedId, restoreBusy, restoreView.plan, pointsInput, unreadable, protectIds, view?.readOnly, runtime.readOnly, runtime.container, reload])
+  }, [selectedId, restoreBusy, restoreView.plan, pointsInput, unreadable, protectIds, view?.readOnly, runtime.readOnly, runtime.container, reload, volume, freeBytes])
 
   /**
    * L4 加密归档：口令 → 加密 → 系统分享（导出）/ 选文件 → 口令 → 预览 → 确认（导入）。

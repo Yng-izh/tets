@@ -243,3 +243,285 @@ export const requiresSafetyBackupBeforeRestore = (input: SafetyBackupGateInput):
     detail: `本机有 ${Math.floor(capturable)} 个对象可备份：恢复前先做一份安全备份（保留 ${KEEP_SAFETY_DEFAULT} 份）`,
   }
 }
+
+// ───────────────────────────────────── S08：安全回收（GC）—— 只清可重建项，绝不碰正文与在用原件
+
+/**
+ * 回收候选的**类别**。前三个是「可以清」的，后三个是「任何情况下都不许清」的 ——
+ * 把「不许清」也做成一个类别而不是「调用方自觉不要传」，是为了让越界传参在用例里直接变红：
+ * 传进来也只会得到 `category-protected`，不会被删。
+ */
+export type ReclaimCategory =
+  /** 可重建缓存（缩略图、全文索引、预览、token 计数…）：重建一次就有，删了不丢信息 */
+  | 'rebuildable-cache'
+  /** 临时文件（`x.tmp`、导入落地的中间包）：只有在**确认没有任何依赖**时才可以清 */
+  | 'temp-file'
+  /** 旧备份文件：只有满足保留策略（超额）且不在保护集里才可以清 */
+  | 'old-backup'
+  /** 用户正文（会话 / 消息 / 草稿 / 记忆）：**永不回收** */
+  | 'user-content'
+  /** 附件原件 / 用户素材：**永不回收**（哪怕当前看不出引用 —— 引用计数漏一次就是永久丢件） */
+  | 'original'
+  /** 迁移中的源库 / journal / 暂存：**永不回收**（未完成的迁移必须能继续或安全回退） */
+  | 'migration-data'
+
+export type ReclaimRefs = {
+  readonly sessions?: readonly string[] | null
+  readonly branches?: readonly string[] | null
+  readonly assets?: readonly string[] | null
+  readonly backups?: readonly string[] | null
+  readonly migrations?: readonly string[] | null
+  /** 正在进行的迁移 id（与 `migrations` 等价，单独留一个字段便于装配侧表达「迁移持有」） */
+  readonly activeMigration?: string | null
+}
+
+export type ReclaimCandidate = {
+  readonly id: string
+  /** 未知类别按「不许清」处理（`category-protected`）—— 未知不等于可重建。 */
+  readonly category: ReclaimCategory | string
+  readonly bytes?: number | null
+  readonly refs?: ReclaimRefs | null
+  /** `old-backup` 才有：手动 / 安全备份（走保留策略时分类配额）。 */
+  readonly backupKind?: BackupSetKind | string | null
+  /** `old-backup` 才有：毫秒时间戳，容许 NaN（保留策略里按「不占名额」处理）。 */
+  readonly createdAt?: number | null
+}
+
+export type ReclaimPolicyInput = {
+  /** 是否处于低空间。**false = 一次都不清**（回收不是日常维护，是应急手段）。 */
+  readonly lowSpace: boolean
+  readonly candidates?: readonly ReclaimCandidate[] | null
+  /** 当前会话 id：它的临时文件 / 工作空间正在用。 */
+  readonly currentSessionId?: string | null
+  /** 仍然活着的会话 id（历史分支的祖先也算活着）。 */
+  readonly liveSessionIds?: readonly string[] | null
+  /** 仍然活着的分支 id。 */
+  readonly liveBranchIds?: readonly string[] | null
+  /** 用户素材 id（不可重建）。 */
+  readonly userAssetIds?: readonly string[] | null
+  /** 有效备份之间的依赖（旧点引用新点的公共对象）。 */
+  readonly validBackupDeps?: readonly string[] | null
+  /** 正在进行的迁移 id。 */
+  readonly activeMigrationIds?: readonly string[] | null
+  /** 最后一个有效恢复点：配额再紧也不许删（删了就没有可恢复的东西了）。 */
+  readonly lastValidRestorePointId?: string | null
+  /** 旧备份保留配额，缺省与 {@link planRetention} 同一口径（手动 3 / 安全 2）。 */
+  readonly keepManual?: number
+  readonly keepSafety?: number
+}
+
+/** 单个候选的结论；`action` 只有两种，没有「可能删」。 */
+export type ReclaimDecision = {
+  readonly id: string
+  readonly category: string
+  readonly bytes: number
+  readonly action: 'remove' | 'keep'
+  readonly reason: string
+}
+
+export type ReclaimPlan = {
+  /** 是否真的执行了回收（`lowSpace === false` 时 false：什么都没清）。 */
+  readonly ran: boolean
+  /** 要删的 id（低→高价值顺序即候传入顺序）。 */
+  readonly remove: readonly string[]
+  readonly keep: readonly string[]
+  readonly decisions: readonly ReclaimDecision[]
+  /** 本次能收回的字节数。 */
+  readonly reclaimedBytes: number
+  /** 被保护而没动的字节数（让用户看到「不是没东西可清，是不能清」）。 */
+  readonly keptBytes: number
+  /** 每个 id 的判定代码（见下表），机器可读。 */
+  readonly reasons: Record<string, string>
+}
+
+/**
+ * `reasons` 里会出现的代码：
+ *
+ * | 代码 | 含义 |
+ * |---|---|
+ * | `space-ok` | 空间不紧张：一次都没清 |
+ * | `category-protected` | 用户正文 / 原件素材 / 迁移数据：任何情况下都不删 |
+ * | `last-valid-restore-point` | 最后一个有效恢复点：配额再紧也不删 |
+ * | `current-session` | 当前会话正在用 |
+ * | `live-session-ref` | 仍被活着的会话引用 |
+ * | `live-branch-ref` | 仍被活着的分支引用（清一条分支不会误删别条分支的在用附件） |
+ * | `user-asset-ref` | 仍被用户素材引用 |
+ * | `valid-backup-dep` | 仍被有效备份依赖 |
+ * | `active-migration-ref` | 正在进行的迁移需要它 |
+ * | `temp-has-dependency` | 临时文件仍被引用：不是孤儿，不许清 |
+ * | `backup-within-retention` | 在保留策略名额内（含受保护项） |
+ * | `cache-rebuildable` | 可重建缓存：清 |
+ * | `temp-orphan` | 确认无依赖的临时文件：清 |
+ * | `backup-over-retention` | 超出保留策略名额且不在保护集：清 |
+ */
+
+const refsOf = (candidate: ReclaimCandidate): ReclaimRefs => candidate.refs ?? {}
+
+const intersects = (left: readonly string[] | null | undefined, right: readonly string[] | null | undefined): boolean => {
+  if (left === null || left === undefined || right === null || right === undefined) {
+    return false
+  }
+  if (left.length === 0 || right.length === 0) {
+    return false
+  }
+  const rightSet = new Set(right)
+  return left.some((value) => rightSet.has(value))
+}
+
+const hasAnyRef = (refs: ReclaimRefs): boolean =>
+  (refs.sessions?.length ?? 0) > 0 ||
+  (refs.branches?.length ?? 0) > 0 ||
+  (refs.assets?.length ?? 0) > 0 ||
+  (refs.backups?.length ?? 0) > 0 ||
+  (refs.migrations?.length ?? 0) > 0 ||
+  (typeof refs.activeMigration === 'string' && refs.activeMigration !== '')
+
+const RECLAIMABLE_CATEGORIES: ReadonlySet<string> = new Set(['rebuildable-cache', 'temp-file', 'old-backup'])
+
+const safeBytes = (value: unknown): number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+
+/**
+ * 安全回收计划（纯函数）。
+ *
+ * 低空间时**只**允许三类动作：清可重建缓存、清确认无依赖的临时文件、清超出保留策略的旧备份。
+ * 四条硬红线（用例逐条钉住）：
+ *
+ * 1. **不删最后一个有效恢复点** —— 它在 `planRetention` 的 `protectIds` 里，配额再紧也留；
+ * 2. **不删仍被引用的原件** —— 原件类别本身就永不回收；临时文件一旦有任何引用也不是孤儿；
+ * 3. **清一条分支不误删别条分支仍在用的附件** —— 判定按「仍有活着的分支引用」而不是按「哪个分支被清」；
+ * 4. **不删未完成迁移所需数据** —— 迁移类别永不回收，被进行中迁移引用的候选也不回收。
+ *
+ * 空间不紧张时 `ran === false`、`remove` 为空：回收是一次应急动作，不是每次启动都跑一遍的清扫。
+ */
+export const planSafeReclamation = (input: ReclaimPolicyInput): ReclaimPlan => {
+  const candidates = (input?.candidates ?? []).filter(
+    (candidate): candidate is ReclaimCandidate =>
+      candidate !== null && candidate !== undefined && typeof candidate.id === 'string' && candidate.id !== ''
+  )
+  const decisions: ReclaimDecision[] = []
+  const reasons: Record<string, string> = {}
+  const remove: string[] = []
+  const keep: string[] = []
+  let reclaimedBytes = 0
+  let keptBytes = 0
+
+  const record = (candidate: ReclaimCandidate, action: 'remove' | 'keep', reason: string): void => {
+    const bytes = safeBytes(candidate.bytes)
+    decisions.push({ id: candidate.id, category: String(candidate.category), bytes, action, reason })
+    reasons[candidate.id] = reason
+    if (action === 'remove') {
+      remove.push(candidate.id)
+      reclaimedBytes += bytes
+      return
+    }
+    keep.push(candidate.id)
+    keptBytes += bytes
+  }
+
+  if (input?.lowSpace !== true) {
+    for (const candidate of candidates) {
+      record(candidate, 'keep', 'space-ok')
+    }
+    return { ran: false, remove, keep, decisions, reclaimedBytes, keptBytes, reasons }
+  }
+
+  const liveSessions = input.liveSessionIds ?? []
+  const liveBranches = input.liveBranchIds ?? []
+  const userAssets = input.userAssetIds ?? []
+  const validBackupDeps = input.validBackupDeps ?? []
+  const activeMigrations = input.activeMigrationIds ?? []
+  const currentSessionId = typeof input.currentSessionId === 'string' ? input.currentSessionId : null
+  const lastValidPointId =
+    typeof input.lastValidRestorePointId === 'string' && input.lastValidRestorePointId !== ''
+      ? input.lastValidRestorePointId
+      : null
+
+  // 旧备份先过一次保留策略（受保护项 = 最后有效点 + 有效备份依赖 + 被引用者）。
+  const backupCandidates = candidates.filter((candidate) => candidate.category === 'old-backup')
+  const protectedBackupIds = new Set<string>([
+    ...(lastValidPointId === null ? [] : [lastValidPointId]),
+    ...validBackupDeps,
+    ...backupCandidates
+      .filter((candidate) => intersects(refsOf(candidate).backups, backupCandidates.map((other) => other.id)))
+      .map((candidate) => candidate.id),
+  ])
+  const retentionPlan = planRetention({
+    entries: backupCandidates.map((candidate) => ({
+      id: candidate.id,
+      kind: candidate.backupKind === 'safety' ? 'safety' : 'manual',
+      createdAt: isUsableTimestamp(candidate.createdAt) ? (candidate.createdAt as number) : null,
+    })),
+    keepManual: input.keepManual,
+    keepSafety: input.keepSafety,
+    protectIds: [...protectedBackupIds],
+  })
+
+  for (const candidate of candidates) {
+    const category = String(candidate.category)
+    const refs = refsOf(candidate)
+
+    // 1) 类别红线：正文 / 原件素材 / 迁移数据 / 未知类别，一律不删。
+    if (!RECLAIMABLE_CATEGORIES.has(category)) {
+      record(candidate, 'keep', 'category-protected')
+      continue
+    }
+    // 2) 最后一个有效恢复点：配额再紧也不删。
+    if (lastValidPointId !== null && candidate.id === lastValidPointId) {
+      record(candidate, 'keep', 'last-valid-restore-point')
+      continue
+    }
+    // 3) 当前会话正在用。
+    if (currentSessionId !== null && (candidate.id === currentSessionId || (refs.sessions ?? []).includes(currentSessionId))) {
+      record(candidate, 'keep', 'current-session')
+      continue
+    }
+    // 4) 仍被活着的会话引用。
+    if (intersects(refs.sessions, liveSessions)) {
+      record(candidate, 'keep', 'live-session-ref')
+      continue
+    }
+    // 5) 仍被活着的分支引用（清一条分支不会误删别条分支仍在用的东西）。
+    if (intersects(refs.branches, liveBranches)) {
+      record(candidate, 'keep', 'live-branch-ref')
+      continue
+    }
+    // 6) 仍被用户素材引用。
+    if (intersects(refs.assets, userAssets)) {
+      record(candidate, 'keep', 'user-asset-ref')
+      continue
+    }
+    // 7) 仍被有效备份依赖。
+    if (intersects(refs.backups, validBackupDeps)) {
+      record(candidate, 'keep', 'valid-backup-dep')
+      continue
+    }
+    // 8) 正在进行的迁移需要它。
+    if (
+      intersects(refs.migrations, activeMigrations) ||
+      intersects(refs.backups, activeMigrations) ||
+      (typeof refs.activeMigration === 'string' && activeMigrations.includes(refs.activeMigration))
+    ) {
+      record(candidate, 'keep', 'active-migration-ref')
+      continue
+    }
+
+    if (category === 'old-backup') {
+      record(
+        candidate,
+        retentionPlan.remove.includes(candidate.id) ? 'remove' : 'keep',
+        retentionPlan.remove.includes(candidate.id) ? 'backup-over-retention' : 'backup-within-retention'
+      )
+      continue
+    }
+    if (category === 'temp-file') {
+      // 临时文件只有在**确认没有任何依赖**时才是孤儿。
+      record(candidate, hasAnyRef(refs) ? 'keep' : 'remove', hasAnyRef(refs) ? 'temp-has-dependency' : 'temp-orphan')
+      continue
+    }
+    // rebuildable-cache：可重建，直接清（低空间下这就是第一优先）。
+    record(candidate, 'remove', 'cache-rebuildable')
+  }
+
+  return { ran: true, remove, keep, decisions, reclaimedBytes, keptBytes, reasons }
+}

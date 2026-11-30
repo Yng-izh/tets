@@ -58,6 +58,8 @@ export type AccountScopeCode =
   | 'guest-migration-denied'
   /** 批准了迁移但没有审计出口：可审计性是迁移的前提，缺了就不许迁。 */
   | 'guest-migration-unaudited'
+  /** 归属未确认（没有登记过这条数据属于谁）：不得自动归入当前账号。 */
+  | 'scope-unclaimed'
 
 export class AccountScopeError extends Error {
   readonly code: AccountScopeCode
@@ -564,4 +566,309 @@ export const createAccountScopeGuard = (
       return assertScopeMatch(expected, active, what)
     },
   }
+}
+
+// ───────────────────────────────────────────────────────── scope 句柄（装配层注入的 `scopeStorage`）
+
+/**
+ * 把 scope 映射成「三块按账号分开的存储落点」的布局函数。
+ *
+ * 三个落点必须**按 scope 唯一**：暂存区根、快照索引键、内容寻址仓的 scope 根。
+ * 只要其中任意两个 scope 落在同一处（同路径 / 目录嵌套 / 同一个索引键），隔离就没有成立，
+ * 剩下的所有校验都是自我安慰 —— 数据本来就写进同一个地方了。
+ */
+export type AccountScopeLayout = {
+  readonly stagingRoot: (scopeId: string) => string
+  readonly snapshotIndexKey: (scopeId: string) => string
+  /** 内容寻址仓的 scope 根（可选：不给 = 本布局不声明原件仓分区）。 */
+  readonly objectsRoot?: (scopeId: string) => string
+}
+
+/** 一次「本进程在这个 scope 下见过哪些条目」的登记（校验用的同步视图来源）。 */
+export type AccountScopeLedgerEntry = {
+  readonly id: string
+  /** 这条条目**自称**属于谁（如实记，不替它改）。 */
+  readonly scopeId: string
+  readonly kind: 'snapshot' | 'recovery-point'
+}
+
+/**
+ * `MobileAccountScopeStorage` 的纯实现：**句柄关闭 / 打开 / 校验**。
+ *
+ * 为什么句柄要显式关开而不是「反正每次现读 scope」：备份、暂存区、索引、恢复点目录在真机上
+ * 是**打开着的资源**（目录句柄、索引文件、原件仓根）。只改内存里的 scope 字符串而不关句柄，
+ * 上一个账号的写入会顺着已经打开的通道继续跑到底（切号时序里的第 2 步就是为此存在）。
+ *
+ * 失败语义（三条都抛 {@link AccountScopeError}，调用方据此**阻止切换完成**）：
+ *   · scope 判不出来 ⇒ `scope-unknown`；
+ *   · 派生出空落点（没按 scope 分区）⇒ `scope-shared-storage`；
+ *   · 与**任何曾经打开过的** scope 落点重叠 ⇒ `scope-shared-storage`
+ *     （关掉也要留着比对：关掉不等于隔离成立，`open` 之后还会再写）。
+ *
+ * 为什么用「曾经打开过」而不是「当前打开着」：两个账号交替开放/关闭时，只要落点是同一处，
+ * 就一定会在某一个时刻同时写过 —— 这类共用布局必须在第一次 open 时就被抓住，而不是等下一次。
+ */
+export type AccountScopeHandles = {
+  readonly open: (scopeId: string) => void
+  readonly close: (scopeId: string) => void
+  readonly inspect: (scopeId: string) => ScopeStorageView
+  readonly isOpen: (scopeId: string) => boolean
+  readonly openScopes: () => readonly string[]
+  readonly recordEntry: (entry: AccountScopeLedgerEntry) => void
+}
+
+type DerivedScopeHandle = {
+  readonly scopeId: string
+  readonly stagingRoot: string
+  readonly snapshotIndexKey: string
+  readonly objectsRoot: string | null
+}
+
+export const createAccountScopeHandles = (layout: AccountScopeLayout): AccountScopeHandles => {
+  const open = new Map<string, DerivedScopeHandle>()
+  const everOpened = new Map<string, DerivedScopeHandle>()
+  const ledger: { id: string; scopeId: string; kind: AccountScopeLedgerEntry['kind']; indexKey: string }[] = []
+
+  const derive = (rawScope: unknown): DerivedScopeHandle => {
+    const scope = normalizeScopeId(rawScope)
+    if (scope === null) {
+      throw new AccountScopeError('scope-unknown', 'scope handle requested for an unknown scope; refusing')
+    }
+    const stagingRoot = layout.stagingRoot(scope)
+    const snapshotIndexKey = layout.snapshotIndexKey(scope)
+    if (normalizeScopeId(stagingRoot) === null || normalizeScopeId(snapshotIndexKey) === null) {
+      throw new AccountScopeError(
+        'scope-shared-storage',
+        `scope ${scope} has an unscoped handle (staging "${stagingRoot}" / index "${snapshotIndexKey}")`,
+      )
+    }
+    return { scopeId: scope, stagingRoot, snapshotIndexKey, objectsRoot: layout.objectsRoot?.(scope) ?? null }
+  }
+
+  return {
+    open: (rawScope) => {
+      const next = derive(rawScope)
+      for (const [other, handle] of everOpened) {
+        if (other === next.scopeId) {
+          continue
+        }
+        if (overlapsPath(next.stagingRoot, handle.stagingRoot)) {
+          throw new AccountScopeError(
+            'scope-shared-storage',
+            `staging root of ${next.scopeId} overlaps ${other} (${next.stagingRoot} / ${handle.stagingRoot})`,
+          )
+        }
+        if (next.snapshotIndexKey === handle.snapshotIndexKey) {
+          throw new AccountScopeError(
+            'scope-shared-storage',
+            `snapshot index key ${next.snapshotIndexKey} is shared by ${next.scopeId} and ${other}`,
+          )
+        }
+        if (next.objectsRoot !== null && handle.objectsRoot !== null && overlapsPath(next.objectsRoot, handle.objectsRoot)) {
+          throw new AccountScopeError(
+            'scope-shared-storage',
+            `objects root of ${next.scopeId} overlaps ${other} (${next.objectsRoot} / ${handle.objectsRoot})`,
+          )
+        }
+      }
+      everOpened.set(next.scopeId, next)
+      open.set(next.scopeId, next)
+    },
+    // 关一个本来就没打开的 scope 不是错误（现场确实没有它的句柄）；但判不出 scope 仍然要拒。
+    close: (rawScope) => {
+      const scope = normalizeScopeId(rawScope)
+      if (scope === null) {
+        throw new AccountScopeError('scope-unknown', 'closeScopeHandles called with an unknown scope; refusing')
+      }
+      open.delete(scope)
+    },
+    inspect: (rawScope) => {
+      const handle = derive(rawScope)
+      // 条目按**物理落点**（登记时的索引键）归属：登记时自称别的 scope 的条目会在这里原形毕露，
+      // 交给 accountScopeGuard 的 judgeView 判成 `scope-leak`。
+      const visible = ledger.filter((entry) => entry.indexKey === handle.snapshotIndexKey)
+      return {
+        scopeId: handle.scopeId,
+        stagingRoot: handle.stagingRoot,
+        snapshotIndexKey: handle.snapshotIndexKey,
+        snapshotIndex: visible.filter((entry) => entry.kind === 'snapshot').map((entry) => ({ id: entry.id, scopeId: entry.scopeId })),
+        recoveryPoints: visible
+          .filter((entry) => entry.kind === 'recovery-point')
+          .map((entry) => ({ id: entry.id, scopeId: entry.scopeId })),
+      }
+    },
+    isOpen: (rawScope) => {
+      const scope = normalizeScopeId(rawScope)
+      return scope !== null && open.has(scope)
+    },
+    openScopes: () => [...open.keys()].sort(),
+    recordEntry: (entry) => {
+      const scope = normalizeScopeId(entry.scopeId)
+      if (scope === null) {
+        throw new AccountScopeError('scope-unknown', 'scope ledger entry without a scope; refusing to record it')
+      }
+      if (normalizeScopeId(entry.id) === null) {
+        throw new AccountScopeError('scope-shared-storage', 'scope ledger entry without an id; refusing to record it')
+      }
+      ledger.push({ id: entry.id, scopeId: scope, kind: entry.kind, indexKey: layout.snapshotIndexKey(scope) })
+    },
+  }
+}
+
+/**
+ * 装配层必须用这个函数把句柄端口交出去：**拿不到就装配失败关闭**。
+ *
+ * 为什么不允许「没有就算了」：没有句柄端口时 `accounts` 只能做「取消在途任务 + 清内存态」两步，
+ * 切换照样报成功（`verified: false`），于是「A 的句柄还开着、scope 已是 B」这种半切状态
+ * 会一直留在真机上，且从数据本身看不出来（P0-06 最难查的一类串味）。
+ */
+export const requireAccountScopeStorage = <T>(built: T | null | undefined, detail = ''): T => {
+  if (built === null || built === undefined) {
+    throw new AccountScopeError(
+      'scope-verification-missing',
+      `账号 scope 句柄端口装配失败：拒绝在「切号不校验」的状态下启动${detail === '' ? '' : `（${detail}）`}`,
+    )
+  }
+  return built
+}
+
+// ───────────────────────────────────────────────────────── 主库归属（单库强制 scope）
+
+/**
+ * 归属登记端口（实现见 `@jingluo/infrastructure/storage/tombstone` 的 `scopeOwnership`）。
+ * 本模块只做判定，不认识 SQL。
+ */
+export type ScopeOwnershipLookupPort = {
+  claim(input: { readonly kind: string; readonly objectId: string; readonly scopeId: string; readonly at: number }): Promise<unknown>
+  ownerOf(kind: string, objectId: string): Promise<string | null>
+  ownersOf(kind: string, objectIds: readonly string[]): Promise<ReadonlyMap<string, string>>
+}
+
+/** 会话仓储的结构形状（只用到 5 个方法；不改类型，见下面的泛型返回）。 */
+export type ScopedSessionStoreLike = {
+  loadSessionSummaries(): Promise<readonly { readonly id: string }[]>
+  loadSession(id: string): Promise<{ readonly id: string } | null | undefined>
+  saveSession(session: { readonly id: string }): Promise<void>
+  renameSession(id: string, title: string): Promise<void>
+  deleteSession(id: string): Promise<void>
+}
+
+/**
+ * 主库的 scope 强制层：**单库也要分 scope，不能只给备份目录加前缀**。
+ *
+ * 隔离开关（备份目录分区、原件仓 scopeRoot）只管住了「备份与原件」，主库（`sessions`）在物理上
+ * 仍是同一个库同一张表。若不在这里拦，登录 B 之后 `loadSessionSummaries()` 照样把 A 的会话列出来，
+ * 恢复/导入/导出全都基于「全部会话」—— 隔离等于没做。
+ *
+ * 三条判定：
+ *   · 归属已确认且**不是**当前 scope ⇒ 读、改名、删除一律抛 `scope-mismatch`（不是过滤掉后假装没有）；
+ *   · 归属**未确认**（没有登记，例如升级前写下的历史数据）⇒ 只有游客 scope 看得见；
+ *     登录后的账号**不自动继承**（自动归入 = 把「不知道属于谁」说成「属于当前账号」）；
+ *   · 活动 scope 判不出来 ⇒ 读写都抛 `scope-unknown`（不折成任何默认账号）。
+ *
+ * 写侧还会先核对归属：已经属于别人的对象不许被当前 scope 覆盖写（改写归属比读漏更致命）。
+ */
+export const createScopedSessionStore = <T extends ScopedSessionStoreLike>(input: {
+  readonly store: T
+  readonly readScopeId: () => string
+  readonly ownership: ScopeOwnershipLookupPort
+  readonly now?: () => number
+  /** 登记用的对象类型（缺省 `session`）。 */
+  readonly kind?: string
+}): T => {
+  const kind = input.kind ?? 'session'
+  const now = input.now ?? Date.now
+  const activeScope = (): string => {
+    const scope = normalizeScopeId(input.readScopeId())
+    if (scope === null) {
+      throw new AccountScopeError('scope-unknown', '主库读写需要一个可判定的活动 scope；当前判定不了，拒绝')
+    }
+    return scope
+  }
+  /**
+   * 写入前的归属判定：**新对象**（存储里还没有这一行）写下去就等于确立归属，
+   * 因此「未登记」对写入不构成拒绝；但存储里**已经存在**却查不到归属的行属于历史数据，
+   * 不许被当前账号顺手改写归属（先把「不知道属于谁」改成「属于我」正是要防的事）。
+   */
+  const assertWritable = async (scope: string, id: string): Promise<void> => {
+    const owner = await input.ownership.ownerOf(kind, id)
+    if (owner !== null) {
+      if (owner !== scope) {
+        throw new AccountScopeError('scope-mismatch', `${kind}:${id} 属于 ${owner}，当前活动 scope 是 ${scope}`)
+      }
+      return
+    }
+    if (isGuestScope(scope)) {
+      return
+    }
+    const existing = await input.store.loadSession(id)
+    if (existing === null || existing === undefined) {
+      return
+    }
+    throw new AccountScopeError(
+      'scope-unclaimed',
+      `${kind}:${id} 已存在但归属未确认（没有登记），不得被当前账号 ${scope} 改写归属`,
+    )
+  }
+
+  const assertOwnedOrUnclaimed = async (scope: string, id: string): Promise<void> => {
+    const owner = await input.ownership.ownerOf(kind, id)
+    if (owner === null) {
+      if (!isGuestScope(scope)) {
+        throw new AccountScopeError(
+          'scope-unclaimed',
+          `${kind}:${id} 的归属未确认（没有登记），不得归入当前账号 ${scope}`,
+        )
+      }
+      return
+    }
+    if (owner !== scope) {
+      throw new AccountScopeError('scope-mismatch', `${kind}:${id} 属于 ${owner}，当前活动 scope 是 ${scope}`)
+    }
+  }
+
+  const wrapped: ScopedSessionStoreLike = {
+    loadSessionSummaries: async () => {
+      const scope = activeScope()
+      const summaries = await input.store.loadSessionSummaries()
+      if (summaries.length === 0) {
+        return summaries
+      }
+      const owners = await input.ownership.ownersOf(
+        kind,
+        summaries.map((summary) => summary.id),
+      )
+      const visible = summaries.filter((summary) => {
+        const owner = owners.get(summary.id)
+        if (owner === undefined) {
+          return isGuestScope(scope)
+        }
+        return owner === scope
+      })
+      return visible as typeof summaries
+    },
+    loadSession: async (id) => {
+      const scope = activeScope()
+      await assertOwnedOrUnclaimed(scope, id)
+      return input.store.loadSession(id)
+    },
+    saveSession: async (session) => {
+      const scope = activeScope()
+      await assertWritable(scope, session.id)
+      await input.store.saveSession(session)
+      // 写完立刻登记：没登记的写入 = 归属未确认 = 下次读会被当成「不属于当前账号」（自己写的自己读不到）。
+      await input.ownership.claim({ kind, objectId: session.id, scopeId: scope, at: now() })
+    },
+    renameSession: async (id, title) => {
+      const scope = activeScope()
+      await assertOwnedOrUnclaimed(scope, id)
+      await input.store.renameSession(id, title)
+    },
+    deleteSession: async (id) => {
+      const scope = activeScope()
+      await assertOwnedOrUnclaimed(scope, id)
+      await input.store.deleteSession(id)
+    },
+  }
+  return wrapped as unknown as T
 }

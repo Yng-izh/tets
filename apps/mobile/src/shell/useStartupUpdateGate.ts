@@ -10,7 +10,6 @@
 import { useEffect, useState } from 'react'
 import { Platform } from 'react-native'
 
-import { resolveUpdateChannel } from '../../../../src/features/updates/index.js'
 import { createReleaseManifestPort } from './adapters/updates.js'
 import { checkStartupUpdateGate, defaultChannelForVersion, NO_UPDATE_GATE } from './updateGateRuntime.js'
 import type { ShellUpdateGate } from './updateGateRuntime.js'
@@ -27,7 +26,9 @@ const runProductionCheck = async (): Promise<ShellUpdateGate> => {
     port: createReleaseManifestPort(),
     installedVersionCode: installed.code,
     variant: typeof __INTERNAL_BUILD__ !== 'undefined' && __INTERNAL_BUILD__ ? 'internal' : 'standard',
-    channel: resolveUpdateChannel(defaultChannelForVersion(installed.name)),
+    // 渠道：移动端没有 `localStorage`，真源读（`resolveUpdateChannel`）必然回落到默认值，
+    // 所以直接取默认渠道 —— 也避免一条逃出本包根的跨包相对 import（MONO-CROSS-PKG-REL）。
+    channel: defaultChannelForVersion(installed.name),
     platform: Platform.OS,
     now: () => Date.now(),
   })

@@ -43,6 +43,17 @@
  *     再把 `schema_tables` 里 `file_objects` 写回 1。
  *   · **不要**在切换完成前后手动删仓里的对象：引用还在、对象没了 = 原件丢失。对象只由 GC
  *     （`sweepUnreferenced`，存活集合 = 主库里仍被引用的 sha256）回收。
+ *
+ * ── ④ 生产编排 + ⑤ 冲突审计 + ⑥ 清 BLOB 的独立闸门（S05） ──────────────────────────────
+ *
+ * ② 的**生产入口**是 `packages/infrastructure/src/storage/sqlite/migrateFileObjects.ts` 的
+ * `runFileObjectsMigration`（门面在 `repository.ts`）。它把「检测未迁出行 → 创建并经校验的操作前
+ * 保护点 → 读旧 BLOB → 按真实原件重算 SHA-256 → 写临时文件校验 → 发布到 CAS → 事务内提交
+ * 路径引用与迁移记录 → 逐字节对账」串成固定顺序；清 BLOB 仍**不在**其中。
+ *
+ * 因此本文件新增一张 `file_objects_migration_conflicts`：老行的 `sha256` / `byte_length` 可能与
+ * 真实 BLOB 不符（上一轮伪摘要在库里的遗留）。迁移以真实原件为准，把不一致**逐条落库**，
+ * 既不静默、也不据此删用户原件。它只加表、不动 `file_objects` 的列定义，所以回滚方式不变。
  */
 import type { SqliteDriverPort, SqlRow } from './driver.js'
 
@@ -63,6 +74,7 @@ export type SqlTableName =
   | 'app_assets'
   | 'import_jobs'
   | 'migration_journal'
+  | 'file_objects_migration_conflicts'
   | 'orders_cache'
   | 'wallet_cache'
 
@@ -93,6 +105,11 @@ export const TABLE_SCHEMAS: readonly TableSchemaEntry[] = [
   { table: 'app_assets', version: 1, purpose: '应用素材（聊天背景等），按固定 key 存取' },
   { table: 'import_jobs', version: 1, purpose: '导入任务：来源指纹、阶段、计数、校验和、最后完成步骤' },
   { table: 'migration_journal', version: 1, purpose: '迁移日志：尝试 ID、版本区间、阶段、结论、失败原因' },
+  {
+    table: 'file_objects_migration_conflicts',
+    version: 1,
+    purpose: '迁出冲突审计：登记的摘要/长度与真实原件不符时的证据与处置（以原件为准 / 停在可续跑点）',
+  },
   { table: 'orders_cache', version: 1, purpose: '订单缓存（服务端投影，按账号隔离，不新增本地权威余额）' },
   { table: 'wallet_cache', version: 1, purpose: '钱包缓存（同上）' },
 ]
@@ -339,6 +356,25 @@ export const SQLITE_SCHEMA_STATEMENTS: readonly string[] = [
     CHECK (phase <> 'failed' OR failure IS NOT NULL)
   )`,
 
+  // 迁出冲突的**审计表**（S05）：`file_objects.bytes` 是用户原件，登记列的摘要/长度可能与真实
+  // BLOB 不符（上一轮伪 SHA-256 的遗留）。迁移按真实原件重算后，把「登记值 vs 实际值 vs 处置」
+  // 逐条落库 —— 记录冲突、不静默；**也绝不因为列对不上就删用户文件**。
+  // 刻意不加 `attachment_id` 外键：审计记录不该随附件删除而级联消失（事后追责要看得到它）。
+  // 主键含 `kind`：同一行的摘要冲突与长度冲突是两条证据，不能互相覆盖。
+  `CREATE TABLE IF NOT EXISTS file_objects_migration_conflicts (
+    attempt_id TEXT NOT NULL CHECK (length(attempt_id) > 0),
+    attachment_id TEXT NOT NULL CHECK (length(attachment_id) > 0),
+    kind TEXT NOT NULL CHECK (kind IN ('digest-mismatch', 'length-mismatch', 'reconcile-mismatch')),
+    recorded_sha256 TEXT NOT NULL,
+    actual_sha256 TEXT NOT NULL,
+    recorded_byte_length INTEGER NOT NULL CHECK (recorded_byte_length >= 0),
+    actual_byte_length INTEGER NOT NULL CHECK (actual_byte_length >= 0),
+    resolution TEXT NOT NULL CHECK (resolution IN ('adopted-original', 'halted')),
+    detected_at INTEGER NOT NULL CHECK (detected_at >= 0),
+    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
+    PRIMARY KEY (attempt_id, attachment_id, kind)
+  )`,
+
   // 只缓存服务端投影，按账号隔离；不新增本地权威余额（08 表末一行的硬约束）。
   `CREATE TABLE IF NOT EXISTS orders_cache (
     account_id TEXT NOT NULL CHECK (length(account_id) > 0),
@@ -368,6 +404,8 @@ export const SQLITE_SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS idx_attachment_meta_server ON attachment_meta(server_id)',
   'CREATE INDEX IF NOT EXISTS idx_import_jobs_phase ON import_jobs(phase)',
   'CREATE INDEX IF NOT EXISTS idx_migration_journal_phase ON migration_journal(phase)',
+  // 冲突按行查（「这个附件到底为什么没迁」/ 「哪些行是以原件为准迁过去的」）。
+  'CREATE INDEX IF NOT EXISTS idx_file_objects_migration_conflicts_attachment ON file_objects_migration_conflicts(attachment_id)',
   // v2 迁出进度扫描（`WHERE storage_path IS NULL`）与 GC 对账都按这一列过滤；
   // 未迁的行占绝大多数时这条索引让「还差多少」不再全表扫 BLOB 行。
   'CREATE INDEX IF NOT EXISTS idx_file_objects_storage_path ON file_objects(storage_path)',
