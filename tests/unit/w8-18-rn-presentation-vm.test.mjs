@@ -129,7 +129,8 @@ test('组件零 DOM：真实组件源码里没有 document/window/localStorage/H
   const tsxFiles = uiNativeSources.filter(({ file }) => file.endsWith('.tsx'))
   assert.ok(tsxFiles.length >= 10, `组件数偏少（${tsxFiles.length}）`)
   for (const { file, source } of tsxFiles) {
-    assert.match(source, /from 'react-native'/, `${file} 必须是 RN 组件（import react-native）`)
+    // react-native-svg 也是 RN 原生渲染（FileIcon 用它画图标）；react-native-web 不在此列，由 rn-web-shim 规则另行拦截
+    assert.match(source, /from 'react-native(?:-svg)?'/, `${file} 必须是 RN 组件（import react-native 或 react-native-svg）`)
   }
 })
 
@@ -144,6 +145,44 @@ test('组件零 DOM：负向对照 —— DOM 调用必须被扫出，且注释/
     { file: 'D.tsx', source: '// 这里不许用 document/window\nconst label = "window document localStorage" /* 文案 */' },
   ])
   assert.deepEqual(benign, [], '注释与字符串里的词不得误判')
+})
+
+test('组件零 DOM：按来源判断 —— RN 自己的同名 API 放行，真 DOM 写法仍然报红', () => {
+  // 放行：四种 RN / 业务里的同名写法（这四种正是仓库里真实出现过的误报）
+  const allowed = scanForbiddenDomApis([
+    { file: 'Ok1.ts', source: 'const n = inspection.document.sessions.length' },
+    { file: 'Ok2.tsx', source: "import { BackHandler } from 'react-native'\nconst s = BackHandler.addEventListener('hardwareBackPress', () => true)" },
+    { file: 'Ok3.ts', source: "import { Keyboard, type KeyboardEvent } from 'react-native'\nexport const f = (e: Pick<KeyboardEvent, 'endCoordinates'>) => e.endCoordinates" },
+    { file: 'Ok4.ts', source: "import { Keyboard } from 'react-native'\nKeyboard.addEventListener('keyboardDidShow', () => {})" },
+  ])
+  assert.deepEqual(allowed, [], `RN 同名 API 与业务字段不得误报：${JSON.stringify(allowed)}`)
+
+  // 仍然必须报红：真 DOM 写法（每个样本一个文件，便于逐条对号）
+  const namesOf = (file, source) =>
+    scanForbiddenDomApis([{ file, source }]).map((finding) => finding.detail.split(':')[0]).sort()
+  assert.deepEqual(namesOf('Bad1.ts', 'const d = document.body'), ['document'], '全局 document 必须报')
+  assert.deepEqual(
+    namesOf('Bad2.ts', "window.addEventListener('resize', f)"),
+    ['addEventListener', 'window'],
+    'window.addEventListener 必须报',
+  )
+  assert.deepEqual(
+    namesOf('Bad3.ts', "const el = node\nel.addEventListener('click', f)"),
+    ['addEventListener'],
+    '接收者不是 RN 订阅 API 时必须报',
+  )
+  assert.deepEqual(namesOf('Bad4.ts', 'const f = (e: KeyboardEvent) => e.key'), ['dom-event-type'], '没从 react-native 导入的 KeyboardEvent 就是 DOM 类型，必须报')
+  assert.deepEqual(
+    namesOf('Bad5.ts', "import { Keyboard } from 'react-native'\nconst f = (e: KeyboardEvent) => e.key"),
+    ['dom-event-type'],
+    '只导入了 Keyboard、没导入 KeyboardEvent：KeyboardEvent 仍是 DOM 类型，必须报',
+  )
+  assert.deepEqual(namesOf('Bad6.ts', 'const t = window.document.title'), ['window'], 'window.document 经由 window 命中')
+  assert.deepEqual(
+    namesOf('Bad7.tsx', "import { View } from 'react-native-web'"),
+    ['rn-web-shim'],
+    'react-native-web 仍被拦截（组件判据只放行 react-native / react-native-svg）',
+  )
 })
 
 test('ViewModel 纯性：不许出现 Date / 定时器 / 随机（时间由事件携带 nowMs）', () => {

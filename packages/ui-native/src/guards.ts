@@ -175,7 +175,8 @@ export const scanInteractiveTestIds = (sources: readonly SourceFile[]): GuardFin
  *      这一组的假红风险靠 `blankCommentsAndStrings` 挡：注释与文案里提到这些词不算违规。
  */
 const DOM_RULES: readonly (readonly [string, RegExp])[] = [
-  ['document', /\bdocument\s*[.[]/],
+  // 只认全局裸标识符：前面是 `.` 的是业务对象的 `document` 字段（如 inspection.document），不是 window.document
+  ['document', /(?<![.\w$])document\s*[.[]/],
   ['window', /\bwindow\s*[.[]/],
   ['localStorage', /\blocalStorage\b/],
   ['sessionStorage', /\bsessionStorage\b/],
@@ -184,7 +185,12 @@ const DOM_RULES: readonly (readonly [string, RegExp])[] = [
   ['html-tag', /<\/?(?:div|span|p|section|button|input|ul|li)\b/],
   ['innerHTML', /\bdangerouslySetInnerHTML\b|\binnerHTML\b/],
   ['getElementById', /\bgetElementById\b|\bquerySelector\b/],
-  ['addEventListener', /\baddEventListener\b/],
+  // RN 自己的订阅 API（BackHandler / Keyboard / AppState / Linking / Dimensions 等）也叫 addEventListener，
+  // 但不是 DOM；接收者是这些名字时放行，其余（window / document / 元素变量 / 裸调用）仍命中
+  [
+    'addEventListener',
+    /(?<!\b(?:BackHandler|Keyboard|AppState|Linking|Dimensions|NativeEventEmitter|AccessibilityInfo|Appearance)\s*\.\s*)\baddEventListener\b/,
+  ],
   // ── B 组：引用面（W11-05） ──
   ['web-renderer', /\bfrom\s+['"]react-dom(?:\/(?:client|server))?['"]|\brequire\(\s*['"]react-dom/],
   ['rn-web-shim', /\bfrom\s+['"]react-native-web(?:\/[^'"]*)?['"]/],
@@ -207,13 +213,35 @@ const DOM_IMPORT_RULES: readonly (readonly [string, RegExp])[] = [
   ['rn-web-shim', /\bfrom\s+['"]react-native-web(?:\/[^'"]*)?['"]/],
 ]
 
+/**
+ * 某个源文件里从 `react-native` 显式 import 的名字集合（含 `type X` 与 `X as Y` 的本地名）。
+ * 读**原文**（说明符是字符串字面量，blankCommentsAndStrings 会把它抹掉）。
+ * 用途：RN 导出了与 DOM lib 同名的类型（KeyboardEvent 等），来源是 RN 时不算 DOM 引用。
+ */
+const reactNativeImportedNames = (source: string): Set<string> => {
+  const names = new Set<string>()
+  const importRe = /import\s+(?:type\s+)?\{([^}]*)\}\s*from\s*['"]react-native['"]/g
+  for (const m of source.matchAll(importRe)) {
+    for (const raw of (m[1] ?? '').split(',')) {
+      const part = raw.trim().replace(/^type\s+/, '')
+      if (part === '') continue
+      const local = part.split(/\s+as\s+/)
+      names.add((local[1] ?? local[0] ?? '').trim())
+    }
+  }
+  return names
+}
+
 export const scanForbiddenDomApis = (sources: readonly SourceFile[]): GuardFinding[] => {
   const findings: GuardFinding[] = []
   for (const { file, source } of sources) {
     const code = blankCommentsAndStrings(source)
+    const rnImported = reactNativeImportedNames(source)
     for (const [name, pattern] of DOM_RULES) {
       const match = pattern.exec(code)
       if (match !== null) {
+        // 事件/全局类型：名字是从 react-native 显式 import 的，就是 RN 的同名类型，不是 DOM lib 的
+        if ((name === 'dom-event-type' || name === 'dom-global-type') && rnImported.has(match[0].trim())) continue
         findings.push({
           kind: 'dom-api',
           file,
