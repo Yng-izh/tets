@@ -19,8 +19,12 @@
  * 表现层不直接 import expo-file-system —— AGENTS.md 红线 1）。拆开是因为装配层（`storageSummaryDeps`）
  * 被一大批不带 expo 替身的测试加载，纯逻辑这一半必须在没有 expo 的 node 里也能 import。
  */
-/** 导出缓存文件名（与 `portableArchive` 产出的 `jingluo-archive-YYYYMMDD-HHmm.jlpk` 一致）。不带 g / y 标志。 */
-export const EXPORT_CACHE_NAME_PATTERN = /^jingluo-archive-\d{8}-\d{4}\.jlpk$/
+/**
+ * 导出缓存文件名：旧的加密归档 `jingluo-archive-YYYYMMDD-HHmm.jlpk`（`portableArchive` 产出）
+ * 与现在主界面导出的未加密 ZIP `jingluo-chats-YYYYMMDD-HHmm.zip`（`plainExport` 产出）。不带 g / y 标志。
+ * 未加密的聊天记录 ZIP 同样只能是「事后宽限期清扫」的对象：不清扫就等于把明文留在缓存里。
+ */
+export const EXPORT_CACHE_NAME_PATTERN = /^jingluo-(?:archive-\d{8}-\d{4}\.jlpk|chats-\d{8}-\d{4}\.zip)$/
 
 /** 宽限期：mtime 早于「现在 − 60 分钟」才可回收。给分享目标 App 留足读文件的时间。 */
 export const EXPORT_CACHE_GRACE_MS = 60 * 60 * 1000

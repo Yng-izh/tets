@@ -121,9 +121,9 @@ export const SLOT_CONTRACTS: Readonly<Record<PortSlot, SlotContract>> = {
    * 覆盖安装后读不到旧库，探出来的 `not-found` 是假结论）。所以这个槽位在生产里有两种**如实**状态：
    *   · `capability-blocked`：本机没有旧库探测能力（`legacyProbe` 恒 `blocked`）——
    *     这是**已知事实**，不是「某个目录还没交付」；
-   *   · 已接：迁移完成标记 / 首启显式选择命中后由 `createAbsentLegacyIdbSlotPorts()` /
+   *   · 已接：迁移完成标记 / 「全新安装」标记命中后由 `createAbsentLegacyIdbSlotPorts()` /
    *     `legacySlotFromProbe()` 提供「结论明确」的 source + sourceSnapshot。
-   * 两条都不阻塞启动：首启的显式选择（`firstRunChoice.ts`）接管了「自动判定」这一环。
+   * 两条都不阻塞启动：首启闸门（`firstRunChoice.ts`）接管了「自动判定」这一环（首次启动自动写标记后建空库）。
    */
   'legacy-idb': {
     slot: 'legacy-idb',

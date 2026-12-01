@@ -9,6 +9,7 @@
  *
  * 纯函数、无 RN 依赖：`node --test` 可直接加载。
  */
+import { BACKUP_COPY, CRYPTO_UNAVAILABLE_MESSAGE } from './backupCopy.js'
 import { formatBytesHuman } from './storageSummaryPort.js'
 
 export interface UserMessage {
@@ -35,56 +36,52 @@ export interface UserMessageInput {
 // ───────────────────────────────────────────────────────── 文案表
 
 export const COPY = Object.freeze({
+  // 自动备份相关文案（只在折叠区出现）：文案放在 backupCopy.ts，这里原样并入，保持 `COPY.xxx` 的调用方式
+  ...BACKUP_COPY,
+
   pageTitle: '聊天记录与备份',
   loading: '正在读取…',
 
-  // 卡片一：本机自动保护
-  protectedTitle: '聊天记录已加密保护',
-  protectedSubtitle: (when: string): string => `上次备份：${when}`,
-  noBackupTitle: '尚未备份',
-  noBackupSubtitle: '点击下方按钮，立即为聊天记录生成一份本机保护',
-  backingUpTitle: '正在备份…',
-  backingUpSubtitle: '请稍候，期间可以继续使用',
-  errorTitle: '备份暂时不可用',
-  backupButton: '立即备份',
-  backupFootnote: '卸载应用会清除本机数据。换手机请使用下方「导出备份文件」。',
-  backupDone: '备份完成',
+  // 导出：不设密码，点一下直接生成文件并拉起系统分享
+  exportButton: '导出所有聊天记录',
+  exportHint: '换手机或卸载应用前，请先导出。文件没有设置密码，请只发给你信任的人。',
+  exportDone: '聊天记录文件已生成',
 
-  // 卡片二：换机与导入导出
-  transferTitle: '换机与导入导出',
-  exportButton: '导出备份文件',
-  exportHint: '生成一个备份文件，换手机或留底时使用。',
-  exportPassphraseNote: '请设置口令（至少 6 位）。忘记口令将无法打开备份文件。',
-  exportPassphraseLabel: '备份口令',
-  exportPassphrasePlaceholder: '至少 6 位',
-  exportPassphraseTooShort: '口令至少需要 6 位',
-  exportSubmit: '生成备份文件',
-  exportDone: '备份文件已生成，请妥善保管口令',
+  // 导入：按文件头自动识别，只有带密码的旧文件才问密码
   importButton: '导入聊天记录',
-  importHint: '选择鲸落备份文件或 DeepSeek 导出的 ZIP，会自动识别。',
+  importPassphraseTitle: '请输入密码',
   importPassphraseNote: (fileName: string | null): string =>
-    `请输入导出这份备份文件时设置的口令${fileName === null ? '' : `（文件：${fileName}）`}。`,
-  importPassphraseLabel: '备份口令',
-  importPassphrasePlaceholder: '输入口令',
-  importPassphraseRequired: '请输入口令',
+    `这个文件设置了密码，请输入导出时设置的密码${fileName === null ? '' : `（文件：${fileName}）`}。`,
+  importPassphraseLabel: '密码',
+  importPassphrasePlaceholder: '输入密码',
+  importPassphraseRequired: '请输入密码',
   importSubmit: '继续',
   cancel: '取消',
   confirmImport: '确认导入',
   confirmImportTitle: '导入聊天记录',
   confirmImportBody: (conversations: number, attachments: number): string =>
     `识别到 ${String(conversations)} 个对话、${String(attachments)} 个附件。导入后将与现有记录合并，不会覆盖当前对话。`,
+  /**
+   * 导入回执（如实）：只看新增数。
+   *   · 新增 0（含「只合并了已有对话」）：这些对话已经在手机里了，没有重复导入；
+   *   · 有新增、无合并：导入完成，新增 N 个对话；
+   *   · 有新增、有合并：导入完成，新增 N 个，合并 M 个已有对话。
+   */
   importDone: (added: number, merged: number): string =>
-    merged > 0
-      ? `导入完成，新增 ${String(added)} 个对话，合并 ${String(merged)} 个已有对话`
-      : `导入完成，新增 ${String(added)} 个对话`,
+    added <= 0
+      ? '这些对话已经在手机里了，没有重复导入'
+      : merged > 0
+        ? `导入完成，新增 ${String(added)} 个，合并 ${String(merged)} 个已有对话`
+        : `导入完成，新增 ${String(added)} 个对话`,
+  viewChats: '去查看',
   linkImportButton: '从链接导入',
-  linkImportNote: '粘贴 DeepSeek 导出 ZIP 或鲸落备份文件的下载链接。',
+  linkImportNote: '粘贴聊天记录文件的下载链接（以 https:// 开头）。',
   linkImportLabel: '文件链接',
   linkImportPlaceholder: 'https://',
   linkImportSubmit: '下载并导入',
-  linkInvalid: '请输入以 http:// 或 https:// 开头的链接',
+  linkInvalid: '请使用以 https:// 开头的链接',
   linkDownloadFailed: '下载没有成功，请检查网络和链接后重试',
-  busyExporting: '正在生成备份文件…',
+  busyExporting: '正在生成聊天记录文件…',
   busyReading: '正在读取文件…',
   busyDownloading: '正在下载文件…',
   busyChecking: '正在检查文件…',
@@ -92,19 +89,19 @@ export const COPY = Object.freeze({
   readFileFailed: '读取文件没有成功，请重新选择文件后重试',
   unavailable: '暂不可用',
 
-  // 卡片三：存储空间
-  storageTitle: '存储空间',
-  storageUsed: (size: string): string => `已使用 ${size}（聊天记录与图片附件）`,
+  // 存储：「已使用 X」是右侧值行，不可点；清理缓存是一行
+  storageUsedLabel: '已使用',
+  storageUsed: (size: string): string => `已使用 ${size}`,
   storageUnreadable: '暂时无法读取占用情况',
   storageDedupe: (size: string): string => `已自动合并重复文件，节省 ${size}`,
-  clearCacheButton: '清理临时缓存',
-  clearCachePromise: '仅清理缓存，不会删除聊天记录和附件',
+  clearCacheButton: '清理缓存',
+  clearCachePromise: '只清理缓存，不会删除聊天记录和附件',
   clearCacheFreed: (size: string): string => `已清理 ${size}`,
   clearCacheNothing: '没有需要清理的内容',
 
-  // 折叠区
-  diagnosticsToggleOpen: '查看技术与诊断信息',
-  diagnosticsToggleClose: '收起技术与诊断信息',
+  // 折叠区入口：页面最底部一行很小的灰字
+  diagnosticsToggleOpen: '遇到问题？查看诊断信息',
+  diagnosticsToggleClose: '收起诊断信息',
   copyDiagnostics: '复制诊断信息',
   copyDiagnosticsDone: '诊断信息已复制',
   copyDiagnosticsFailed: '复制没有成功，请稍后重试',
@@ -121,7 +118,7 @@ export const MESSAGES = Object.freeze({
       ? '手机剩余空间不足，请先腾出一些空间后再试'
       : `手机剩余空间不足，至少需要腾出 ${shortfall} 后再试`,
   spaceUnknown: '暂时无法确认剩余空间，请稍后重试；仍失败请先清理手机存储',
-  cryptoUnavailable: '加密环境异常，已为你暂停备份（不会生成未加密的备份）。请重启应用后重试',
+  cryptoUnavailable: CRYPTO_UNAVAILABLE_MESSAGE,
   rollbackDone: '操作未完成，你的聊天记录保持原样，没有受到影响',
   rollbackResidue: '上次操作没有完全结束，应用会在下次启动时自动处理，请先不要卸载应用',
   notOwned: '这条记录不属于当前账号，已跳过',
@@ -130,8 +127,10 @@ export const MESSAGES = Object.freeze({
 
 /** 规格 §2 的导入类文案。 */
 export const IMPORT_MESSAGES = Object.freeze({
-  wrongPassphrase: '口令不正确，请重试',
-  unrecognized: '这个文件无法识别，请确认选择的是鲸落备份文件或 DeepSeek 导出的 ZIP',
+  wrongPassphrase: '密码不正确，请重试',
+  unrecognized: '这个文件无法识别，请确认选择的是鲸落导出的聊天记录文件或 DeepSeek 导出的 ZIP',
+  /** 带密码的旧文件在本机打不开（解密引擎不可用）：导入场景专用，不借用「暂停备份」那一句 */
+  cannotOpenProtected: '这台手机暂时无法打开这个带密码的文件，请重启应用后重试',
   rolledBack: '导入未完成，你原来的聊天记录没有受到任何影响，可以重试。',
 })
 
@@ -177,6 +176,14 @@ const RESIDUE_PATTERN = /applying|回滚.{0,6}残留|残留|rollback[-_ ]?(?:res
 const ROLLBACK_DONE_PATTERN = /已回滚|回滚完成|rolled[-_ ]?back|rollback[-_ ]?(?:done|complete)/i
 const NOT_OWNED_PATTERN = /墓碑|tombstone|权限|permission|scope|越权|forbidden|not[-_ ]?owned|不属于/i
 
+/** 加密环境类结论在各场景下的人话：「暂停备份」那句只属于备份 / 恢复。 */
+const cryptoTextFor = (context: UserMessageContext): string =>
+  context === 'backup' || context === 'restore'
+    ? MESSAGES.cryptoUnavailable
+    : context === 'import'
+      ? IMPORT_MESSAGES.cannotOpenProtected
+      : FALLBACK_BY_CONTEXT[context]
+
 const normalizeInput = (input: unknown): UserMessageInput => {
   if (typeof input === 'string') {
     return CODE_SHAPE.test(input) ? { code: input } : { reason: input }
@@ -220,7 +227,7 @@ export const toUserMessage = (input: unknown, context: UserMessageContext = 'bac
     return { text: '现在还没有可以导出的聊天记录' }
   }
   if (code === 'share-unavailable') {
-    return { text: '这台手机没有可用的分享面板，备份文件没有保存成功，请换一种方式重试' }
+    return { text: '这台手机没有可用的分享面板，聊天记录文件没有保存成功，请换一种方式重试' }
   }
   if (code === 'not-confirmed') {
     return { text: '请先确认后再导入' }
@@ -238,9 +245,10 @@ export const toUserMessage = (input: unknown, context: UserMessageContext = 'bac
     return { text: MESSAGES.spaceUnknown }
   }
 
-  // ③ 加密环境
+  // ③ 加密环境：只有备份 / 恢复场景才说「已暂停备份」；
+  //    导入带密码的旧文件时换成导入专句；导出（不设密码）与清理根本不依赖加密，走各自的兜底句
   if (CRYPTO_CODES.has(code)) {
-    return { text: MESSAGES.cryptoUnavailable }
+    return { text: cryptoTextFor(context) }
   }
 
   // ④ 回滚：残留要先于「已回滚」判断（残留句里没有「已回滚」，但 `applying` 与回滚码可能同现）
@@ -264,7 +272,7 @@ export const toUserMessage = (input: unknown, context: UserMessageContext = 'bac
     return { text: MESSAGES.spaceUnknown }
   }
   if (CRYPTO_PATTERN.test(haystack)) {
-    return { text: MESSAGES.cryptoUnavailable }
+    return { text: cryptoTextFor(context) }
   }
   if (NOT_OWNED_PATTERN.test(haystack)) {
     return { text: MESSAGES.notOwned }

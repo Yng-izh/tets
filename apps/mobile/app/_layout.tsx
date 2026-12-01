@@ -22,16 +22,13 @@
  *   5. 挂 `runStartupRecovery()`（src/shell/startupRecovery.ts）—— 把上次中断的流式回复恢复成中断态，
  *      并把「恢复了几条」交给界面。它**失败也不阻塞启动**，但必须提示一句人话
  *      「上次操作没有完全结束，应用会自动处理，请先不要卸载应用」（原始错误进折叠区）；
- *   6. 首启闭环（S01-3 + 首启显式选择，见 `src/shell/firstRunChoice.ts`）—— **顺序不许颠倒**：
+ *   6. 首启闭环（S01-3，见 `src/shell/firstRunChoice.ts`）—— **什么都不问，直接进聊天页**，顺序不许颠倒：
  *      先 `preflightLegacyStore()` 问两条标记（迁移完成标记 / 「全新安装」标记），命中就直接建库进
- *      ready（零探测、零阻塞）；都不命中就**不自动建库、不自动判全新**，落「首启显式选择」
- *      （① 全新开始 ② 从旧版本导入）；只有用户显式点①之后，才写「全新安装」标记并
- *      `openDatabaseAfterLegacyProbe()` 建库。② 的路径是「导入说明页 → 二次确认『创建空聊天库并去导入』→
- *      同样先写标记再建库 → 就绪后 `FirstRunImportEntryJump` 自动打开 `/data-protection`」
- *      （首启态没有任何导航器，所以跳转只能放在库就绪之后）。
- *      `unknown` / `legacy-unreadable` 任何一条路都不建空库。
- *      那条已被删除的 WebView 探测路线留下的 `capability-blocked` 是**已知事实**：它只否决
- *      「自动判定」，不再单独否决启动（用户已明确选择时启动照走）。
+ *      ready（零探测、零阻塞）；都不命中且探测结论是 `capability-blocked`（桥已删除，这是**已知事实**）
+ *      ⇒ **自动**写「全新安装」标记，写成功后才 `openDatabaseAfterLegacyProbe()` 建库、进 ready；
+ *      写标记失败 ⇒ 不开库，走救援页（通用文案）。旧版数据在 WebView IndexedDB，新库在 `files/SQLite/`，
+ *      目录隔离，建空库不碰旧数据；想带旧记录的人之后在「聊天记录与备份」导入文件。
+ *      `unreadable` / `version-unknown` / `probe-failed`（探测结论不可信）任何情况都不建空库、不写标记，进救援页。
  *
  * 「迁移失败不许自动重试、不许清库」在这里同样是结构性的保证：本文件没有重试循环、
  * 没有清库调用，每次挂载 / 每次点「重试」只跑一次；重试是**用户点出来的动作**。
@@ -76,22 +73,10 @@ import {
 } from '../src/shell/adapters/bootPorts.js'
 import { createLegacyMigrationMarkerStore, LEGACY_MIGRATION_MARKER_KEY } from '../src/shell/adapters/legacyMigrationBridge.js'
 import {
-  FIRST_RUN_CHOICE_REQUIRED_CODE,
-  FIRST_RUN_IMPORT_CONFIRMED,
-  FIRST_RUN_IMPORT_REQUIRED_CODE,
-  FIRST_RUN_OPTIONS,
   FRESH_INSTALL_MARKER_KEY,
-  FirstRunChoiceRequiredError,
-  FirstRunImportRequiredError,
   createFreshInstallMarkerStore,
   runFirstRunGatedBoot,
 } from '../src/shell/firstRunChoice.js'
-import type { FirstRunChoice } from '../src/shell/firstRunChoice.js'
-import {
-  FirstRunChoiceScreen,
-  FirstRunImportEntryJump,
-  FirstRunImportScreen,
-} from '../src/presentation/rescue/FirstRunChoiceScreen.js'
 import { DiagnosticsFold, buildVersionTooNewLines } from '../src/presentation/rescue/RescueDiagnostics.js'
 import type { RescuePortRows } from '../src/presentation/rescue/RescueDiagnostics.js'
 import { RecoveryNotice, RescueScreen } from '../src/presentation/rescue/RescueScreen.js'
@@ -142,13 +127,13 @@ const productionPortRegistry = createPortRegistry()
 /**
  * 「确认本机没有旧数据」的那条证据从哪来 —— 不靠探测（WebView 探测路线已整套删除，
  * `legacyProbe` 恒 `capability-blocked`），靠**用户/历史提交过的标记**：
- *   · `already-migrated`          迁移完成标记命中（我迁过）；
- *   · `fresh-install-confirmed`   用户此前显式确认过「这台设备上没有旧数据」；
- *   · `explicit-choice-confirmed` 用户刚刚在这次首启选择里点下①。
+ *   · `already-migrated`        迁移完成标记命中（我迁过）；
+ *   · `fresh-install-confirmed` 本机此前首次启动时已自动创建过空库（「全新安装」标记命中）；
+ *   · `auto-first-launch`       本机这一次是首次启动：闸门刚刚自动写下标记并建了空库。
  *
  * 这三种情况下「旧库里已经没有需要迁的东西」是**已知结论**，不是未知。把它如实交给 F15 判定，
  * 启动才能到 `migrated` / `confirmed-fresh`；不给的话判定只拿得到 `capability-blocked`
- * ⇒ `unknown` ⇒ 进恢复入口 —— 首启选择就白点了（真机现场：选完①仍然「装配失败」）。
+ * ⇒ `unknown` ⇒ 进恢复入口（真机现场：首次启动后仍然「装配失败」）。
  * `legacy-data-found`（真探测到旧库）不给，走探测端口 → 有旧库就必须迁，绝不建空库。
  *
  * 版本号只用于启动判定的版本兼容闸门（`SUPPORTED_SOURCE_VERSIONS` 的下限），
@@ -160,14 +145,10 @@ const legacyEvidenceForBootPath = (path: string): LegacyIdbSlotPorts | undefined
   path === 'legacy-data-found' ? undefined : createAbsentLegacyIdbSlotPorts(LEGACY_ABSENT_SOURCE_VERSION)
 
 /**
- * 生产加载器。第二个参数是「用户这一次的首启选择」的**读口**（`null` = 还没选）：
- * 根布局持有它，用户点下①/②之后把值写进去再重跑启动 —— 加载器自己不认识 UI，也不缓存选择
- * （每次启动现读一次），所以「用户到底选了什么」只有一处事实。
+ * 生产加载器。首次启动不问用户任何问题：标记命中直接开库，没有标记就由闸门自动写标记再开库
+ * （见 `firstRunChoice.ts`）；探测结论不可信时拒绝（进救援页）。
  */
-const createProductionHostLoader = (
-  onSessionLost: () => void,
-  readFirstRunChoice: () => FirstRunChoice | null,
-): ShellEnvironmentLoader => async () => {
+const createProductionHostLoader = (onSessionLost: () => void): ShellEnvironmentLoader => async () => {
   // 平台端口先备好：这四件都不碰数据库文件，可以在「探测旧库」之前构造。
   const network = createNativeNetworkPort()
   const secureStore = createNativeSecureStore()
@@ -175,7 +156,7 @@ const createProductionHostLoader = (
 
   // ① 两条标记（都走 SecureStore 键值口）：
   //    · 迁移完成标记（S01-3）—— 老用户「我迁过」的证据；
-  //    · 「全新安装」标记 —— 用户在某次首启选择里显式确认「这台设备上没有旧数据」的收据。
+  //    · 「全新安装」标记 —— 本机首次启动时闸门自动写下的「已创建空库」收据。
   //    两条都只在被提交过之后命中；读不出来 / 坏的标记**不认**（预检会照旧 fail-closed）。
   const legacyMigrationMarker = createLegacyMigrationMarkerStore({
     read: () => secureStore.get(LEGACY_MIGRATION_MARKER_KEY),
@@ -198,7 +179,7 @@ const createProductionHostLoader = (
     // 目录与旧 Capacitor 壳未必是同一份，覆盖安装后读不到旧库，探出来的 not-found 是假结论）。
     // 所以这里如实拿到 undefined ⇒ probe() 报 capability-blocked。**这是已知事实**：
     // 它只否决「自动判定旧库在不在」，不再单独否决启动 —— 标记命中就直接建库进 ready，
-    // 标记都不命中则由用户的首启显式选择接管（`firstRunChoice.ts`）。
+    // 标记都不命中则由首启闸门自动写标记后建库（`firstRunChoice.ts`）。
     legacyProbeChannel: resolveLegacyProbeBridge(),
     // 墓碑：直接给 `tombstoneStore` 的持久化读。读不出来它就抛，装配层的保护操作据此拒绝；
     // 这里**不**包成 `async () => []` —— 那等于替用户回答「本机没删过东西」。
@@ -219,7 +200,6 @@ const createProductionHostLoader = (
     probe: bootPorts.legacyProbe,
     marker: legacyMigrationMarker,
     freshInstall: freshInstallMarker,
-    choice: readFirstRunChoice(),
     now: () => Date.now(),
     io: {
       open: () => createExpoSqliteDriver({ databaseName: 'jingluo-main.db' }),
@@ -228,14 +208,6 @@ const createProductionHostLoader = (
       },
     },
   })
-  if (gate.kind === 'needs-choice') {
-    // 没有标记、用户也还没选 ⇒ **不建库**，界面临时渲染首启选择页（不是救急页）。
-    throw new FirstRunChoiceRequiredError({ reason: gate.reason, options: gate.options })
-  }
-  if (gate.kind === 'import-required') {
-    // 用户选了「从旧版本导入」⇒ **不建库**，界面给导入入口。
-    throw new FirstRunImportRequiredError({ reason: gate.reason, importEntry: gate.importEntry })
-  }
   if (gate.kind === 'refused') {
     // 拒绝是一种结论：带上 code（`legacy-store-unreadable` 等）与真实原因交给启动序列，
     // 由它落成 `blocked` 并进 RescueScreen —— 不在这里清库、也不兜底建空库。
@@ -494,14 +466,6 @@ export default function RootLayout(): ReactNode {
   const [report, setReport] = useState<StartupRecoveryReport | null>(null)
   const [phases, setPhases] = useState<readonly BootPhase[]>([])
   const [readOnlyMode, setReadOnlyMode] = useState(false)
-  /**
-   * 用户这一次的首启选择（`null` = 还没选）。放在 ref 里、不走 state：
-   * 它只被「下一次启动加载器」读一次，本身不驱动渲染；驱动渲染的是 `attempt`。
-   */
-  const firstRunChoiceRef = useRef<FirstRunChoice | null>(null)
-  /** 用户在导入说明页确认了「先创建空聊天库再导入」：库就绪后自动打开「聊天记录与备份」（只跳一次）。 */
-  const [importEntryPending, setImportEntryPending] = useState(false)
-  const finishImportEntryJump = useCallback(() => setImportEntryPending(false), [])
   /** 登录态失效提示（恢复被拒 / 运行中刷新被拒）；用户点关闭或重新登录后清掉。 */
   const [sessionNotice, setSessionNotice] = useState<string | null>(null)
   /**
@@ -554,7 +518,7 @@ export default function RootLayout(): ReactNode {
     }
     const loader = hasRegisteredSlots
       ? createMobileEnvironmentLoader()
-      : createProductionHostLoader(handleSessionLost, () => firstRunChoiceRef.current)
+      : createProductionHostLoader(handleSessionLost)
     // 只跑一次（含用户点「重试」）：不轮询、不自增长循环、不重跑迁移。
     // 优先走 W14-01 的 `runStartupSequence`（`assemble → read-persistence → migrate → enter-ui` 四步守卫），
     // 并保持与 `startShell` 的契约一致。
@@ -625,34 +589,13 @@ export default function RootLayout(): ReactNode {
     }
   }, [attempt])
 
-  /**
-   * 重试 = 清掉上一条路径（也清掉首启选择）后**再跑一次启动**。
-   * 清选择是必要的：在「从旧版本导入」页点「返回」时，如果留着
-   * `import-from-old-version`，启动会再落一次「不建库」—— 用户会以为按钮没生效。同时清掉「就绪后去导入」的待办。
-   */
+  /** 重试 = **再跑一次启动**（只由用户点出来；不轮询、不自动重试）。 */
   const retry = useCallback(() => {
-    setReadOnlyMode(false)
-    firstRunChoiceRef.current = null
-    setImportEntryPending(false)
-    setAttempt((value) => value + 1)
-  }, [])
-
-  /** 用户在首启选择页点了①或②：记下选择，然后重跑一次启动（建库 / 给导入入口都由加载器那一侧判）。 */
-  const chooseFirstRun = useCallback((choice: FirstRunChoice) => {
-    firstRunChoiceRef.current = choice
-    setImportEntryPending(choice === FIRST_RUN_IMPORT_CONFIRMED)
     setReadOnlyMode(false)
     setAttempt((value) => value + 1)
   }, [])
 
   const bootState: BootState | null = sequenceResult?.state ?? null
-  /**
-   * 启动被哪条路径挡下的（`blocked.code`）。首启两条路要渲染**各自的**界面，不能混进救急页：
-   * 「第一次启动」不是故障，把它画成 RescueScreen 会让用户以为数据出了问题。
-   */
-  const failureCode = result === null || result.failure === null ? '' : result.failure.code
-  const isFirstRunStep =
-    failureCode === FIRST_RUN_CHOICE_REQUIRED_CODE || failureCode === FIRST_RUN_IMPORT_REQUIRED_CODE
   const gateReadOnly = sequenceResult?.readOnly?.readOnly === true
   const isReady =
     result !== null &&
@@ -699,24 +642,9 @@ export default function RootLayout(): ReactNode {
             </View>
           </ChatScreenPortsProvider>
         ) : null}
-        {result !== null && failureCode === FIRST_RUN_CHOICE_REQUIRED_CODE ? (
-          <FirstRunChoiceScreen
-            reason={result.failure === null ? '' : result.failure.message}
-            options={FIRST_RUN_OPTIONS}
-            onChoose={chooseFirstRun}
-          />
-        ) : null}
-        {result !== null && failureCode === FIRST_RUN_IMPORT_REQUIRED_CODE ? (
-          <FirstRunImportScreen
-            reason={result.failure === null ? '' : result.failure.message}
-            onChoose={chooseFirstRun}
-            onBack={retry}
-          />
-        ) : null}
         {result !== null && !readOnlyMode && isReady ? (
           <ChatScreenPortsProvider ports={chatPorts}>
             <View style={styles.flex}>
-              <FirstRunImportEntryJump pending={importEntryPending} ready={isReady} onDone={finishImportEntryJump} />
               <RecoveryNotice report={report} />
               <SessionExpiredNotice notice={sessionNotice} onDismiss={() => setSessionNotice(null)} />
               {/*
@@ -749,7 +677,6 @@ export default function RootLayout(): ReactNode {
         {result !== null &&
         (bootState === null || bootState.kind !== 'version-too-new') &&
         !readOnlyMode &&
-        !isFirstRunStep &&
         result.state !== 'ready' ? (
           <RescueScreen
             result={result}

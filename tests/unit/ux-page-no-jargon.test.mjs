@@ -4,7 +4,7 @@
 //
 // 扫描对象 = 页面里**默认可见**的源码（屏幕组件、文案表、存储卡片视图、路由）：
 //   · 提取字符串字面量（'..' ".." `..`）与 JSX 文本节点；注释不算；`console.*(...)` 调用整体剔除（日志不是界面）；
-//   · **排除折叠区内部**：`DiagnosticsPanel.tsx` / `diagnosticsReport.ts` 只在用户展开折叠区后才出现，允许工程词；
+//   · **排除折叠区内部**：`DiagnosticsPanel.tsx` / `diagnosticsReport.ts` / `backupCopy.ts`（自动备份文案）只在用户展开折叠区后才出现，允许工程词；
 //     但折叠区必须真的默认收起 —— 本文件同时钉住「屏幕只在 diagnosticsOpen 为真时才渲染 DiagnosticsPanel」。
 //   · 能证伪：喂含禁用词的样例（以及把禁用词注入真实屏幕源码的副本）必须红。
 //
@@ -104,7 +104,7 @@ const visibleTexts = (source, { jsx = true } = {}) => {
     texts.push((match[1] ?? match[2] ?? match[3] ?? '').replace(/\$\{[^}]*\}/g, ''))
   }
   if (jsx) {
-    const jsxText = />([^<>{}=;\n][^<>{}]*)</g
+    const jsxText = /[>}]([^<>{}=;\n][^<>{}]*)</g
     for (let match = jsxText.exec(code); match !== null; match = jsxText.exec(code)) {
       texts.push(match[1] ?? '')
     }
@@ -128,9 +128,11 @@ const VISIBLE_FILES = [
   `${DP}/userMessages.ts`,
   `${DP}/storageCardView.ts`,
   `${DP}/importDetect.ts`,
+  `${DP}/linkImport.ts`,
+  `${DP}/plainExport.ts`,
   'apps/mobile/app/(screen)/data-protection.tsx',
 ]
-const FOLDED_FILES = [`${DP}/DiagnosticsPanel.tsx`, `${DP}/diagnosticsReport.ts`]
+const FOLDED_FILES = [`${DP}/DiagnosticsPanel.tsx`, `${DP}/diagnosticsReport.ts`, `${DP}/backupCopy.ts`]
 
 test('默认可见的字符串字面量不含规格 §6 禁用词', () => {
   for (const file of VISIBLE_FILES) {
@@ -157,17 +159,22 @@ test('折叠区默认收起：屏幕只在 diagnosticsOpen 为真时才渲染 Di
   for (const word of ['PBKDF2', '密钥槽', '快照代数']) {
     assert.ok(read(`${DP}/DiagnosticsPanel.tsx`).includes(word) || folded.includes(word), `折叠区应含 ${word}`)
   }
-  // 默认可见页面里「展开」「复制诊断信息」入口都有
+  // 默认可见页面里「展开」「复制诊断信息」入口都有（入口是页面最底部一行小灰字）
   const copy = read(`${DP}/userMessages.ts`)
-  assert.match(copy, /查看技术与诊断信息/)
+  assert.match(copy, /遇到问题？查看诊断信息/)
   assert.match(copy, /复制诊断信息/)
 })
 
-test('屏幕默认可见的唯一入口文案齐全：标题 / 三张卡片 / 唯一按钮', () => {
+test('屏幕默认可见的入口文案齐全：标题 / 导出 / 导入 / 链接 / 清理缓存；「立即备份」只在折叠区文案里', () => {
   const copy = read(`${DP}/userMessages.ts`)
-  for (const text of ['聊天记录与备份', '立即备份', '换机与导入导出', '导出备份文件', '导入聊天记录', '从链接导入', '存储空间', '清理临时缓存']) {
+  for (const text of ['聊天记录与备份', '导出所有聊天记录', '导入聊天记录', '从链接导入', '清理缓存']) {
     assert.ok(copy.includes(text), `文案表缺「${text}」`)
   }
+  // 旧版默认可见的卡片标题 / 大按钮不得回来：「立即备份」搬进折叠区专用文案文件
+  for (const text of ['立即备份', '换机与导入导出', '导出备份文件', '存储空间', '清理临时缓存']) {
+    assert.equal(copy.includes(text), false, `默认可见文案表里不得再有「${text}」`)
+  }
+  assert.ok(read(`${DP}/backupCopy.ts`).includes('立即备份'), '「立即备份」在折叠区专用文案里')
   assert.equal(copy.includes('数据保护'), false, '旧标题「数据保护」不得再出现在默认文案里')
 })
 
@@ -185,12 +192,12 @@ test('证伪：含禁用词的样例必须被扫出来', () => {
   }
   // 把禁用词注入真实屏幕源码的副本：必须红
   const real = read(`${DP}/ProtectionScreen.tsx`)
-  const injected = real.replace("label={COPY.backupButton}", "label={'立即备份（SQLite 原子写入）'}")
+  const injected = real.replace("label={COPY.exportButton}", "label={'导出所有聊天记录（SQLite 原子写入）'}")
   assert.notEqual(injected, real, '注入点必须存在')
   const hits = scan(injected).map((hit) => hit.word)
   assert.ok(hits.includes('SQLite') && hits.includes('原子'), `注入后应被扫出：${JSON.stringify(hits)}`)
   // 把禁用词注入文案表的副本：必须红
-  const copyInjected = read(`${DP}/userMessages.ts`).replace("backupDone: '备份完成'", "backupDone: '备份完成（COMMITTED）'")
+  const copyInjected = read(`${DP}/userMessages.ts`).replace("exportDone: '聊天记录文件已生成'", "exportDone: '聊天记录文件已生成（COMMITTED）'")
   assert.ok(scan(copyInjected, { jsx: false }).some((hit) => hit.word === 'COMMITTED'))
 })
 

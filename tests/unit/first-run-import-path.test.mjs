@@ -1,22 +1,22 @@
 // [layer: unit | 依赖: 无（真实首启闸门 + 真实启动序列 + 内存标记口；读源码做结构钉子） | 耗时: <1s]
 //
-// 「新手机恢复旧备份」的用户路径（规格 docs/product/FILE-STORAGE-UX-SPEC.md §1）：
-//   首启页 →「导入旧版聊天记录」→ 说明页「创建空聊天库并去导入」→ 二次确认 → 写标记 + 开库
-//   → 库就绪后自动打开「聊天记录与备份」→ 选文件 / 口令 / 确认 → 导入 → 回主界面。
+// 「首次打开直接进聊天页」（规格 docs/product/FILE-STORAGE-UX-SPEC.md §1）：
+//   不管新手机还是升级，打开应用什么都不问。想带旧记录的人，之后在「聊天记录与备份」页导入文件（合并，不覆盖）。
 //
-// 修前的病灶：首启态没有任何导航器，`router.push('/data-protection')` 是空操作；就算路由到了，
-// 容器也是 null，导入无处可写。选的方案 A：导入分支经**二次确认**后与「直接开始使用」同样先写标记再开库，
-// 库就绪（导航器已挂载、容器非空）之后再进 /data-protection。
+// 为什么安全：旧版 Capacitor 壳的数据在 WebView 的 IndexedDB，新库在 `files/SQLite/`，目录隔离，建空库
+// 不会读写 / 覆盖 / 删除旧数据；旧库探测桥已删，生产里 `legacyProbe` 恒 `capability-blocked`（没有探测能力）。
+// `unreadable / version-unknown / probe-failed`（探测跑了但结论不可信）仍然**拒绝**。
 //
 // 这里钉住：
-//   ① 选导入 + 已确认 ⇒ 先写标记再开库；
-//   ② 选导入但未确认 ⇒ 不写标记、不开库；
-//   ③ unreadable / version-unknown / probe-failed ⇒ 无论选什么（含导入已确认）都拒绝、不开库、不写标记；
-//   ④ 导入完成后再次冷启动 ⇒ 零探测直达 ready；
-//   ⑤ 标记写失败 ⇒ 不开库；
-//   ⑥ 「库就绪后才跳」的纯判定、说明页 / 根布局的结构接线、文案（禁用词 + 不夸口）。
+//   ① 迁移标记 / 「全新安装」标记命中 ⇒ 直接开库，零探测；
+//   ② 无标记 + capability-blocked ⇒ 自动写标记**先于**开库，然后 ready（真跑启动序列，无首启 failure code）；
+//   ③ 写标记失败 ⇒ 不开库、通用失败（救援页），不留半个标记；
+//   ④ 三类不可信结论 ⇒ 拒绝、不写标记、不开库；
+//   ⑤ 第二次冷启动零探测直接 ready；
+//   ⑥ 源码结构：首启页文件与接线已删干净；`_layout` 不再有选择 / 导入跳转；
+//   ⑦ 文案：`FIRST_RUN_UNSURE_MESSAGE` 无禁用词、不夸口。
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -29,18 +29,23 @@ const REPO = fileURLToPath(new URL('../../', import.meta.url))
 const read = (rel) => readFileSync(path.join(REPO, rel), 'utf8')
 
 const firstRun = await loadTsModule('apps/mobile/src/shell/firstRunChoice.ts')
-const { RESCUE_COPY, rescueReasonLine } = await loadTsModule('apps/mobile/src/presentation/rescue/rescueCopy.ts')
+const bootPorts = await loadTsModule('apps/mobile/src/shell/adapters/bootPorts.ts')
+const { RESCUE_COPY, classifyRescueReason, rescueReasonLine } = await loadTsModule(
+  'apps/mobile/src/presentation/rescue/rescueCopy.ts',
+)
 const { runStartupSequence } = await loadTsModule('apps/mobile/src/bootstrap/startupSequence.ts')
+const wiring = await loadTsModule('apps/mobile/src/shell/featureWiring.ts')
+const { FEATURE_PORT_REQUIREMENTS } = await loadTsModule('apps/mobile/src/shell/featurePorts.ts')
 
-const SCREEN = read('apps/mobile/src/presentation/rescue/FirstRunChoiceScreen.tsx')
 const LAYOUT = read('apps/mobile/app/_layout.tsx')
-
-const IMPORT = firstRun.FIRST_RUN_IMPORT_CONFIRMED
+const SCREEN_REL = 'apps/mobile/src/presentation/rescue/FirstRunChoiceScreen.tsx'
 const KEY = firstRun.FRESH_INSTALL_MARKER_KEY
+const FIRST_RUN_CODES = ['first-run-choice-required', 'first-run-import-required']
 
 // ───────────────────────────── 替身（只替端口，不替被测逻辑） ─────────────────────────────
 
-const bridgeLessProbe = (result = { status: 'capability-blocked' }) => {
+/** 生产真机的状态：桥已删除，capability 恒 blocked。 */
+const bridgeLessProbe = () => {
   const calls = []
   return {
     calls,
@@ -51,7 +56,7 @@ const bridgeLessProbe = (result = { status: 'capability-blocked' }) => {
       },
       probe: async () => {
         calls.push('probe')
-        return result
+        return { status: 'capability-blocked' }
       },
     },
   }
@@ -74,27 +79,31 @@ const availableProbe = (result) => {
   }
 }
 
-const recordingIo = () => {
+/** `events` 是共享时间线：写标记与开库谁先谁后，一眼可见。 */
+const recordingIo = (events) => {
   const calls = []
   return {
     calls,
     io: {
       open: async () => {
         calls.push('open-sqlite')
+        events.push('open-sqlite')
         return { name: 'driver' }
       },
       initSchema: async () => {
         calls.push('init-schema')
+        events.push('init-schema')
       },
     },
   }
 }
 
-const kvBackend = (map = new Map(), { failWrite = false } = {}) => ({
+const kvBackend = (map = new Map(), { failWrite = false, events = [] } = {}) => ({
   map,
   ports: (key) => ({
     read: async () => (map.has(key) ? map.get(key) : null),
     write: async (value) => {
+      events.push('write-marker')
       if (failWrite) throw new Error('disk full')
       map.set(key, value)
     },
@@ -110,217 +119,348 @@ const noMigrationMarker = {
   commit: async () => ({ status: 'invalid', detail: '本用例不写迁移标记' }),
   clear: async () => {},
 }
+const migratedMarker = {
+  read: async () => ({ status: 'migrated', detail: '已迁移：v12 → v15' }),
+  commit: async () => ({ status: 'invalid', detail: '本用例不写迁移标记' }),
+  clear: async () => {},
+}
 
-const gate = ({ kv, probe = bridgeLessProbe(), choice }) => {
-  const io = recordingIo()
+const gate = ({ kv, probe = bridgeLessProbe(), marker = noMigrationMarker, events = [] }) => {
+  const io = recordingIo(events)
   return {
     io,
     probe,
+    events,
     run: () =>
       firstRun.runFirstRunGatedBoot({
         probe: probe.port,
-        marker: noMigrationMarker,
+        marker,
         freshInstall: firstRun.createFreshInstallMarkerStore(kv.ports(KEY)),
         io: io.io,
-        choice,
         now: () => 1_700_000_000_000,
       }),
   }
 }
 
-// ───────────── ① 选导入 + 已确认 ⇒ 先写标记，再开库 ─────────────
+// ── 真实启动序列的 ready 装配（与 w14-01 同一套槽位口径：宁可抛错也不假装有值） ──
 
-test('FIRST-RUN-IMPORT ①：选导入且已二次确认 ⇒ 先写标记再开库（capability-blocked 不再否决）', async () => {
-  const kv = kvBackend()
-  const { io, run } = gate({ kv, choice: IMPORT })
-  const outcome = await run()
-  assert.equal(outcome.kind, 'opened', `已确认必须建库，实际 ${outcome.kind}`)
-  assert.equal(outcome.path, 'explicit-import-confirmed')
-  const writeAt = outcome.trace.indexOf('write-fresh-install-marker')
-  const openAt = outcome.trace.indexOf('open-sqlite')
-  assert.ok(writeAt >= 0, `trace 必须有写标记：${outcome.trace.join(' → ')}`)
-  assert.ok(openAt > writeAt, `写标记必须在开库之前：${outcome.trace.join(' → ')}`)
-  assert.deepEqual(io.calls, ['open-sqlite', 'init-schema'])
-  assert.equal(kv.map.has(KEY), true, '标记必须真的写进存储')
-})
-
-test('FIRST-RUN-IMPORT ①：「没探到旧库」（not-found / not-probed）时同样允许，因为用户已显式选择', async () => {
-  for (const status of ['not-found', 'not-probed']) {
-    const kv = kvBackend()
-    const { io, run } = gate({ kv, probe: availableProbe({ status }), choice: IMPORT })
-    const outcome = await run()
-    assert.equal(outcome.kind, 'opened', status)
-    assert.deepEqual(io.calls, ['open-sqlite', 'init-schema'], status)
+const capability = () => ({ status: 'available', reason: 'supported', detail: '' })
+const outOfScope = (name) => async () => {
+  throw new Error(`${name} 不该在启动序列里被调用`)
+}
+const memoryStore = () => {
+  const rows = new Map()
+  return {
+    read: async (k) => rows.get(k),
+    write: async (k, text) => {
+      rows.set(k, text)
+    },
   }
+}
+const WITNESS_EMPTY = { committedAt: '', hasData: false }
+const slotFixtures = () => ({
+  sqlite: () => ({
+    target: {
+      ensureStore: async () => {},
+      writeAll: async () => {},
+      count: async () => 0,
+      readIds: async () => [],
+      witness: async () => WITNESS_EMPTY,
+      markCommitted: async () => {},
+      close: async () => {},
+    },
+    witness: async () => WITNESS_EMPTY,
+    journalStore: memoryStore(),
+    stateStore: memoryStore(),
+  }),
+  'legacy-idb': () => ({
+    source: {
+      version: async () => 12,
+      storeNames: async () => ['sessions'],
+      count: async () => 0,
+      readAll: async () => [],
+      close: async () => {},
+    },
+    sourceSnapshot: async () => ({ available: true, version: 12, recordCount: 0 }),
+  }),
+  'host-ports': () => ({ network: {}, secureStore: {}, files: {} }),
+  'native-adapters': () => ({
+    adapters: {
+      lifecycle: { capability, snapshot: outOfScope('l.s'), subscribe: outOfScope('l.sub') },
+      clipboardAudio: {
+        capability: () => ({ clipboard: capability(), audio: capability() }),
+        writeText: outOfScope('c.w'),
+        readText: outOfScope('c.r'),
+        playCue: outOfScope('c.p'),
+      },
+      checkout: { capability, openPayPage: outOfScope('k.o'), verifyPayment: outOfScope('k.v') },
+      deviceIdentity: { capability, read: outOfScope('d.r'), rotate: outOfScope('d.rot') },
+      appUpdate: { capability, installed: outOfScope('a.i'), check: outOfScope('a.c'), apply: outOfScope('a.a') },
+    },
+  }),
 })
-
-// ───────────── ② 选导入但未确认 ⇒ 不开库 ─────────────
-
-test('FIRST-RUN-IMPORT ②：只点了「导入旧版聊天记录」（未确认）⇒ 不写标记、不开库；没选更是', async () => {
-  for (const choice of ['import-from-old-version', null]) {
-    const kv = kvBackend()
-    const { io, run } = gate({ kv, choice })
-    const outcome = await run()
-    assert.equal(outcome.kind, choice === null ? 'needs-choice' : 'import-required', String(choice))
-    assert.deepEqual(io.calls, [], `${choice}：open / initSchema 一次都不许调`)
-    assert.equal(kv.map.has(KEY), false, `${choice}：未确认不许写标记`)
-  }
-})
-
-test('FIRST-RUN-IMPORT ②：「确认」不是首启页的第三个选项（页面可点选项仍只有两个）', () => {
-  assert.deepEqual([...firstRun.FIRST_RUN_CHOICES], ['start-fresh', 'import-from-old-version'])
-  assert.deepEqual(
-    firstRun.FIRST_RUN_OPTIONS.map((option) => option.id),
-    ['start-fresh', 'import-from-old-version'],
+const readyLoad = () => {
+  const registry = wiring.createPortRegistry()
+  const fixtures = slotFixtures()
+  for (const slot of wiring.PORT_SLOTS) registry.register(slot, fixtures[slot], { origin: `first-run-test:${slot}` })
+  return wiring.createMobileEnvironmentLoader(
+    {
+      platform: 'ios',
+      features: Object.fromEntries(
+        Object.entries(FEATURE_PORT_REQUIREMENTS).map(([feature, members]) => [
+          feature,
+          Object.fromEntries(members.map((member) => [member, outOfScope(`${feature}.${member}`)])),
+        ]),
+      ),
+      snapshot: {},
+      clock: { now: () => 1_700_000_000_000 },
+      ids: { next: () => 'id-1' },
+      checksum: { sha256: async (text) => `h:${text.length}` },
+    },
+    registry,
   )
-  assert.equal(IMPORT, 'import-confirmed')
-})
+}
 
-// ───────────── ③ 三类不可信结论：任何选择都拒绝 ─────────────
-
-test('FIRST-RUN-IMPORT ③：unreadable / version-unknown / probe-failed ⇒ 选导入（含已确认）也拒绝，不开库不写标记', async () => {
-  for (const status of ['unreadable', 'version-unknown', 'probe-failed']) {
-    for (const choice of [IMPORT, 'import-from-old-version', 'start-fresh']) {
-      const kv = kvBackend()
-      const { io, run } = gate({ kv, probe: availableProbe({ status, reason: `${status}-reason` }), choice })
-      const outcome = await run()
-      assert.equal(outcome.kind, 'refused', `${status}/${choice} 必须拒绝，实际 ${outcome.kind}`)
-      assert.equal(outcome.code, `legacy-store-${status}`)
-      assert.deepEqual(io.calls, [], `${status}/${choice}：open / initSchema 一次都不许调`)
-      assert.equal(kv.map.has(KEY), false, `${status}/${choice}：不许写标记`)
-    }
+/** 与 `_layout.tsx` 的 `createProductionHostLoader` 同形：闸门 → refused 抛 BootDatabaseRefusedError / opened 装配。 */
+const bootLoader = (g) => async () => {
+  const outcome = await g.run()
+  if (outcome.kind === 'refused') {
+    throw new bootPorts.BootDatabaseRefusedError({
+      code: outcome.code,
+      reason: outcome.reason,
+      preflight: outcome.preflight,
+      trace: outcome.trace,
+    })
   }
+  return readyLoad()()
+}
+
+// ───────────── ① 标记命中 ⇒ 直接开库，零探测 ─────────────
+
+test('FIRST-RUN ①：迁移完成标记命中 ⇒ 直接开库，零探测，不写「全新安装」标记', async () => {
+  const kv = kvBackend()
+  const g = gate({ kv, marker: migratedMarker })
+  const outcome = await g.run()
+  assert.equal(outcome.kind, 'opened')
+  assert.equal(outcome.path, 'already-migrated')
+  assert.deepEqual(g.probe.calls, [], '零探测')
+  assert.deepEqual(g.io.calls, ['open-sqlite', 'init-schema'])
+  assert.equal(kv.map.has(KEY), false, '迁过的机器不写「全新安装」标记')
 })
 
-test('FIRST-RUN-IMPORT ③：纯判定里 NEVER_OPEN 先于任何用户选择返回（含导入已确认）', () => {
-  for (const status of firstRun.NEVER_OPEN_STATUSES) {
-    const decision = firstRun.decideFirstRunBoot({ preflight: { status, reason: 'x' }, choice: IMPORT })
+test('FIRST-RUN ①：「全新安装」标记命中 ⇒ 直接开库，零探测，不重复写', async () => {
+  const kv = kvBackend()
+  await firstRun.createFreshInstallMarkerStore(kv.ports(KEY)).commit({ confirmedAt: 1_600_000_000_000 })
+  const before = kv.map.get(KEY)
+  const g = gate({ kv })
+  const outcome = await g.run()
+  assert.equal(outcome.kind, 'opened')
+  assert.equal(outcome.path, 'fresh-install-confirmed')
+  assert.deepEqual(g.probe.calls, [])
+  assert.equal(kv.map.get(KEY), before, '已有标记不被改写')
+})
+
+// ───────────── ② 无标记 + capability-blocked ⇒ 自动写标记 → 开库 → ready ─────────────
+
+test('FIRST-RUN ②：无任何标记 + capability-blocked ⇒ 写标记先于开库，随后 opened（没有选择步骤）', async () => {
+  const events = []
+  const kv = kvBackend(new Map(), { events })
+  const g = gate({ kv, events })
+  const outcome = await g.run()
+  assert.equal(outcome.kind, 'opened', `必须直接开库，实际 ${outcome.kind}`)
+  assert.equal(outcome.path, 'auto-first-launch')
+  assert.deepEqual(events, ['write-marker', 'open-sqlite', 'init-schema'], '写标记 → 开库 → 建表')
+  assert.equal(kv.map.has(KEY), true)
+  assert.equal(firstRun.parseFreshInstallMarker(JSON.parse(kv.map.get(KEY))).status, 'confirmed')
+})
+
+test('FIRST-RUN ②：真跑 runStartupSequence ⇒ ready，状态里没有 first-run 的 failure code，也没有第二次启动', async () => {
+  const kv = kvBackend()
+  const g = gate({ kv })
+  const result = await runStartupSequence({ load: bootLoader(g), readPersistence: async () => ({ kind: 'ok' }) })
+  assert.equal(result.state.kind, 'ready', `首次启动必须直接 ready：${JSON.stringify(result.state)}`)
+  assert.ok(result.steps.includes('enter-ui'))
+  assert.notEqual(result.container, null)
+  const code = result.state.kind === 'blocked' ? result.state.code : ''
+  for (const bad of FIRST_RUN_CODES) assert.notEqual(code, bad)
+  assert.deepEqual(g.io.calls, ['open-sqlite', 'init-schema'], '整个过程只建一次库，不需要「选完再重跑」')
+})
+
+test('FIRST-RUN ②：纯判定只有 open / refused 两种结论，没有「等用户选」', () => {
+  for (const status of ['capability-blocked', 'not-found', 'ok', 'already-migrated', 'fresh-install-confirmed']) {
+    assert.equal(firstRun.decideFirstRunBoot({ preflight: { status } }).kind, 'open', status)
+  }
+  assert.equal(firstRun.decideFirstRunBoot({ preflight: { status: 'capability-blocked' } }).writeFreshInstallMarker, true)
+  for (const status of ['ok', 'already-migrated', 'fresh-install-confirmed']) {
+    assert.equal(firstRun.decideFirstRunBoot({ preflight: { status } }).writeFreshInstallMarker, false, status)
+  }
+  // 额外传 choice 也不改变结论：用户选择已不存在
+  const withChoice = firstRun.decideFirstRunBoot({ preflight: { status: 'capability-blocked' }, choice: 'import-from-old-version' })
+  assert.equal(withChoice.kind, 'open')
+})
+
+test('FIRST-RUN ②：标记存储里是坏 JSON ⇒ 当没有，自动覆盖后开库', async () => {
+  const kv = kvBackend(new Map([[KEY, '{not json']]))
+  const outcome = await gate({ kv }).run()
+  assert.equal(outcome.kind, 'opened')
+  assert.equal(firstRun.parseFreshInstallMarker(JSON.parse(kv.map.get(KEY))).status, 'confirmed')
+})
+
+// ───────────── ③ 写标记失败 ⇒ 不开库、通用失败 ─────────────
+
+test('FIRST-RUN ③：写标记失败 ⇒ 不开库、不留半个标记，走救援页的通用文案', async () => {
+  const kv = kvBackend(new Map(), { failWrite: true })
+  const g = gate({ kv })
+  const outcome = await g.run()
+  assert.equal(outcome.kind, 'refused')
+  assert.equal(outcome.code, firstRun.FIRST_RUN_MARKER_WRITE_FAILED_CODE)
+  assert.deepEqual(g.io.calls, [], '写不成功就不许建库')
+  assert.equal(kv.map.has(KEY), false, '不得留下半个标记')
+  assert.notEqual(await firstRun.createFreshInstallMarkerStore(kv.ports(KEY)).read().then((r) => r.status), 'confirmed')
+  // 救援页分类：不是 legacy-store-* ⇒ generic（通用文案，不说「旧记录无法确认」）
+  assert.equal(classifyRescueReason(outcome.code), 'generic')
+  assert.equal(rescueReasonLine(classifyRescueReason(outcome.code)), RESCUE_COPY.reason.generic)
+})
+
+test('FIRST-RUN ③：写标记失败 ⇒ 启动序列落 blocked（无容器），不是 ready', async () => {
+  const kv = kvBackend(new Map(), { failWrite: true })
+  const result = await runStartupSequence({ load: bootLoader(gate({ kv })) })
+  assert.equal(result.state.kind, 'blocked')
+  assert.equal(result.state.code, 'first-run-marker-write-failed')
+  assert.equal(result.container, null)
+  assert.ok(!result.steps.includes('enter-ui'))
+})
+
+// ───────────── ④ 三类不可信结论：拒绝 ─────────────
+
+for (const status of ['unreadable', 'version-unknown', 'probe-failed']) {
+  test(`FIRST-RUN ④：${status} ⇒ 拒绝、不写标记、不开库（进救援页）`, async () => {
+    const kv = kvBackend()
+    const g = gate({ kv, probe: availableProbe({ status, reason: `${status}-reason` }) })
+    const outcome = await g.run()
+    assert.equal(outcome.kind, 'refused', `${status} 必须拒绝，实际 ${outcome.kind}`)
+    assert.equal(outcome.code, `legacy-store-${status}`)
+    assert.equal(outcome.reason, firstRun.FIRST_RUN_UNSURE_MESSAGE)
+    assert.deepEqual(g.io.calls, [], 'open / initSchema 一次都不许调')
+    assert.equal(kv.map.size, 0, '不许写任何标记')
+    // 启动序列真跑：blocked + 无容器 + 带这个 code
+    const result = await runStartupSequence({
+      load: bootLoader(gate({ kv: kvBackend(), probe: availableProbe({ status }) })),
+    })
+    assert.equal(result.state.kind, 'blocked')
+    assert.equal(result.state.code, `legacy-store-${status}`)
+    assert.equal(result.container, null)
+  })
+}
+
+test('FIRST-RUN ④：未登记 / not-probed 的结论同样失败关闭', () => {
+  for (const status of ['not-probed', 'something-new']) {
+    const decision = firstRun.decideFirstRunBoot({ preflight: { status } })
     assert.equal(decision.kind, 'refused', status)
     assert.equal(decision.code, `legacy-store-${status}`)
   }
   assert.deepEqual([...firstRun.NEVER_OPEN_STATUSES].sort(), ['probe-failed', 'unreadable', 'version-unknown'])
 })
 
-// ───────────── ④ 导入后再次冷启动 ⇒ 零探测直达 ready ─────────────
+// ───────────── ⑤ 第二次冷启动零探测 ─────────────
 
-test('FIRST-RUN-IMPORT ④：确认建库后再次冷启动（用户不再选）⇒ 零探测直接开库', async () => {
-  const kv = kvBackend()
-  const first = await gate({ kv, choice: IMPORT }).run()
-  assert.equal(first.kind, 'opened')
+test('FIRST-RUN ⑤：第二次冷启动零探测直接 ready，且不再写标记', async () => {
+  const events = []
+  const kv = kvBackend(new Map(), { events })
+  const first = await runStartupSequence({ load: bootLoader(gate({ kv, events })), readPersistence: async () => ({ kind: 'ok' }) })
+  assert.equal(first.state.kind, 'ready')
+  const writesAfterFirst = events.filter((e) => e === 'write-marker').length
+  assert.equal(writesAfterFirst, 1)
 
-  const second = gate({ kv, choice: null })
-  const reopened = await second.run()
-  assert.equal(reopened.kind, 'opened', '标记命中的机器不该再问用户')
-  assert.equal(reopened.path, 'fresh-install-confirmed')
-  assert.deepEqual(second.probe.calls, [], '冷启动零探测')
-  assert.deepEqual(second.io.calls, ['open-sqlite', 'init-schema'])
+  const g2 = gate({ kv, events })
+  const second = await runStartupSequence({ load: bootLoader(g2), readPersistence: async () => ({ kind: 'ok' }) })
+  assert.equal(second.state.kind, 'ready')
+  assert.deepEqual(g2.probe.calls, [], '第二次零探测')
+  assert.equal(events.filter((e) => e === 'write-marker').length, 1, '不再写标记')
 })
 
-// ───────────── ⑤ 标记写失败 ⇒ 不开库 ─────────────
-
-test('FIRST-RUN-IMPORT ⑤：标记没写成功 ⇒ 不开库（不留下「半确认」的空库）', async () => {
-  const kv = kvBackend(new Map(), { failWrite: true })
-  const { io, run } = gate({ kv, choice: IMPORT })
-  const outcome = await run()
-  assert.equal(outcome.kind, 'refused')
-  assert.equal(outcome.code, firstRun.FIRST_RUN_MARKER_WRITE_FAILED_CODE)
-  assert.deepEqual(io.calls, [])
-})
-
-// ───────────── 真实启动序列：未确认 / 拒绝落成 blocked，且没有容器 ─────────────
-
-test('FIRST-RUN-IMPORT 启动序列：导入说明态与拒绝态都是 blocked（无容器、无导航器可去）', async () => {
-  const loaderFor = (probe, choice) => async () => {
-    const kv = kvBackend()
-    const outcome = await gate({ kv, probe, choice }).run()
-    if (outcome.kind === 'import-required') {
-      throw new firstRun.FirstRunImportRequiredError({ reason: outcome.reason, importEntry: outcome.importEntry })
-    }
-    if (outcome.kind === 'refused') {
-      throw Object.assign(new Error(outcome.reason), { name: 'BootDatabaseRefusedError', code: outcome.code })
-    }
-    throw new Error(`本用例不该走到 ${outcome.kind}`)
-  }
-  const importResult = await runStartupSequence({ load: loaderFor(bridgeLessProbe(), 'import-from-old-version') })
-  assert.equal(importResult.state.kind, 'blocked')
-  assert.equal(importResult.state.code, firstRun.FIRST_RUN_IMPORT_REQUIRED_CODE)
-  assert.equal(importResult.container, null, '说明态没有容器：所以说明页不能自己 push 路由')
-
-  const refused = await runStartupSequence({
-    load: loaderFor(availableProbe({ status: 'unreadable', reason: 'x' }), IMPORT),
+test('FIRST-RUN ⑤：旧版（用户点击确认时代）写下的标记照常命中，已装用户不会被再次判成首次启动', async () => {
+  const legacyWritten = JSON.stringify({
+    schema: 'jingluo.first-run.fresh-install',
+    markerVersion: 1,
+    confirmedAt: 1_650_000_000_000,
+    state: 'confirmed',
+    userConfirmed: true,
   })
-  assert.equal(refused.state.kind, 'blocked')
-  assert.equal(refused.state.code, 'legacy-store-unreadable')
-  assert.equal(refused.container, null)
+  const kv = kvBackend(new Map([[KEY, legacyWritten]]))
+  const g = gate({ kv })
+  const outcome = await g.run()
+  assert.equal(outcome.path, 'fresh-install-confirmed')
+  assert.deepEqual(g.probe.calls, [])
+  assert.equal(kv.map.get(KEY), legacyWritten)
 })
 
-// ───────────── ⑥ 库就绪后才跳转：纯判定 ─────────────
+// ───────────── ⑥ 源码结构钉子 ─────────────
 
-test('FIRST-RUN-IMPORT ⑥：shouldJumpToImportEntry 只在「已确认 + 就绪 + 导航器已挂载 + 没跳过」时为真', () => {
-  const base = { pending: true, ready: true, navigationReady: true, alreadyJumped: false }
-  assert.equal(firstRun.shouldJumpToImportEntry(base), true)
-  for (const key of ['pending', 'ready', 'navigationReady']) {
-    assert.equal(firstRun.shouldJumpToImportEntry({ ...base, [key]: false }), false, `${key}=false 不许跳`)
+test('FIRST-RUN ⑥：首启页文件已删除，`_layout.tsx` 不再引用任何首启选择 / 导入跳转', () => {
+  assert.equal(existsSync(path.join(REPO, SCREEN_REL)), false, `${SCREEN_REL} 必须不存在`)
+  for (const gone of [
+    'FirstRunChoiceScreen',
+    'FirstRunImportScreen',
+    'FirstRunImportEntryJump',
+    'FIRST_RUN_CHOICE_REQUIRED_CODE',
+    'FIRST_RUN_IMPORT_REQUIRED_CODE',
+    'FirstRunChoiceRequiredError',
+    'FirstRunImportRequiredError',
+    'firstRunChoiceRef',
+    'chooseFirstRun',
+    'importEntryPending',
+    'isFirstRunStep',
+    'FIRST_RUN_OPTIONS',
+    'FIRST_RUN_IMPORT_CONFIRMED',
+  ]) {
+    assert.ok(!LAYOUT.includes(gone), `_layout.tsx 不得再出现 ${gone}`)
   }
-  assert.equal(firstRun.shouldJumpToImportEntry({ ...base, alreadyJumped: true }), false, '只跳一次')
-  assert.equal(firstRun.FIRST_RUN_IMPORT_ENTRY_ROUTE, '/data-protection')
+  assert.doesNotMatch(LAYOUT, /choice:\s*readFirstRunChoice|readFirstRunChoice/, '加载器不再读用户选择')
+  // 还在的：闸门 + 两条标记 + 拒绝 → BootDatabaseRefusedError
+  assert.match(LAYOUT, /runFirstRunGatedBoot\(\{/)
+  assert.match(LAYOUT, /FRESH_INSTALL_MARKER_KEY/)
+  assert.match(LAYOUT, /gate\.kind === 'refused'[\s\S]*?throw new BootDatabaseRefusedError/)
 })
 
-// ───────────── ⑥ 结构接线：说明页 / 跳转组件 / 根布局 ─────────────
-
-const importScreenSource = () => {
-  const start = SCREEN.indexOf('export const FirstRunImportScreen')
-  const end = SCREEN.indexOf('type ImportEntryJumpProps')
-  assert.ok(start > 0 && end > start, '必须取到 FirstRunImportScreen 源码')
-  return SCREEN.slice(start, end)
-}
-
-test('FIRST-RUN-IMPORT ⑥：说明页必须先二次确认才通知根布局；本页不做路由跳转（此时没有导航器）', () => {
-  const body = importScreenSource()
-  assert.match(
-    body,
-    /Alert\.alert\(FIRST_RUN_IMPORT_COPY\.confirm\.title, FIRST_RUN_IMPORT_COPY\.confirm\.message/,
-  )
-  assert.match(body, /style=\{styles\.primaryButton\} onPress=\{confirmCreateThenImport\}/, '主按钮只能走确认函数')
-  const direct = body.match(/onChoose\(/g) ?? []
-  assert.equal(direct.length, 1, 'onChoose 只能出现一次（在「创建并去导入」确认按钮里）')
-  assert.match(
-    body,
-    /text: FIRST_RUN_IMPORT_COPY\.confirm\.confirmLabel, onPress: \(\) => onChoose\(FIRST_RUN_IMPORT_CONFIRMED\)/,
-  )
-  assert.doesNotMatch(body, /cancelLabel[^\n]*onPress/, '「再想想」不得触发任何选择')
-  for (const forbidden of ['router', 'useRouter', 'push(', '<Link', 'Linking', 'onRetry']) {
-    assert.ok(!body.includes(forbidden), `说明页不得含「${forbidden}」：首启态没有导航器，跳转是空操作`)
+test('FIRST-RUN ⑥：firstRunChoice.ts 不再导出任何无人使用的选择 / 文案 / 导入跳转符号', () => {
+  const removed = [
+    'FIRST_RUN_CHOICES',
+    'FIRST_RUN_OPTIONS',
+    'FIRST_RUN_COPY',
+    'FIRST_RUN_CONFIRM_COPY',
+    'FIRST_RUN_IMPORT_COPY',
+    'FIRST_RUN_IMPORT_CONFIRMED',
+    'FIRST_RUN_IMPORT_ENTRY',
+    'FIRST_RUN_IMPORT_ENTRY_ROUTE',
+    'FIRST_RUN_CHOICE_REQUIRED_CODE',
+    'FIRST_RUN_IMPORT_REQUIRED_CODE',
+    'FirstRunChoiceRequiredError',
+    'FirstRunImportRequiredError',
+    'shouldJumpToImportEntry',
+    'EXPLICIT_CHOICE_OVERRIDABLE',
+  ]
+  for (const name of removed) assert.equal(name in firstRun, false, `${name} 必须已删除`)
+  for (const kept of ['FIRST_RUN_UNSURE_MESSAGE', 'FIRST_RUN_MARKER_WRITE_FAILED_CODE', 'FRESH_INSTALL_MARKER_KEY', 'runFirstRunGatedBoot', 'decideFirstRunBoot']) {
+    assert.ok(kept in firstRun, `${kept} 必须保留`)
   }
-  assert.match(body, /onPress=\{onBack\}/, '「返回」接 onBack')
+  // 全仓源码（不含 node_modules / build）没有人再引用被删的页面文件
+  for (const rel of ['apps/mobile/app', 'apps/mobile/src']) {
+    const stack = [path.join(REPO, rel)]
+    while (stack.length > 0) {
+      const dir = stack.pop()
+      for (const entry of readdirSyncSafe(dir)) {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) stack.push(full)
+        else if (/\.(ts|tsx)$/.test(entry.name)) {
+          assert.ok(!readFileSync(full, 'utf8').includes('FirstRunChoiceScreen'), `${full} 不得引用 FirstRunChoiceScreen`)
+        }
+      }
+    }
+  }
 })
 
-test('FIRST-RUN-IMPORT ⑥：跳转组件等导航器挂载后只 push 一次到 /data-protection', () => {
-  const start = SCREEN.indexOf('export const FirstRunImportEntryJump')
-  const end = SCREEN.indexOf('const styles = StyleSheet.create')
-  const jump = SCREEN.slice(start, end)
-  assert.ok(start > 0 && end > start)
-  assert.match(jump, /useRootNavigationState\(\)\?\.key/)
-  assert.match(jump, /shouldJumpToImportEntry\(\{ pending, ready, navigationReady, alreadyJumped: jumped\.current \}\)/)
-  assert.equal((jump.match(/router\.push\(/g) ?? []).length, 1)
-  assert.match(jump, /router\.push\(FIRST_RUN_IMPORT_ENTRY_ROUTE\)/)
-  assert.match(jump, /jumped\.current = true[\s\S]*router\.push/, '先记「已跳」再 push')
-  assert.match(jump, /onDone\(\)/)
-})
-
-test('FIRST-RUN-IMPORT ⑥：根布局——确认才置待办、重试清待办、跳转组件只挂在主界面就绪分支里', () => {
-  assert.match(LAYOUT, /setImportEntryPending\(choice === FIRST_RUN_IMPORT_CONFIRMED\)/)
-  assert.match(LAYOUT, /firstRunChoiceRef\.current = null\s+setImportEntryPending\(false\)/, '重试 / 返回清待办')
-  assert.match(LAYOUT, /<FirstRunImportScreen[\s\S]*?onChoose=\{chooseFirstRun\}[\s\S]*?onBack=\{retry\}[\s\S]*?\/>/)
-  const jumpAt = LAYOUT.indexOf('<FirstRunImportEntryJump')
-  const readyAt = LAYOUT.indexOf('{result !== null && !readOnlyMode && isReady ? (')
-  const rescueAt = LAYOUT.indexOf('<RescueScreen')
-  assert.ok(jumpAt > readyAt && readyAt > 0 && jumpAt < rescueAt, '跳转组件必须在 isReady 分支里（容器非空、Stack 已挂载）')
-  assert.match(LAYOUT, /<FirstRunImportEntryJump pending=\{importEntryPending\} ready=\{isReady\}/)
-  assert.equal((LAYOUT.match(/<FirstRunImportEntryJump/g) ?? []).length, 1)
-})
-
-// ───────────── 文案：如实、无禁用词 ─────────────
+// ───────────── ⑦ 文案：拒绝提示 ─────────────
 
 const SPEC_BANNED = [
   'capability', '预检', '迁移完成标记', '创建新库', 'PBKDF2', 'AES', 'GCM', '密钥槽', 'keyVersion', 'kdfVersion',
@@ -328,11 +468,6 @@ const SPEC_BANNED = [
   'revision', '原子', '写入私有目录', 'Error', 'guard-failed', 'SnapshotCaptureError', 'BackupCryptoError',
   '端口', '装配', '卸载重装', '重装',
 ]
-const flatten = (value, acc = []) => {
-  if (typeof value === 'string') acc.push(value)
-  else if (value !== null && typeof value === 'object') Object.values(value).forEach((v) => flatten(v, acc))
-  return acc
-}
 const hitsIn = (strings) =>
   strings.flatMap((text) =>
     SPEC_BANNED.filter((term) =>
@@ -340,35 +475,30 @@ const hitsIn = (strings) =>
     ).map((term) => `${term} ← ${text}`),
   )
 
-test('FIRST-RUN-IMPORT 文案：说明页 / 二次确认如实说明「先创建空聊天库，再导入」，且无禁用词', () => {
-  const copy = firstRun.FIRST_RUN_IMPORT_COPY
-  assert.equal(copy.title, '导入旧版聊天记录')
-  assert.match(copy.body, /先在这台手机上创建一个空的聊天库，再/)
-  assert.equal(copy.openLabel, '创建空聊天库并去导入')
-  assert.equal(copy.backLabel, '返回')
-  assert.match(copy.confirm.message, /会先在这台手机上创建一个空的聊天库，再把备份导入进去/)
-  assert.equal(copy.confirm.confirmLabel, '创建并去导入')
-  assert.equal(copy.confirm.cancelLabel, '再想想')
-  for (const old of ['我已导入，继续', '导入完成后回到这里继续', '打开聊天记录与备份']) {
-    assert.ok(!flatten(copy).some((text) => text.includes(old)), `旧的兑现不了的说法「${old}」不得再出现`)
-  }
-  assert.deepEqual(hitsIn(flatten([copy, firstRun.FIRST_RUN_COPY, firstRun.FIRST_RUN_CONFIRM_COPY, firstRun.FIRST_RUN_OPTIONS])), [])
+test('FIRST-RUN ⑦：FIRST_RUN_UNSURE_MESSAGE 无禁用词、不提导入、不夸口', () => {
+  const unsure = firstRun.FIRST_RUN_UNSURE_MESSAGE
+  assert.match(unsure, /请完全关闭应用后重新打开再试，并先不要卸载应用/)
+  assert.match(unsure, /暂时无法确认这台手机上有没有旧记录/)
+  assert.deepEqual(hitsIn([unsure]), [])
+  assert.ok(!unsure.includes('导入'), '库没打开，导入无处可写：不许提「导入」')
+  assert.ok(!unsure.includes('聊天记录与备份'))
+  assert.doesNotMatch(unsure, /一定|保证|完全恢复|马上就好/, '不夸口')
   // 证伪：含禁用词的样例必须被检出
   assert.ok(hitsIn(['先卸载重装', '端口未装配']).length >= 3)
+  // 救援文案也不承诺导入
+  const rescue = []
+  const walk = (value) => {
+    if (typeof value === 'string') rescue.push(value)
+    else if (value !== null && typeof value === 'object') Object.values(value).forEach(walk)
+  }
+  walk(RESCUE_COPY.reason)
+  for (const text of rescue) assert.doesNotMatch(text, /先导入|去导入|请导入/)
 })
 
-test('FIRST-RUN-IMPORT 文案：救援态 / 拒绝态没有兑现不了的句子（库没打开，不许说「先去导入」）', () => {
-  const unsure = firstRun.FIRST_RUN_UNSURE_MESSAGE
-  assert.match(unsure, /暂时无法确认这台手机上有没有旧记录/)
-  assert.match(unsure, /请完全关闭应用后重新打开再试/)
-  assert.doesNotMatch(unsure, /请先导入|先去导入|重启应用/)
-  assert.deepEqual(hitsIn([unsure]), [])
-  const rescue = flatten(RESCUE_COPY).filter((text) => text !== RESCUE_COPY.readOnly.openBackup)
-  for (const text of rescue) {
-    assert.doesNotMatch(text, /先导入|去导入|请导入/, `救援文案不得承诺导入：${text}`)
+function readdirSyncSafe(dir) {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return []
   }
-  for (const kind of ['legacy-unconfirmed', 'legacy-unreadable', 'generic']) {
-    assert.doesNotMatch(rescueReasonLine(kind), /导入/, kind)
-  }
-  assert.deepEqual(hitsIn(rescue), [])
-})
+}

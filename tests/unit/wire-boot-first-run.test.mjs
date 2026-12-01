@@ -1,19 +1,19 @@
 // [layer: unit | 依赖: 无（纯 TS 闸门 + 内存标记端口，不碰真 RN / 真 SecureStore / 真 SQLite） | 耗时: <1s]
 //
 // 首启闭环（`apps/mobile/src/shell/firstRunChoice.ts` + `bootPorts.preflightLegacyStore`）：
-// 解「全新安装也被卡在 RescueScreen」的死锁，并钉住顺序。
+// 首次打开**什么都不问**直接进聊天页，并钉住顺序。
 //
 // 修前的死锁链路：`_layout.tsx` 的 `resolveLegacyProbeBridge()` 恒 undefined（WebView 探测路线已整套删除）
 // ⇒ `openDatabaseAfterLegacyProbe()` 恒 `capability-blocked` ⇒ 抛 `BootDatabaseRefusedError`
-// ⇒ **新老用户都永久停在救急页**。S01 的 `preflightLegacyStore()`（迁移完成标记）实现了却没接进
-// `_layout`，于是「已经迁完的老用户」也躲不过去。
+// ⇒ **新老用户都永久停在救急页**。后来的「首启选择页」解了死锁，但让每个新用户多点 2~5 下；
+// 旧版数据在 WebView IndexedDB、新库在 `files/SQLite/`，目录隔离，建空库不碰它，所以改成自动。
 //
 // 这里钉住的六条（顺序即事实）：
 //   1. 迁移完成标记命中 ⇒ 直接 ready：**零探测**、零阻塞；
-//   2. 两条标记都不命中 ⇒ 进「首启显式选择」：**不建库**（open / initSchema / 写标记全 0 次）；
-//   3. 用户显式选①（全新开始）⇒ **先写「全新安装」标记，再开库**；此后每次启动零探测直达 ready；
-//   4. 用户显式选②（从旧版本导入）⇒ **不建库**，给导入入口（说明页；二次确认后的建库路径见 first-run-import-path.test.mjs）；
-//   5. `unreadable` / `version-unknown` / `probe-failed` ⇒ 用户选①也**不许**建空库（旧数据可能还在）；
+//   2. 两条标记都不命中 + `capability-blocked` ⇒ **自动**写「全新安装」标记，**先于**开库，随后 ready（无选择步骤）；
+//   3. 此后每次启动零探测直达 ready；
+//   4. 真探到旧库（`ok`）⇒ 开库交给迁移，**不**写「全新安装」标记；
+//   5. `unreadable` / `version-unknown` / `probe-failed` ⇒ **拒绝**：不开库、不写标记；
 //   6. 缺 `readTombstones` ⇒ 启动入口的决策必须点名它、且**不注入**（装配层据此失败关闭，
 //      restore 侧的「原因点名 readTombstones」由 `r2boot-entry` ③ 钉，见该用例）。
 import assert from 'node:assert/strict'
@@ -112,7 +112,6 @@ const runGate = (overrides) => {
     probe: probe.port,
     freshInstall: overrides.freshInstall,
     io: io.io,
-    choice: overrides.choice ?? null,
     now: () => 1_700_000_000_000,
     ...(overrides.marker === undefined ? {} : { marker: overrides.marker }),
   }
@@ -138,91 +137,77 @@ test('WIRE-BOOT ①：迁移完成标记命中 ⇒ 直接建库进 ready，一�
   assert.equal(outcome.preflight.mustMigrate, false, '已迁完的机器不许再迁一次')
 })
 
-// ─────────────────── ② 两条标记都没有 ⇒ 首启选择态，不建库 ───────────────────
+// ─────────────── ② 两条标记都没有 + capability-blocked ⇒ 自动写标记，再开库 ───────────────
 
-test('WIRE-BOOT ②：没有标记 ⇒ 进首启显式选择，open / initSchema / 写标记一次都没发生', async () => {
+test('WIRE-BOOT ②：没有标记 ⇒ 自动写「全新安装」标记（先于开库）再 ready，没有任何选择步骤', async () => {
   const kv = kvBackend()
   const freshStore = firstRun.createFreshInstallMarkerStore(kv.ports(firstRun.FRESH_INSTALL_MARKER_KEY))
-  let writes = 0
+  const events = []
   const watchedFresh = {
     read: freshStore.read,
     commit: async (input) => {
-      writes += 1
+      events.push('write-marker')
       return freshStore.commit(input)
     },
     clear: freshStore.clear,
   }
   const { io, run } = runGate({ marker: noMarkers(), freshInstall: watchedFresh })
-
   const outcome = await run()
-  assert.equal(outcome.kind, 'needs-choice')
-  assert.deepEqual(io.calls, [], '选择态绝不许建库（那正是「不知道被洗成全新安装」的第一现场）')
-  assert.equal(writes, 0, '用户没确认之前不许写「全新安装」标记')
-  assert.equal(kv.map.has(firstRun.FRESH_INSTALL_MARKER_KEY), false)
-  assert.deepEqual(
-    outcome.options.map((option) => option.id),
-    ['start-fresh', 'import-from-old-version'],
-    '只有两个正当前提：① 全新开始 ② 从旧版本导入',
-  )
-  assert.match(outcome.reason, /不自动建库/, '选择态必须说清「为什么不自动决定」')
-})
-
-// ───────────── ③ 用户显式选① ⇒ 先写标记再建库；此后每次启动零探测 ─────────────
-
-test('WIRE-BOOT ③：用户选「全新开始」⇒ 先写「全新安装」标记再开库，下次启动零探测直达 ready', async () => {
-  const kv = kvBackend()
-  const freshKey = firstRun.FRESH_INSTALL_MARKER_KEY
-  const { io, run } = runGate({
-    marker: noMarkers(),
-    freshInstall: firstRun.createFreshInstallMarkerStore(kv.ports(freshKey)),
-    choice: 'start-fresh',
-  })
-
-  const outcome = await run()
-  assert.equal(outcome.kind, 'opened', `用户显式确认后必须能建库，实际 ${outcome.kind}`)
-  assert.equal(outcome.path, 'explicit-choice-confirmed')
-  // 顺序：先落标记，再开库 —— 反过来的话「标记没写成功也已经建了空库」，下次启动又掉回选择态。
+  assert.equal(outcome.kind, 'opened', `首次启动必须直接开库，实际 ${outcome.kind}`)
+  assert.equal(outcome.path, 'auto-first-launch')
+  assert.deepEqual(events, ['write-marker'])
   const writeAt = outcome.trace.indexOf('write-fresh-install-marker')
   const openAt = outcome.trace.indexOf('open-sqlite')
   assert.equal(writeAt >= 0, true, `trace 里必须有写标记这一步：${outcome.trace.join(' → ')}`)
   assert.equal(openAt > writeAt, true, `写标记必须排在开库之前：${outcome.trace.join(' → ')}`)
   assert.deepEqual(io.calls, ['open-sqlite', 'init-schema'])
-  assert.equal(kv.map.has(freshKey), true, '「全新安装」标记必须真的写进存储')
+  assert.equal(kv.map.has(firstRun.FRESH_INSTALL_MARKER_KEY), true, '标记必须真的写进存储')
+  assert.equal('options' in outcome, false, '没有「选项」这个概念了')
+})
 
-  // 第二次启动：同一份存储、新的 store 实例、用户不再选任何东西 ⇒ 零探测直达 ready。
+// ───────────── ③ 此后每次启动零探测直达 ready ─────────────
+
+test('WIRE-BOOT ③：自动写标记后，下次启动零探测直达 ready', async () => {
+  const kv = kvBackend()
+  const freshKey = firstRun.FRESH_INSTALL_MARKER_KEY
+  const first = runGate({
+    marker: noMarkers(),
+    freshInstall: firstRun.createFreshInstallMarkerStore(kv.ports(freshKey)),
+  })
+  assert.equal((await first.run()).kind, 'opened')
+
+  // 第二次启动：同一份存储、新的 store 实例 ⇒ 零探测直达 ready。
   const second = runGate({
     marker: noMarkers(),
     freshInstall: firstRun.createFreshInstallMarkerStore(kv.ports(freshKey)),
-    choice: null,
   })
   const reopened = await second.run()
-  assert.equal(reopened.kind, 'opened', '标记命中的机器不该再问用户一次')
+  assert.equal(reopened.kind, 'opened')
   assert.equal(reopened.path, 'fresh-install-confirmed')
   assert.deepEqual(second.probe.calls, [], '「全新安装」标记命中后同样不许探测')
   assert.deepEqual(second.io.calls, ['open-sqlite', 'init-schema'])
 })
 
-// ───────────── ④ 用户显式选② ⇒ 不建库、给导入入口 ─────────────
+// ───────────── ④ 真探到旧库 ⇒ 开库交给迁移，不写「全新安装」标记 ─────────────
 
-test('WIRE-BOOT ④：用户选「从旧版本导入」⇒ 不建库，只给导入入口', async () => {
+test('WIRE-BOOT ④：探到旧库（ok）⇒ 开库走迁移，不写「全新安装」标记', async () => {
   const kv = kvBackend()
   const { io, run } = runGate({
+    probe: countingProbe({ status: 'ok', version: 12, recordCount: 3 }),
     marker: noMarkers(),
     freshInstall: firstRun.createFreshInstallMarkerStore(kv.ports(firstRun.FRESH_INSTALL_MARKER_KEY)),
-    choice: 'import-from-old-version',
   })
-
   const outcome = await run()
-  assert.equal(outcome.kind, 'import-required')
-  assert.deepEqual(io.calls, [], '「从旧版本导入」这条路不许碰数据库')
-  assert.equal(kv.map.has(firstRun.FRESH_INSTALL_MARKER_KEY), false, '导入路径不许写「全新安装」标记')
-  assert.equal(outcome.importEntry, '/data-protection', '必须给得出导入入口（加密归档）')
-  assert.match(outcome.reason, /不创建任何新库/)
+  assert.equal(outcome.kind, 'opened')
+  assert.equal(outcome.path, 'legacy-data-found')
+  assert.equal(outcome.preflight.mustMigrate, true)
+  assert.deepEqual(io.calls, ['open-sqlite', 'init-schema'])
+  assert.equal(kv.map.has(firstRun.FRESH_INSTALL_MARKER_KEY), false, '有旧库时绝不能写成「全新安装」')
 })
 
-// ─── ⑤ unknown / unreadable 一律不得建空库（用户选①也不行） ───
+// ─── ⑤ unknown / unreadable 一律不得建空库 ───
 
-test('WIRE-BOOT ⑤：unreadable / version-unknown / probe-failed ⇒ 用户选①也不许建空库', async () => {
+test('WIRE-BOOT ⑤：unreadable / version-unknown / probe-failed ⇒ 拒绝：不建空库、不写标记', async () => {
   for (const status of ['unreadable', 'version-unknown', 'probe-failed']) {
     const kv = kvBackend()
     const probe = countingProbe({ status, reason: `${status}-reason` })
@@ -230,7 +215,6 @@ test('WIRE-BOOT ⑤：unreadable / version-unknown / probe-failed ⇒ 用户选�
       probe,
       marker: noMarkers(),
       freshInstall: firstRun.createFreshInstallMarkerStore(kv.ports(firstRun.FRESH_INSTALL_MARKER_KEY)),
-      choice: 'start-fresh',
     })
     const outcome = await run()
     assert.equal(outcome.kind, 'refused', `${status} 必须落拒绝，实际 ${outcome.kind}`)

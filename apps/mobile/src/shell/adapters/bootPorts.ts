@@ -29,10 +29,10 @@
  *   5. **「不自动建库」不等于「永远开不了机」**：`capability-blocked` 是**已知事实**
  *      （WebView 探测路线已整套删除），它只否决「自动判定」，不再单独否决启动 ——
  *      已经迁完的机器靠迁移完成标记直接放行（{@link LegacyMigrationMarkerStore}），
- *      全新安装的机器靠用户显式确认后的「全新安装」标记放行
- *      （{@link FreshInstallMarkerPort}，写入端见 `firstRunChoice.ts`）。
+ *      首次启动的机器靠「全新安装」标记放行
+ *      （{@link FreshInstallMarkerPort}；由 `firstRunChoice.ts` 的闸门在首次启动时**自动**写入，不问用户）。
  *      两条标记都在这里被 `preflightLegacyStore()` **先于探测**问到；
- *      标记都不命中 ⇒ 预检如实报 `capability-blocked`，由首启选择接管（不在这里猜）。
+ *      标记都不命中 ⇒ 预检如实报 `capability-blocked`，由首启闸门决定（先写标记、再开库；不在这里猜）。
  */
 import type { DurableFilePort, FilePort } from '@jingluo/contracts/files'
 
@@ -40,7 +40,7 @@ import { createLegacyIdbProbe } from './legacyIdbProbe.js'
 import type { LegacyIdbProbeChannel, LegacyIdbProbePort } from './legacyIdbProbe.js'
 import type { LegacyMigrationMarkerRead, LegacyMigrationMarkerStore } from './legacyMigrationBridge.js'
 
-// ─────────── ②b 「全新安装」标记（首启显式选择的收据；写入端在 `firstRunChoice.ts`） ───────────
+// ─────────── ②b 「全新安装」标记（本机首次启动已自动创建空库的收据；写入端在 `firstRunChoice.ts`） ───────────
 
 /** 「全新安装」标记的读数（与 `firstRunChoice.parseFreshInstallMarker` 的返回值同一套状态）。 */
 export type FreshInstallMarkerStatus = 'confirmed' | 'absent' | 'invalid' | 'read-failed'
@@ -52,8 +52,8 @@ export type FreshInstallMarkerPin = {
 }
 
 /**
- * 本层只需要**读**它（判定「这台机器是否已被用户显式确认为全新安装」）。
- * 写入（`commit`）只在用户点下「全新开始」时发生，属于 `firstRunChoice.ts` 的事 ——
+ * 本层只需要**读**它（判定「这台机器是否已自动创建过空库」）。
+ * 写入（`commit`）只在首次启动时由 `firstRunChoice.ts` 的闸门发生 ——
  * 所以这里是一个结构化的窄口，不把写入能力带进预检。
  */
 export type FreshInstallMarkerPort = {
@@ -591,11 +591,11 @@ export const LEGACY_PREFLIGHT_STATUSES = [
    */
   'already-migrated',
   /**
-   * 「全新安装」标记命中：用户**显式确认过**这台设备上没有旧数据（首启选择①）。
+   * 「全新安装」标记命中：本机首次启动时已自动创建过空库（闸门先写标记、后开库）。
    *
-   * 与 `already-migrated` 并列、但语义不同：前者是「我迁过」，这条是「我确认过没有可迁的」。
-   * 两条都由**提交过的标记**放行，都不是「探不到就当是它」；没有用户确认就走不到这里，
-   * 所以它不会把 `unknown` 洗成「全新安装」（那是本函数唯一禁止的滑坡）。
+   * 与 `already-migrated` 并列、但语义不同：前者是「我迁过」，这条是「首次启动已建过空库」。
+   * 两条都由**提交过的标记**放行，都不是「探不到就当是它」；`unreadable` / `version-unknown` / `probe-failed`
+   * 永远走不到这里（闸门不为它们写标记）。
    */
   'fresh-install-confirmed',
 ] as const
@@ -609,7 +609,7 @@ export type LegacyPreflight = {
   readonly reason: string | null
   /**
    * 只有 `ok`（有旧库，得迁）/ `not-found`（确认全新）/ `already-migrated`（迁过，见标记）/
-   * `fresh-install-confirmed`（用户显式确认过没有旧数据，见「全新安装」标记）为 true。
+   * `fresh-install-confirmed`（首次启动已自动创建过空库，见「全新安装」标记）为 true。
    * 后两条之所以能放行，靠的是**提交过的标记**，不是「探不到」。
    */
   readonly mayOpenDatabase: boolean
@@ -651,8 +651,8 @@ const preflightBase = (
  * **两条标记都先于探测问**：
  *   · 迁移完成标记（S01-3）命中 ⇒ `already-migrated`：已迁完的用户不该因为 WebView 通道没了
  *     就被拒启动。标记缺失 / 坏 / 读不出来 ⇒ **不认**，继续往下判断；
- *   · 「全新安装」标记（首启显式选择①的收据）命中 ⇒ `fresh-install-confirmed`：用户**自己**说过
- *     「这台设备上没有旧数据」，启动据此放行。没有这条标记就走不到这里（不猜、不代用户回答）。
+ *   · 「全新安装」标记（首次启动自动写入的收据）命中 ⇒ `fresh-install-confirmed`：启动据此放行。
+ *     标记只由首启闸门按「先写标记、后开库」的顺序写下；预检本身只读它，不写。
  *
  * 标记都不命中才问 `capability()`：没有探测通道时连 `probe()` 都不必发，
  * 结论就是 `capability-blocked` —— 这条口子不能滑到 `not-found`（那会成为「建空库」的依据）。
@@ -691,7 +691,7 @@ export const preflightLegacyStore = async (
     if (pinned.status === 'confirmed') {
       return preflightBase(
         'fresh-install-confirmed',
-        '「全新安装」标记命中：用户已显式确认这台设备上没有旧数据 ⇒ 跳过旧库探测，直接打开新库',
+        '「全新安装」标记命中：本机首次启动已自动创建过空库 ⇒ 跳过旧库探测，直接打开新库',
         { reason: pinned.detail, probeSkipped: true },
       )
     }
@@ -744,8 +744,8 @@ export const BOOT_DATABASE_STEPS = [
   'check-fresh-install-marker',
   'probe-legacy-store',
   /**
-   * 只有走首启显式选择①（用户确认「这台设备上没有旧数据」）才会出现：
-   * 先落「全新安装」标记，再 `open-sqlite`。**顺序在这条路上是硬要求** ——
+   * 只有本机首次启动（无任何标记，探测能力缺失 / 探测确认没有旧库）才会出现：
+   * 先自动落「全新安装」标记，再 `open-sqlite`。**顺序在这条路上是硬要求** ——
    * 标记没写成功就不开库（`firstRunChoice.runFirstRunGatedBoot` 的第三条保证）。
    */
   'write-fresh-install-marker',
@@ -787,7 +787,7 @@ export type BootDatabaseOutcome<Driver> =
  *   · `ok` → 允许打开（随后由迁移判定 `require-migration`）；
  *   · `not-found` → 允许打开（唯一允许初始化空库的探测结论）；
  *   · `already-migrated` / `fresh-install-confirmed` → 允许打开，且**连探测都不发**
- *     （放行依据是「提交过的标记」：前者=我迁过，后者=用户显式确认过没有旧数据）。
+ *     （放行依据是「提交过的标记」：前者=我迁过，后者=首次启动已自动创建过空库）。
  *
  * 本函数不抛：拒绝是一种结论，由调用方翻译成 `BootDatabaseRefusedError` 交给启动序列的 `blocked`。
  */
@@ -805,7 +805,7 @@ export const openDatabaseAfterLegacyProbe = async <Driver>(
   if (options.marker !== undefined) {
     trace.push('check-migration-marker')
   }
-  // ①b 同上：接了「全新安装」标记存储才多这一步；命中同样跳过探测（首启显式选择①）。
+  // ①b 同上：接了「全新安装」标记存储才多这一步；命中同样跳过探测（首次启动自动写入的标记）。
   if (options.freshInstall !== undefined) {
     trace.push('check-fresh-install-marker')
   }

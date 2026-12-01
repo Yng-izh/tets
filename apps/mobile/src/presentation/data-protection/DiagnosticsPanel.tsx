@@ -2,7 +2,10 @@
  * 「查看技术与诊断信息」折叠区的**内容**（规格 §2：展开后才出现）。
  *
  * 这里是整个页面里**唯一允许出现工程词**的地方（密钥槽、PBKDF2 / AES-GCM、快照代数、空间预算明细、
- * 恢复点列表与恢复流程、最近一次原始错误、复制诊断信息）。默认界面不渲染本组件；
+ * 恢复点列表与恢复流程、最近一次原始错误、复制诊断信息）。
+ * **手动「立即备份」与「从本机备份恢复」（恢复点列表）也只在这里**：自动备份由后台调度器静默运行，
+ * 不再作为主界面卡片；点「立即备份」仍须拒绝明文备份（加密不可用时不降级，规格 I）。
+ * 默认界面不渲染本组件；
  * `ux-page-no-jargon` 在扫默认可见字面量时会**排除本文件**，所以：
  *   · 默认可见的话一律放 `ProtectionScreen.tsx` / `userMessages.ts`，**不要**写进这里；
  *   · 这里也**不要**放需要让普通用户看到的提示（例如备份成功 / 失败的结论）。
@@ -15,7 +18,8 @@ import { formatByteSize } from '../../../../../src/utils/formatBytes.js'
 import type { BackupSpaceView, OperationSpaceView } from './backupSpace.js'
 import { cardRowDetailText, cardRowValueText, formatDiagnosticsTimestamp } from './diagnosticsReport.js'
 import { isOperationSpaceView } from './backupSpace.js'
-import type { ProtectionCardView } from './protectionStatusCard.js'
+import { BACKUP_COPY } from './backupCopy.js'
+import type { ProtectionCardView, UserProtectionCard } from './protectionStatusCard.js'
 import type { RecoveryPointListView } from './recoveryPointsView.js'
 import type { RestoreResultView, RestoreStepView } from './restoreFlow.js'
 import { COPY } from './userMessages.js'
@@ -37,7 +41,17 @@ export interface ProtectionRestoreView {
 
 export type CopyDiagnosticsState = 'idle' | 'done' | 'failed'
 
+/** 折叠区里的手动备份：四态说明 + 唯一按钮「立即备份」 + 一句结论。 */
+export interface DiagnosticsBackupView {
+  readonly card: UserProtectionCard
+  readonly busy: boolean
+  /** 备份成功的一句「备份完成」（失败原因已体现在 card 的异常态里，不在这里重复） */
+  readonly notice: { readonly ok: boolean; readonly text: string } | null
+  readonly onBackupNow: () => void
+}
+
 export interface DiagnosticsPanelProps {
+  readonly backup: DiagnosticsBackupView
   readonly card: ProtectionCardView
   readonly space: BackupSpaceView
   readonly points: RecoveryPointListView
@@ -128,6 +142,30 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
 
   return (
     <View testID={testId('dataProtection', 'uxDiagnostics')} style={styles.root}>
+      {/* 手动备份（自动备份由后台静默运行）：加密不可用时拒绝，不降级成明文备份 */}
+      <View testID={testId('dataProtection', 'uxBackupCard')} style={[styles.section, section]}>
+        <AppText variant="bodyStrong" tone={props.backup.card.tone === 'secondary' ? 'secondary' : props.backup.card.tone} selectable>
+          {props.backup.card.title}
+        </AppText>
+        <AppText variant="body" tone="secondary" selectable>
+          {props.backup.card.subtitle}
+        </AppText>
+        <Button
+          testID={testId('dataProtection', 'uxBackupNow')}
+          label={BACKUP_COPY.backupButton}
+          busyLabel={BACKUP_COPY.backingUpTitle}
+          variant="secondary"
+          disabled={props.backup.busy}
+          busy={props.backup.busy}
+          onPress={props.backup.onBackupNow}
+        />
+        {props.backup.notice === null ? null : (
+          <AppText variant="caption" tone={props.backup.notice.ok ? 'ok' : 'danger'} selectable>
+            {props.backup.notice.text}
+          </AppText>
+        )}
+      </View>
+
       {/* 复制诊断信息 */}
       <View style={[styles.section, section]}>
         <Button
@@ -252,7 +290,10 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
 
       {/* 恢复点列表（含受保护标记） */}
       <View testID={testId('dataProtection', 'uxPoints')} style={[styles.section, section]}>
-        <AppText variant="bodyStrong">{t(points.titleKey)}</AppText>
+        <AppText variant="bodyStrong">{BACKUP_COPY.restoreSectionTitle}</AppText>
+        <AppText variant="caption" tone="secondary">
+          {t(points.titleKey)}
+        </AppText>
         {points.status === 'unreadable' && points.unreadableKey !== null ? (
           <AppText variant="caption" tone="danger" selectable>
             {t(points.unreadableKey)}

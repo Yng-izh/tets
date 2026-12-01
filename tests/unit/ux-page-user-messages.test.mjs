@@ -170,9 +170,11 @@ test('回滚完成 / 回滚有残留：两句话互斥，任何输入都不会�
 
 // ───────────────────────────────────────────────────────── §3 规格 §2 的导入文案
 
-test('§2 导入文案：口令错误 / 无法识别 / 已回滚 / 成功', () => {
-  assert.equal(toUserMessage('passphrase-or-tamper', 'import').text, '口令不正确，请重试')
-  const unrecognized = '这个文件无法识别，请确认选择的是鲸落备份文件或 DeepSeek 导出的 ZIP'
+test('§2 导入文案：密码错误 / 无法识别 / 已回滚 / 成功（界面一律叫「密码」，不叫「口令」）', () => {
+  assert.equal(toUserMessage('passphrase-or-tamper', 'import').text, '密码不正确，请重试')
+  assert.equal(toUserMessage('passphrase-required', 'import').text, '请输入密码')
+  assert.equal(IMPORT_MESSAGES.wrongPassphrase.includes('口令'), false)
+  const unrecognized = '这个文件无法识别，请确认选择的是鲸落导出的聊天记录文件或 DeepSeek 导出的 ZIP'
   for (const code of [
     'not-archive', 'not-zip', 'corrupt-container', 'empty', 'manifest-not-first', 'truncated',
     'path-traversal', 'duplicate-entry', 'too-large', 'hash-mismatch', 'invalid-input', 'unrecognized',
@@ -182,10 +184,15 @@ test('§2 导入文案：口令错误 / 无法识别 / 已回滚 / 成功', () =
   // 导入事务失败（已整体回滚）用 §2 的专句；恢复场景用 §3 的句子
   assert.equal(toUserMessage('commit-failed', 'import').text, '导入未完成，你原来的聊天记录没有受到任何影响，可以重试。')
   assert.equal(toUserMessage('commit-failed', 'restore').text, MESSAGES.rollbackDone)
+  // 导入回执如实：全部已存在 / 新增 / 有合并（三种句子互不相同）
+  assert.equal(COPY.importDone(0, 0), '这些对话已经在手机里了，没有重复导入')
   assert.equal(COPY.importDone(3, 0), '导入完成，新增 3 个对话')
-  assert.match(COPY.importDone(3, 2), /^导入完成，新增 3 个对话/)
-  assert.equal(COPY.exportDone, '备份文件已生成，请妥善保管口令')
+  assert.equal(COPY.importDone(3, 2), '导入完成，新增 3 个，合并 2 个已有对话')
+  assert.equal(COPY.exportDone, '聊天记录文件已生成')
   assert.equal(COPY.backupDone, '备份完成')
+  // 带密码的旧文件在本机打不开：导入场景不借用「暂停备份」那一句
+  assert.notEqual(toUserMessage('crypto-unavailable', 'import').text, MESSAGES.cryptoUnavailable)
+  assert.equal(toUserMessage('crypto-unavailable', 'import').text, IMPORT_MESSAGES.cannotOpenProtected)
 })
 
 test('§2 确认弹窗：N、M 来自参数，不写死', () => {
@@ -346,18 +353,21 @@ test('§6 卡片一四态：标题 / 副标题逐字符合规格，优先级 备
   for (const card of [ok, none, busy, error, keyBroken]) {
     assert.deepEqual(bannedIn(`${card.title}${card.subtitle}`), [])
   }
-  assert.equal(COPY.backupFootnote, '卸载应用会清除本机数据。换手机请使用下方「导出备份文件」。')
+  // 「卸载应用会清除本机数据…」那句已从页面删除（意思并入导出行下的小字）
+  assert.equal(COPY.backupFootnote, undefined)
+  assert.equal(COPY.exportHint, '换手机或卸载应用前，请先导出。文件没有设置密码，请只发给你信任的人。')
 })
 
 test('§6 存储卡片：读失败不显示 0 / 未注入置灰且不编数据 / 去重 >= 1MB 才出现', () => {
   const build = storageMod.buildStorageCardView
 
   const ready = build({ phase: 'ready', summary: { usedBytes: 42 * MB, dedupeSavedBytes: 18 * MB } }, false)
-  assert.equal(ready.usedText, '已使用 42 MB（聊天记录与图片附件）')
+  assert.equal(ready.usedText, '已使用 42 MB')
+  assert.equal(ready.usedValue, '42 MB')
   assert.equal(ready.dedupeText, '已自动合并重复文件，节省 18 MB')
   assert.equal(ready.clearDisabled, false)
-  assert.equal(ready.clearLabel, '清理临时缓存')
-  assert.equal(ready.promise, '仅清理缓存，不会删除聊天记录和附件')
+  assert.equal(ready.clearLabel, '清理缓存')
+  assert.equal(ready.promise, '只清理缓存，不会删除聊天记录和附件')
 
   // 节省不到 1MB：不出现这一行；刚好 1MB：出现
   assert.equal(build({ phase: 'ready', summary: { usedBytes: 5 * MB, dedupeSavedBytes: MB - 1 } }, false).dedupeText, null)
@@ -367,6 +377,7 @@ test('§6 存储卡片：读失败不显示 0 / 未注入置灰且不编数据 /
   const unreadable = build({ phase: 'unreadable' }, false)
   assert.equal(unreadable.statusText, '暂时无法读取占用情况')
   assert.equal(unreadable.usedText, null)
+  assert.equal(unreadable.usedValue, null)
   assert.equal(unreadable.dedupeText, null)
 
   // 端口未注入：按钮置灰 + 「暂不可用」，没有任何数字

@@ -21,7 +21,9 @@ export type StorageReading =
   | { readonly phase: 'ready'; readonly summary: StorageSummary }
 
 export interface StorageCardView {
-  /** 「已使用 X」那一行；读不到 / 不可用 / 加载中时为 null */
+  /** 「已使用」行右侧的值（如 `42 MB`）；读不到 / 不可用 / 加载中时为 null，此时行标题改用 `statusText` */
+  readonly usedValue: string | null
+  /** 「已使用 X」整句；读不到 / 不可用 / 加载中时为 null */
   readonly usedText: string | null
   /** 读失败或端口不可用时的说明；正常为 null */
   readonly statusText: string | null
@@ -36,19 +38,20 @@ export interface StorageCardView {
 export const buildStorageCardView = (reading: StorageReading, clearing: boolean): StorageCardView => {
   const base = { clearLabel: COPY.clearCacheButton, promise: COPY.clearCachePromise }
   if (reading.phase === 'unavailable') {
-    return { ...base, usedText: null, statusText: COPY.unavailable, dedupeText: null, clearDisabled: true }
+    return { ...base, usedValue: null, usedText: null, statusText: COPY.unavailable, dedupeText: null, clearDisabled: true }
   }
   if (reading.phase === 'loading') {
-    return { ...base, usedText: null, statusText: COPY.loading, dedupeText: null, clearDisabled: clearing }
+    return { ...base, usedValue: null, usedText: null, statusText: COPY.loading, dedupeText: null, clearDisabled: clearing }
   }
   if (reading.phase === 'unreadable') {
     // 读失败：清理按钮仍可点（清理走独立方法），但占用行不得是 0。
-    return { ...base, usedText: null, statusText: COPY.storageUnreadable, dedupeText: null, clearDisabled: clearing }
+    return { ...base, usedValue: null, usedText: null, statusText: COPY.storageUnreadable, dedupeText: null, clearDisabled: clearing }
   }
   const { usedBytes, dedupeSavedBytes } = reading.summary
   const usedValid = Number.isFinite(usedBytes) && usedBytes >= 0
   return {
     ...base,
+    usedValue: usedValid ? formatBytesHuman(usedBytes) : null,
     usedText: usedValid ? COPY.storageUsed(formatBytesHuman(usedBytes)) : null,
     statusText: usedValid ? null : COPY.storageUnreadable,
     dedupeText:

@@ -1,22 +1,30 @@
 /**
  * ProtectionScreen：「聊天记录与备份」页（规格 FILE-STORAGE-UX-SPEC §2）。
  *
- * 原则（冰山模型）：底层安全机制全部拉满，表面只留最简单的人话和最少的选择。页面从上到下只有四块：
- *   卡片一「本机自动保护」→ 卡片二「换机与导入导出」→ 卡片三「存储空间」→ 折叠区「查看技术与诊断信息」。
+ * 面向小白用户的极简版，风格与应用里其它设置页一致（参考 DeepSeek 官方「数据管理」页）：
+ * 浅灰底、一行一个白色大圆角卡片，行内左侧标题、右侧灰色箭头，行下方灰色小字说明。
+ * 外壳由路由的 `SettingsPageFrame` 提供（返回 + 关闭圆钮 + 居中标题）；**行与卡片复用设置页的
+ * `SettingsGroup` / `SettingsRow`**，不再自造按钮 / 卡片风格（`ux-page-v2-structure` 钉住）。
  *
- * 屏幕只做渲染：四态文案、存储行、导入确认数字全部由上游纯函数给出
- * （`buildUserProtectionCard` / `buildStorageCardView` / `useProtectionArchive`）。
- * **本文件里的字符串字面量就是用户默认看到的话**：不得出现规格 §6 的禁用词
- * （`ux-page-no-jargon` 逐条扫）；工程信息一律放进 `DiagnosticsPanel`（折叠区内部）。
+ * 从上到下：
+ *   「导出所有聊天记录」→「导入聊天记录」→「从链接导入」→「已使用 X」+「清理缓存」→ 最底部一行小字「遇到问题？查看诊断信息」。
+ * 自动备份由后台调度器静默运行；手动「立即备份」与「从本机备份恢复」只放在折叠区（`DiagnosticsPanel`）里。
+ *
+ * 屏幕只做渲染：文案与数字全部由上游纯函数给出（`COPY` / `buildStorageCardView` / `useProtectionArchive`）。
+ * **本文件里的字符串字面量就是用户默认看到的话**：不得出现规格 §6 的禁用词，
+ * 也不得出现「口令 / 加密 / 密钥 / 恢复点 / 快照 / 备份集 / 本机保护」（`ux-page-v2-no-jargon` 逐条扫）；
+ * 工程信息一律放进 `DiagnosticsPanel`（折叠区内部）。
  */
+import type { ReactNode } from 'react'
 import { useState } from 'react'
-import { Modal, ScrollView, StyleSheet, View } from 'react-native'
+import { Pressable, ScrollView, StyleSheet, Text as RNText, TextInput, View } from 'react-native'
 
-import { AppText, Button, Input, contentColumnStyle, pickTokens, testId, useTokens } from '@jingluo/ui-native'
+import { AppText, Modal, contentColumnStyle, pickTokens, testId, useTokens } from '@jingluo/ui-native'
+import type { TextTone } from '@jingluo/ui-native'
 
+import { SETTINGS_PAGE_PADDING_H, SettingsGroup, SettingsRow } from '../settings/SettingsScreen.js'
 import type { DiagnosticsPanelProps } from './DiagnosticsPanel.js'
 import { DiagnosticsPanel } from './DiagnosticsPanel.js'
-import type { UserProtectionCard } from './protectionStatusCard.js'
 import type { StorageCardView } from './storageCardView.js'
 import { COPY } from './userMessages.js'
 
@@ -30,29 +38,34 @@ export interface ScreenNotice {
   readonly text: string
 }
 
-/** 卡片二的视图（`useProtectionArchive` 的状态子集）。 */
+/** 导出 / 导入 / 链接导入的视图（`useProtectionArchive` 的状态子集）。 */
 export interface TransferView {
-  /** 导出链路是否接线；false = 导出按钮置灰 */
+  /** 导出链路是否接线；false = 导出行不可点 */
   readonly wired: boolean
-  /** 导入入口是否可用；false = 导入按钮置灰 */
+  /** 导入入口是否可用；false = 导入行不可点 */
   readonly importWired: boolean
   readonly busyText: string | null
+  /** 最近一次动作来自哪一行（忙碌文字与提示都挂在那一行） */
+  readonly origin: 'export' | 'import' | 'link'
+  /** 非 null = 显示「请输入密码」（只有带密码的旧文件才会出现） */
   readonly prompt: {
-    readonly purpose: 'export' | 'import'
+    readonly purpose: 'import'
     readonly value: string
     readonly fileName: string | null
     readonly error: string | null
   } | null
   /** 非 null = 显示导入确认弹窗；数字来自真实 preview / inspect 结果 */
   readonly confirm: { readonly conversations: number; readonly attachments: number } | null
-  readonly notice: { readonly tone: 'ok' | 'error'; readonly text: string; readonly hint: string | null } | null
+  readonly notice: {
+    readonly tone: 'ok' | 'error'
+    readonly text: string
+    readonly hint: string | null
+    readonly origin: 'export' | 'import' | 'link'
+    readonly viewChats: boolean
+  } | null
 }
 
 export interface ProtectionScreenProps {
-  readonly card: UserProtectionCard
-  readonly backupBusy: boolean
-  /** 备份成功的一句「备份完成」（失败原因已体现在卡片的异常态里，不在这里重复） */
-  readonly backupNotice: ScreenNotice | null
   /** 应用处于安全模式（页面顶部一句话；明细在折叠区） */
   readonly safeModeActive: boolean
   readonly transfer: TransferView
@@ -60,7 +73,6 @@ export interface ProtectionScreenProps {
   readonly storageNotice: ScreenNotice | null
   readonly diagnostics: DiagnosticsPanelProps
   readonly insets: { readonly top: number; readonly bottom: number }
-  readonly onBackupNow: () => void
   readonly onExport: () => void
   readonly onImport: () => void
   readonly onImportFromLink: (url: string) => void
@@ -69,16 +81,66 @@ export interface ProtectionScreenProps {
   readonly onConfirmImport: () => void
   readonly onCancelImport: () => void
   readonly onClearCache: () => void
+  /** 「去查看」：回聊天页（路由里沿用设置页外壳的关闭行为） */
+  readonly onViewChats: () => void
+}
+
+/** 卡片下方的灰色小字说明（卡片与说明之间 8，说明与下一块之间补足到 22） */
+function Note(props: { readonly children: string; readonly tone?: TextTone; readonly testID?: string }): ReactNode {
+  return (
+    <View testID={props.testID} style={styles.note}>
+      <AppText variant="caption" tone={props.tone ?? 'muted'} selectable>
+        {props.children}
+      </AppText>
+    </View>
+  )
+}
+
+/** 没有说明的卡片后面补一段间距，让每块之间都是 22 */
+function Gap(): ReactNode {
+  return <View style={styles.gap} />
 }
 
 export function ProtectionScreen(props: ProtectionScreenProps) {
-  const { card, transfer, storage, insets } = props
+  const { transfer, storage, insets } = props
   const tokens = useTokens()
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
   const [linkOpen, setLinkOpen] = useState(false)
   const [linkUrl, setLinkUrl] = useState('')
-  const section = { backgroundColor: tokens.color.bgElevated }
   const transferBusy = transfer.busyText !== null
+  const busyOn = (origin: TransferView['origin']): string | null =>
+    transferBusy && transfer.origin === origin ? transfer.busyText : null
+  const noticeFor = (origin: TransferView['origin']): ReactNode => {
+    const notice = transfer.notice
+    if (notice === null || notice.origin !== origin) {
+      return null
+    }
+    return (
+      <View style={styles.noticeRow}>
+        <AppText variant="caption" tone={notice.tone === 'ok' ? 'ok' : 'danger'} selectable>
+          {notice.text}
+        </AppText>
+        {notice.hint === null ? null : (
+          <AppText variant="caption" tone="warning" selectable>
+            {notice.hint}
+          </AppText>
+        )}
+        {notice.viewChats ? (
+          <Pressable
+            testID={testId('dataProtection', 'uxViewChats')}
+            accessibilityRole="link"
+            hitSlop={8}
+            onPress={props.onViewChats}
+          >
+            <RNText style={[styles.link, { color: tokens.color.accent }]}>{COPY.viewChats}</RNText>
+          </Pressable>
+        ) : null}
+      </View>
+    )
+  }
+
+  const exportEnabled = transfer.wired && !transferBusy
+  const importEnabled = transfer.importWired && !transferBusy
 
   return (
     <ScrollView
@@ -87,236 +149,172 @@ export function ProtectionScreen(props: ProtectionScreenProps) {
       contentContainerStyle={[
         styles.content,
         contentColumnStyle,
-        { paddingTop: insets.top + base.space.md, paddingBottom: insets.bottom + base.space.xl },
+        { paddingHorizontal: SETTINGS_PAGE_PADDING_H, paddingTop: insets.top, paddingBottom: insets.bottom + base.space.xl },
       ]}
+      keyboardShouldPersistTaps="handled"
     >
-      {props.safeModeActive ? (
-        <View style={[styles.section, { backgroundColor: tokens.color.dangerBg, borderColor: tokens.color.danger, borderWidth: 1 }]}>
-          <AppText variant="caption" tone="danger" selectable>
-            {COPY.safeModeBanner}
-          </AppText>
-        </View>
-      ) : null}
+      {props.safeModeActive ? <Note tone="danger">{COPY.safeModeBanner}</Note> : null}
 
-      {/* 卡片一：本机自动保护（四态：正常 / 未备份 / 备份中 / 异常；唯一按钮「立即备份」） */}
-      <View testID={testId('dataProtection', 'uxBackupCard')} style={[styles.section, section]}>
-        <AppText variant="bodyStrong" tone={card.tone === 'secondary' ? 'secondary' : card.tone} selectable>
-          {card.title}
-        </AppText>
-        <AppText variant="body" tone="secondary" selectable>
-          {card.subtitle}
-        </AppText>
-        <Button
-          testID={testId('dataProtection', 'uxBackupNow')}
-          label={COPY.backupButton}
-          busyLabel={COPY.backingUpTitle}
-          disabled={props.backupBusy}
-          busy={props.backupBusy}
-          onPress={props.onBackupNow}
-        />
-        {props.backupNotice === null ? null : (
-          <AppText variant="caption" tone={props.backupNotice.ok ? 'ok' : 'danger'} selectable>
-            {props.backupNotice.text}
-          </AppText>
-        )}
-        <AppText variant="caption" tone="muted" selectable>
-          {COPY.backupFootnote}
-        </AppText>
-      </View>
-
-      {/* 卡片二：换机与导入导出 */}
-      <View testID={testId('dataProtection', 'uxTransferCard')} style={[styles.section, section]}>
-        <AppText variant="bodyStrong">{COPY.transferTitle}</AppText>
-
-        <Button
+      {/* 导出：不设密码，点一下直接生成文件并拉起系统分享 */}
+      <SettingsGroup last>
+        <SettingsRow
           testID={testId('dataProtection', 'uxExport')}
           label={COPY.exportButton}
-          variant="secondary"
-          disabled={!transfer.wired || transferBusy}
-          busy={transferBusy && transfer.prompt?.purpose === 'export'}
-          onPress={props.onExport}
+          value={transfer.wired ? busyOn('export') : COPY.unavailable}
+          chevron
+          {...(exportEnabled ? { onPress: props.onExport } : {})}
         />
-        <AppText variant="caption" tone="secondary" selectable>
-          {transfer.wired ? COPY.exportHint : COPY.unavailable}
-        </AppText>
+      </SettingsGroup>
+      {noticeFor('export')}
+      <Note testID={testId('dataProtection', 'uxExportHint')}>{COPY.exportHint}</Note>
 
-        <Button
+      {/* 导入：选文件 → 按文件头自动识别；只有带密码的旧文件才问密码 */}
+      <SettingsGroup last>
+        <SettingsRow
           testID={testId('dataProtection', 'uxImport')}
           label={COPY.importButton}
-          variant="secondary"
-          disabled={!transfer.importWired || transferBusy}
-          onPress={props.onImport}
+          value={transfer.importWired ? busyOn('import') : COPY.unavailable}
+          chevron
+          {...(importEnabled ? { onPress: props.onImport } : {})}
         />
-        <AppText variant="caption" tone="secondary" selectable>
-          {transfer.importWired ? COPY.importHint : COPY.unavailable}
-        </AppText>
+      </SettingsGroup>
+      {noticeFor('import')}
+      <Gap />
 
-        {/* 次级入口：从链接导入（下载后走同一条自动识别链路） */}
-        <Button
+      {/* 从链接导入：只收 https:// */}
+      <SettingsGroup last>
+        <SettingsRow
           testID={testId('dataProtection', 'uxLinkToggle')}
           label={COPY.linkImportButton}
-          variant="ghost"
-          disabled={!transfer.importWired || transferBusy}
-          onPress={() => setLinkOpen((open) => !open)}
+          value={transfer.importWired ? busyOn('link') : COPY.unavailable}
+          chevron
+          {...(importEnabled ? { onPress: () => setLinkOpen((open) => !open) } : {})}
         />
         {linkOpen ? (
-          <View style={styles.block}>
-            <AppText variant="caption" tone="secondary" selectable>
-              {COPY.linkImportNote}
-            </AppText>
-            <Input
+          <>
+            <TextInput
               testID={testId('dataProtection', 'uxLinkUrl')}
-              label={COPY.linkImportLabel}
+              accessibilityLabel={COPY.linkImportLabel}
               value={linkUrl}
               onChangeText={setLinkUrl}
               placeholder={COPY.linkImportPlaceholder}
+              placeholderTextColor={tokens.color.textMuted}
               maxLength={2048}
+              autoCapitalize="none"
+              autoCorrect={false}
+              keyboardType="url"
+              style={[styles.input, { color: tokens.color.text, borderColor: tokens.color.border }]}
             />
-            <Button
+            <SettingsRow
               testID={testId('dataProtection', 'uxLinkSubmit')}
               label={COPY.linkImportSubmit}
-              variant="primary"
-              disabled={transferBusy || linkUrl.trim() === ''}
-              onPress={() => props.onImportFromLink(linkUrl)}
+              chevron
+              dividerBefore
+              {...(importEnabled && linkUrl.trim() !== '' ? { onPress: () => props.onImportFromLink(linkUrl) } : {})}
             />
-          </View>
+          </>
         ) : null}
-
-        {transfer.busyText === null ? null : (
-          <AppText variant="caption" tone="secondary" selectable>
-            {transfer.busyText}
+      </SettingsGroup>
+      {linkOpen ? (
+        <View style={styles.noticeRow}>
+          <AppText variant="caption" tone="muted" selectable>
+            {COPY.linkImportNote}
           </AppText>
-        )}
+        </View>
+      ) : null}
+      {noticeFor('link')}
+      <Gap />
 
-        {/* 口令阶段：导出要设口令（至少 6 位）；导入鲸落备份文件要输入口令。口令只在内存里当场用一次 */}
+      {/* 存储：「已使用 X」是右侧值行，不可点；读不到时显示说明，不显示 0 */}
+      <SettingsGroup last testID={testId('dataProtection', 'uxStorageCard')}>
+        <SettingsRow
+          testID={testId('dataProtection', 'uxStorageUsed')}
+          label={storage.usedValue === null ? (storage.statusText ?? COPY.storageUsedLabel) : COPY.storageUsedLabel}
+          value={storage.usedValue}
+        />
+        <SettingsRow
+          testID={testId('dataProtection', 'uxClearCache')}
+          label={storage.clearLabel}
+          chevron
+          dividerBefore
+          {...(storage.clearDisabled ? {} : { onPress: props.onClearCache })}
+        />
+      </SettingsGroup>
+      <Note>{storage.promise}</Note>
+      {props.storageNotice === null ? null : (
+        <Note tone={props.storageNotice.ok ? 'ok' : 'danger'}>{props.storageNotice.text}</Note>
+      )}
+
+      {/* 折叠区：页面最底部一行很小的灰字，默认收起，展开后才渲染工程信息与「立即备份」 */}
+      <Pressable
+        testID={testId('dataProtection', 'uxDiagnosticsToggle')}
+        accessibilityRole="link"
+        hitSlop={8}
+        style={styles.toggle}
+        onPress={() => setDiagnosticsOpen((open) => !open)}
+      >
+        <RNText style={[styles.toggleText, { color: tokens.color.textMuted }]}>
+          {diagnosticsOpen ? COPY.diagnosticsToggleClose : COPY.diagnosticsToggleOpen}
+        </RNText>
+      </Pressable>
+      {diagnosticsOpen ? <DiagnosticsPanel {...props.diagnostics} /> : null}
+
+      {/* 带密码的旧文件才会走到这里；普通 ZIP 不问密码 */}
+      <Modal
+        visible={transfer.prompt !== null}
+        title={COPY.importPassphraseTitle}
+        confirmLabel={COPY.importSubmit}
+        cancelLabel={COPY.cancel}
+        onConfirm={props.onPassphraseSubmit}
+        onRequestClose={props.onCancelImport}
+        dismissible={false}
+        busy={transferBusy}
+        testID={testId('dataProtection', 'uxPassphraseDialog')}
+      >
         {transfer.prompt === null ? null : (
-          <View style={styles.block}>
-            <AppText variant="caption" tone="secondary" selectable>
-              {transfer.prompt.purpose === 'export'
-                ? COPY.exportPassphraseNote
-                : COPY.importPassphraseNote(transfer.prompt.fileName)}
+          <>
+            <AppText variant="body" tone="secondary" selectable>
+              {COPY.importPassphraseNote(transfer.prompt.fileName)}
             </AppText>
-            <Input
+            <TextInput
               testID={testId('dataProtection', 'uxPassphrase')}
-              label={transfer.prompt.purpose === 'export' ? COPY.exportPassphraseLabel : COPY.importPassphraseLabel}
+              accessibilityLabel={COPY.importPassphraseLabel}
               value={transfer.prompt.value}
               onChangeText={props.onPassphraseChange}
-              placeholder={
-                transfer.prompt.purpose === 'export' ? COPY.exportPassphrasePlaceholder : COPY.importPassphrasePlaceholder
-              }
+              placeholder={COPY.importPassphrasePlaceholder}
+              placeholderTextColor={tokens.color.textMuted}
               maxLength={1024}
-              {...(transfer.prompt.error === null ? {} : { errorText: transfer.prompt.error })}
+              secureTextEntry
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={[styles.dialogInput, { color: tokens.color.text, borderColor: tokens.color.border }]}
             />
-            <View style={styles.row}>
-              <Button
-                testID={testId('dataProtection', 'uxPassphraseSubmit')}
-                label={transfer.prompt.purpose === 'export' ? COPY.exportSubmit : COPY.importSubmit}
-                variant="primary"
-                disabled={transferBusy}
-                onPress={props.onPassphraseSubmit}
-              />
-              <Button
-                testID={testId('dataProtection', 'uxPassphraseCancel')}
-                label={COPY.cancel}
-                variant="ghost"
-                onPress={props.onCancelImport}
-              />
-            </View>
-          </View>
-        )}
-
-        {transfer.notice === null ? null : (
-          <>
-            <AppText variant="caption" tone={transfer.notice.tone === 'ok' ? 'ok' : 'danger'} selectable>
-              {transfer.notice.text}
-            </AppText>
-            {transfer.notice.hint === null ? null : (
-              <AppText variant="caption" tone="warning" selectable>
-                {transfer.notice.hint}
+            {transfer.prompt.error === null ? null : (
+              <AppText variant="caption" tone="danger" selectable>
+                {transfer.prompt.error}
               </AppText>
             )}
           </>
         )}
-      </View>
-
-      {/* 卡片三：存储空间 */}
-      <View testID={testId('dataProtection', 'uxStorageCard')} style={[styles.section, section]}>
-        <AppText variant="bodyStrong">{COPY.storageTitle}</AppText>
-        {storage.usedText === null ? null : (
-          <AppText variant="body" tone="secondary" selectable>
-            {storage.usedText}
-          </AppText>
-        )}
-        {storage.statusText === null ? null : (
-          <AppText variant="body" tone="muted" selectable>
-            {storage.statusText}
-          </AppText>
-        )}
-        {storage.dedupeText === null ? null : (
-          <AppText variant="caption" tone="ok" selectable>
-            {storage.dedupeText}
-          </AppText>
-        )}
-        <Button
-          testID={testId('dataProtection', 'uxClearCache')}
-          label={storage.clearLabel}
-          variant="secondary"
-          disabled={storage.clearDisabled}
-          onPress={props.onClearCache}
-        />
-        <AppText variant="caption" tone="muted" selectable>
-          {storage.promise}
-        </AppText>
-        {props.storageNotice === null ? null : (
-          <AppText variant="caption" tone={props.storageNotice.ok ? 'ok' : 'danger'} selectable>
-            {props.storageNotice.text}
-          </AppText>
-        )}
-      </View>
-
-      {/* 折叠区：默认收起，展开后才渲染工程信息 */}
-      <Button
-        testID={testId('dataProtection', 'uxDiagnosticsToggle')}
-        label={diagnosticsOpen ? COPY.diagnosticsToggleClose : COPY.diagnosticsToggleOpen}
-        variant="ghost"
-        onPress={() => setDiagnosticsOpen((open) => !open)}
-      />
-      {diagnosticsOpen ? <DiagnosticsPanel {...props.diagnostics} /> : null}
+      </Modal>
 
       {/* 导入确认弹窗：数字来自真实预览；点确认前一个字节都没写 */}
       <Modal
         visible={transfer.confirm !== null}
-        transparent
-        animationType="fade"
+        title={COPY.confirmImportTitle}
+        confirmLabel={COPY.confirmImport}
+        cancelLabel={COPY.cancel}
+        onConfirm={props.onConfirmImport}
         onRequestClose={props.onCancelImport}
+        dismissible={false}
+        busy={transferBusy}
+        testID={testId('dataProtection', 'uxConfirmDialog')}
       >
-        <View style={styles.overlay}>
-          <View testID={testId('dataProtection', 'uxConfirmDialog')} style={[styles.dialog, section]}>
-            <AppText variant="bodyStrong">{COPY.confirmImportTitle}</AppText>
-            {transfer.confirm === null ? null : (
-              <AppText variant="body" tone="secondary" selectable>
-                {COPY.confirmImportBody(transfer.confirm.conversations, transfer.confirm.attachments)}
-              </AppText>
-            )}
-            <View style={styles.row}>
-              <Button
-                testID={testId('dataProtection', 'uxConfirmImport')}
-                label={COPY.confirmImport}
-                variant="primary"
-                disabled={transferBusy}
-                busy={transferBusy}
-                onPress={props.onConfirmImport}
-              />
-              <Button
-                testID={testId('dataProtection', 'uxCancelImport')}
-                label={COPY.cancel}
-                variant="ghost"
-                disabled={transferBusy}
-                onPress={props.onCancelImport}
-              />
-            </View>
-          </View>
-        </View>
+        {transfer.confirm === null ? null : (
+          <AppText variant="body" tone="secondary" selectable>
+            {COPY.confirmImportBody(transfer.confirm.conversations, transfer.confirm.attachments)}
+          </AppText>
+        )}
       </Modal>
     </ScrollView>
   )
@@ -324,32 +322,49 @@ export function ProtectionScreen(props: ProtectionScreenProps) {
 
 const styles = StyleSheet.create({
   content: {
-    paddingHorizontal: base.space.lg,
-    gap: base.space.md,
+    paddingBottom: base.space.xl,
   },
-  section: {
-    gap: base.space.sm,
-    padding: base.space.lg,
-    borderRadius: base.radius.panel,
+  /** 卡片下方说明：与卡片隔 8（`SettingsGroup last` 自带 4），与下一块之间补到 22 */
+  note: {
+    marginTop: 4,
+    marginBottom: 18,
+    paddingHorizontal: 16,
   },
-  block: {
-    gap: base.space.xxs,
+  gap: { height: 18 },
+  noticeRow: {
+    marginTop: 4,
+    paddingHorizontal: 16,
+    gap: 4,
   },
-  row: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'flex-start',
-    gap: base.space.md,
+  link: {
+    fontSize: 14,
+    lineHeight: 20,
+    fontWeight: '500',
   },
-  overlay: {
-    flex: 1,
-    justifyContent: 'center',
-    padding: base.space.lg,
-    backgroundColor: 'rgba(0,0,0,0.4)',
+  input: {
+    marginHorizontal: 16,
+    marginTop: 10,
+    marginBottom: 10,
+    height: 44,
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    fontSize: 14,
   },
-  dialog: {
-    gap: base.space.md,
-    padding: base.space.lg,
-    borderRadius: base.radius.panel,
+  dialogInput: {
+    height: 44,
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    fontSize: 15,
+  },
+  toggle: {
+    alignSelf: 'center',
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+  },
+  toggleText: {
+    fontSize: 12,
+    lineHeight: 16,
   },
 })

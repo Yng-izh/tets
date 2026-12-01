@@ -1,17 +1,21 @@
 /**
  * 「聊天记录与备份」页路由 —— `/data-protection`（深链 `jingluo://data-protection` 保持可达）。
  *
- * 页面按 `docs/product/FILE-STORAGE-UX-SPEC.md` §2 重排：
- *   卡片一「本机自动保护」→ 卡片二「换机与导入导出」→ 卡片三「存储空间」→ 折叠区「查看技术与诊断信息」。
+ * 页面按 `docs/product/FILE-STORAGE-UX-SPEC.md` §2 做成面向小白用户的极简版，风格与其它设置页一致：
+ *   「导出所有聊天记录」→「导入聊天记录」→「从链接导入」→「已使用 X」+「清理缓存」→ 底部小字「遇到问题？查看诊断信息」。
  *
- * 底层机制一个没少（四级写盘空间判断 / 加密备份 / 受保护恢复点 / 恢复写回闭环 / 加密归档 / 只读安全模式），
+ * 底层机制一个没少（四级写盘空间判断 / 加密备份 / 受保护恢复点 / 恢复写回闭环 / 旧加密归档读取 / 只读安全模式），
  * 只是默认界面只讲人话：
+ *   · 导出**不设密码**：点一下直接生成普通 ZIP 并拉起系统分享；
+ *   · 导入是**统一入口**：选一个文件，按文件头自动识别；只有带密码的旧文件才问「密码」，普通 ZIP 直接导；
+ *   · 从链接导入只收 https://；
  *   · 失败一律经 `toUserMessage`（规格 §3）；原始原因只进折叠区与 console；
- *   · 导入是**统一入口**：选一个文件，按文件头自动识别「鲸落备份文件」或「DeepSeek 导出 ZIP」；
- *   · 存储卡片只读 `container.ports.storageSummary`（装配层注入）；没注入就置灰说明「暂不可用」，不编数据；
- *   · 恢复点列表与恢复流程在折叠区里，行为不变。
+ *   · 存储只读 `container.ports.storageSummary`（装配层注入）；没注入就置灰说明「暂不可用」，不编数据；
+ *   · 「立即备份」与恢复点列表（从本机备份恢复）收进折叠区；自动备份由后台调度器静默运行。
  */
 import { SettingsPageFrame } from '../../src/presentation/settings/SettingsPageFrame.js'
+import { useRouteAction } from '../../src/presentation/settings/useRouteAction.js'
+import { useRouter } from 'expo-router'
 import type { ReactNode } from 'react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { ActivityIndicator, StyleSheet, Text, View } from 'react-native'
@@ -136,6 +140,10 @@ const toRecoveryPointInputs = (view: DataProtectionView): readonly RecoveryPoint
 export default function DataProtectionRoute(): ReactNode {
   const runtime = useShellRuntime()
   const tokens = useTokens()
+  const router = useRouter()
+  const runRouteAction = useRouteAction()
+  /** 「去查看」：与设置页外壳的关闭行为一致，回聊天页 */
+  const onViewChats = useCallback(() => runRouteAction(() => router.dismissTo('/')), [router, runRouteAction])
   const [view, setView] = useState<DataProtectionView | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [protectIds, setProtectIds] = useState<readonly string[]>([])
@@ -511,15 +519,12 @@ export default function DataProtectionRoute(): ReactNode {
     <SettingsPageFrame title={COPY.pageTitle}>
       <View style={[styles.flex, { backgroundColor: tokens.color.sidebarFill }]}>
         <ProtectionScreen
-          card={userCard}
-          backupBusy={backupBusy}
-          backupNotice={backupNotice}
           safeModeActive={view.safeMode.active}
           transfer={archive.state}
           storage={buildStorageCardView(storageReading, clearing)}
           storageNotice={storageNotice}
           insets={{ top: 0, bottom: 0 }}
-          onBackupNow={onBackupNow}
+          onViewChats={onViewChats}
           onExport={archive.onExport}
           onImport={archive.onImport}
           onImportFromLink={archive.onImportFromLink}
@@ -529,6 +534,7 @@ export default function DataProtectionRoute(): ReactNode {
           onCancelImport={archive.onCancel}
           onClearCache={onClearCache}
           diagnostics={{
+            backup: { card: userCard, busy: backupBusy, notice: backupNotice, onBackupNow },
             card: bundle.card,
             space: bundle.space,
             points: bundle.points,

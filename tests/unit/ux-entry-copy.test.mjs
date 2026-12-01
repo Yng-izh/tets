@@ -1,12 +1,12 @@
 // [layer: unit | 依赖: 无（读源码 + 纯 TS 文案常量） | 耗时: <1s]
 //
 // UX-ENTRY 文案与入口钉子（规格 docs/product/FILE-STORAGE-UX-SPEC.md §1 / §2 / §4）：
-//   1. 首启页：标题 / 说明 / 主次按钮 / 二次确认文案逐字钉住；主按钮只能经二次确认才通知根布局；
+//   1. 首次打开直接进聊天页：首启页（欢迎语 / 主次按钮 / 二次确认）整套删除，文案常量与页面文件都不在；
 //   2. 设置「数据」分组：只剩一个入口「聊天记录与备份」，去 `/data-protection`；旧「数据管理」「数据保护」入口不在；
 //   3. 删除会话确认：两处弹窗都追加「删除后将永久移除，不会从备份中恢复。」；
 //   4. `useDataManagement` 对外导出面不变（供「聊天记录与备份」页复用导入能力）。
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -21,54 +21,29 @@ const read = (rel) => readFileSync(path.join(REPO, rel), 'utf8')
 const firstRun = await loadTsModule('apps/mobile/src/shell/firstRunChoice.ts')
 const deleteCopy = await loadTsModule('apps/mobile/src/presentation/chat/deleteSessionCopy.ts')
 
-const SCREEN = read('apps/mobile/src/presentation/rescue/FirstRunChoiceScreen.tsx')
+const SCREEN_REL = 'apps/mobile/src/presentation/rescue/FirstRunChoiceScreen.tsx'
 const SETTINGS = read('apps/mobile/src/presentation/settings/SettingsScreen.tsx')
 
-test('UX-ENTRY ① 首启页文案逐字等于规格 §1', () => {
-  assert.equal(firstRun.FIRST_RUN_COPY.title, '欢迎使用鲸落')
-  assert.equal(
-    firstRun.FIRST_RUN_COPY.intro,
-    '如果你之前用过旧版本，建议先导入旧版的备份；如果是第一次使用，直接开始即可。',
-  )
-  const byId = Object.fromEntries(firstRun.FIRST_RUN_OPTIONS.map((o) => [o.id, o.label]))
-  assert.equal(byId['start-fresh'], '直接开始使用')
-  assert.equal(byId['import-from-old-version'], '导入旧版聊天记录')
-  assert.deepEqual(
-    firstRun.FIRST_RUN_OPTIONS.map((o) => o.id),
-    ['start-fresh', 'import-from-old-version'],
-    '仍然只有两个正当前提，没有第三项',
-  )
-  const confirm = firstRun.FIRST_RUN_CONFIRM_COPY
-  assert.equal(
-    `${confirm.title}${confirm.message}`,
-    '确认这台手机上没有旧版聊天记录吗？确认后将开始全新使用，旧记录无法自动找回。',
-  )
-  assert.equal(confirm.confirmLabel, '确认开始')
-  assert.equal(confirm.cancelLabel, '再想想')
-})
-
-test('UX-ENTRY ① 主按钮必须先二次确认；不确认就不通知根布局（不建库）', () => {
-  assert.match(SCREEN, /Alert\.alert\(\s*FIRST_RUN_CONFIRM_COPY\.title,\s*FIRST_RUN_CONFIRM_COPY\.message/)
-  assert.match(SCREEN, /style=\{styles\.primaryButton\}\s+onPress=\{confirmStartFresh\}/, '主按钮只能走确认函数')
-  const direct = SCREEN.match(/onChoose\('start-fresh'\)/g) ?? []
-  assert.equal(direct.length, 1, "onChoose('start-fresh') 只能出现一次（在确认按钮里）")
-  assert.match(
-    SCREEN,
-    /text: FIRST_RUN_CONFIRM_COPY\.confirmLabel, onPress: \(\) => onChoose\('start-fresh'\)/,
-    '唯一的 start-fresh 调用必须挂在「确认开始」按钮上',
-  )
-  assert.doesNotMatch(
-    SCREEN,
-    /cancelLabel[^\n]*onPress/,
-    '「再想想」不得触发任何选择',
-  )
-})
-
-test('UX-ENTRY ① 首启页不再把预检结论等内部原因画出来', () => {
-  assert.doesNotMatch(SCREEN, /\{reason\}|\{\s*reason\s*\}/, '页面不得渲染 reason')
-  for (const old of ['预检结论', '卸载重装', '创建新库', '第一次在这台设备上启动', '全新开始']) {
-    assert.ok(!SCREEN.includes(old), `首启页源码不得再出现旧口径「${old}」`)
+test('UX-ENTRY ① 首次打开什么都不问：首启页文件与文案常量都已删除（规格 §1）', () => {
+  assert.equal(existsSync(path.join(REPO, SCREEN_REL)), false, '首启页文件必须不存在')
+  for (const gone of [
+    'FIRST_RUN_COPY',
+    'FIRST_RUN_OPTIONS',
+    'FIRST_RUN_CONFIRM_COPY',
+    'FIRST_RUN_IMPORT_COPY',
+    'FIRST_RUN_CHOICES',
+    'FIRST_RUN_IMPORT_CONFIRMED',
+  ]) {
+    assert.equal(gone in firstRun, false, `${gone} 必须已删除`)
   }
+  const layout = read('apps/mobile/app/_layout.tsx')
+  for (const old of ['欢迎使用鲸落', '直接开始使用', '导入旧版聊天记录', '确认这台手机上没有旧版聊天记录吗', 'FirstRunChoiceScreen']) {
+    assert.ok(!layout.includes(old), `_layout.tsx 不得再出现「${old}」`)
+  }
+})
+
+test('UX-ENTRY ① 设置里「聊天记录与备份」的入口文案不变（想带旧记录的人在这里导入）', () => {
+  assert.match(SETTINGS, /label="聊天记录与备份"/)
 })
 
 test('UX-ENTRY ② 设置「数据」分组只有一个入口「聊天记录与备份」→ /data-protection', () => {

@@ -1,8 +1,8 @@
 // [layer: unit | 依赖: 无（读源码字面量 + 纯 TS 文案常量，不碰 RN / 网络） | 耗时: <1s]
 //
 // UX-ENTRY 禁用词机检（规格 docs/product/FILE-STORAGE-UX-SPEC.md §6）：
-// 首启页与设置入口里**用户可见**的字符串字面量（JSX 文本 + label/title/placeholder 等属性 + Alert 文案
-// + 首启文案常量）不得出现禁用词。注释与代码标识符不算「可见」，不在扫描范围。
+// 设置入口里**用户可见**的字符串字面量（JSX 文本 + label/title/placeholder 等属性 + Alert 文案）
+// 与首启拒绝提示（`FIRST_RUN_UNSURE_MESSAGE`）不得出现禁用词。注释与代码标识符不算「可见」，不在扫描范围。
 //
 // 防空转：先证明提取器真的取到了已知文案；再证明含禁用词的样例会被判红（证伪）。
 import assert from 'node:assert/strict'
@@ -26,7 +26,7 @@ export const BANNED_TERMS = [
   'SnapshotCaptureError', 'BackupCryptoError',
 ]
 
-// 首启页另有两条「吓人字样」约束（任务要求）：不得再出现「卸载重装救不回」「全新开始」这类旧口径。
+// 首启拒绝提示另有「吓人字样」约束：不得出现「卸载重装救不回」这类口径。
 export const EXTRA_BANNED_FIRST_RUN = ['卸载重装', '预检结论', 'capability-blocked', '创建新库']
 
 const escapeRe = (term) => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -95,19 +95,14 @@ const collectStrings = (value, acc = []) => {
 const firstRun = await loadTsModule('apps/mobile/src/shell/firstRunChoice.ts')
 const deleteCopy = await loadTsModule('apps/mobile/src/presentation/chat/deleteSessionCopy.ts')
 
-const SCREEN = 'apps/mobile/src/presentation/rescue/FirstRunChoiceScreen.tsx'
 const SETTINGS = 'apps/mobile/src/presentation/settings/SettingsScreen.tsx'
 
 // ───────────── 提取器本身要有效（防空转） ─────────────
 
-test('UX-ENTRY-JARGON 提取器：能从首启页与设置页取到已知可见文案', () => {
-  const screen = collectStrings(visibleStrings(read(SCREEN)))
+test('UX-ENTRY-JARGON 提取器：能从设置页取到已知可见文案', () => {
   const settings = visibleStrings(read(SETTINGS))
   assert.ok(settings.includes('聊天记录与备份'), '设置首页的唯一数据入口必须被提取到')
   assert.ok(settings.includes('反馈与日志'), '反馈入口必须被提取到')
-  // 首启页文案来自共享常量，页面里只剩 JSX 结构：确认页里至少取到 Alert 的常量不算字面量，
-  // 所以另外钉常量（下面的用例）。这里只确认提取器不会对 JSX 文本全盲。
-  assert.ok(Array.isArray(screen))
 })
 
 // ───────────── 证伪：含禁用词的样例必须判红 ─────────────
@@ -130,27 +125,21 @@ test('UX-ENTRY-JARGON 证伪：含禁用词的样例必须被检出', () => {
   assert.deepEqual(findBanned(visibleStrings('<Text>Casework Shape 欢迎使用鲸落</Text>')), [])
 })
 
-// ───────────── 正向：首启页 ─────────────
+// ───────────── 正向：首启拒绝提示（首启页本身已删除） ─────────────
 
-test('UX-ENTRY-JARGON 首启页：可见字面量与文案常量都不含禁用词，也无旧的吓人口径', () => {
-  const literals = visibleStrings(read(SCREEN))
-  const constants = collectStrings([
-    firstRun.FIRST_RUN_COPY,
-    firstRun.FIRST_RUN_CONFIRM_COPY,
-    firstRun.FIRST_RUN_IMPORT_COPY,
-    firstRun.FIRST_RUN_OPTIONS,
-    firstRun.FIRST_RUN_UNSURE_MESSAGE,
-  ])
-  assert.ok(constants.length >= 10, '常量必须真的被取到')
-  const all = [...literals, ...constants]
-  assert.deepEqual(findBanned(all, [...BANNED_TERMS, ...EXTRA_BANNED_FIRST_RUN]), [])
+test('UX-ENTRY-JARGON FIRST_RUN_UNSURE_MESSAGE：无禁用词、无吓人口径，也不提「导入」「聊天记录与备份」', () => {
+  const message = firstRun.FIRST_RUN_UNSURE_MESSAGE
+  assert.equal(typeof message, 'string')
+  assert.deepEqual(findBanned([message], [...BANNED_TERMS, ...EXTRA_BANNED_FIRST_RUN]), [])
+  assert.ok(!message.includes('导入'), '库没打开，导入无处可写：不许提「导入」')
+  assert.ok(!message.includes('聊天记录与备份'))
+  assert.match(message, /请完全关闭应用后重新打开再试，并先不要卸载应用/)
 })
 
 test('UX-ENTRY-JARGON 首启被拒绝（探测结论不可信）时的提示：人话，且不带探测原始原因', () => {
   for (const status of ['unreadable', 'version-unknown', 'probe-failed']) {
     const decision = firstRun.decideFirstRunBoot({
       preflight: { status, reason: 'IDBOpenError: timeout capability-blocked' },
-      choice: 'start-fresh',
     })
     assert.equal(decision.kind, 'refused', `${status} 必须仍然拒绝建库`)
     assert.equal(decision.code, `legacy-store-${status}`)

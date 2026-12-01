@@ -4,19 +4,21 @@
  * 分工（三层，各自可单独读）：
  *   · `portableArchive.ts`：容器格式、加解密、校验、预览、确认后写库 —— 纯函数，可在 `node --test` 断言；
  *   · **本文件**：把真实端口接起来（`features.history` / 备份加密端口 / fflate ZIP / 摘要 /
- *     文件选择器 / 系统分享），并持有「口令输入 → 预览 → 确认」的界面状态；
+ *     文件选择器 / 系统分享），并持有「选文件 → （带密码的旧文件才问密码）→ 预览 → 确认」的界面状态；
+ *     **导出不设密码**：点「导出所有聊天记录」直接打成普通 ZIP 并拉起系统分享（`plainExport.ts`）；
+ *     旧的加密归档导出（`exportPortableArchive`）代码保留在 `portableArchive.ts`，本文件不再调用它；
  *   · `ProtectionScreen.tsx`：只负责把状态画出来。
  *
  * 三条纪律：
  *   1. **只在用户主动操作时发生**：没有定时器、没有后台任务、没有任何上传路径 —— 整条链路只有
- *      「点导出 + 当场输入口令」和「点导入 + 选文件 + 输口令 + 确认」两个入口；
- *   2. **口令不落盘**：只活在 React 状态里，导出/导入各用一次，用完即清（切换面板也清）；
- *   3. **接线状态如实**：`wired` 由真实端口算出来（缺 `history` / 缺 WebCrypto / 缺 ZIP / 缺分享
- *      出口各报各的），界面据此禁用按钮并逐条说明缺什么 —— 绝不写死 true。
+ *      「点导出」和「点导入 / 从链接导入 + 选文件 + （旧加密文件才输密码）+ 确认」；
+ *   2. **密码不落盘**：只活在 React 状态里，导入旧加密文件时用一次，用完即清（切换面板也清）；
+ *   3. **接线状态如实**：`wired` 由真实端口算出来（缺 `history`），界面据此禁用按钮；
+ *      旧加密文件的解密引擎缺失只影响那一类文件（`missing` 进诊断区），不影响普通 ZIP —— 绝不写死 true。
  */
 import * as DocumentPicker from 'expo-document-picker'
 import * as Sharing from 'expo-sharing'
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 
 import type { NativeAesGcmHost } from '@jingluo/infrastructure/crypto/native'
 import { sha256Hex } from '@jingluo/infrastructure/crypto/sha256'
@@ -31,6 +33,9 @@ import { unzipArchive, zipArchive } from '../settings/archiveZip.js'
 import { createNativeExportCacheIo, removeImportCopy } from './exportCacheNativeIo.js'
 import { deliverExportFile, readImportCopyThenDiscard } from './exportCacheSweep.js'
 import { detectImportFormat } from './importDetect.js'
+import { checkImportLink } from './linkImport.js'
+import { exportPlainArchive, PLAIN_ARCHIVE_MIME } from './plainExport.js'
+import type { PlainExportPorts } from './plainExport.js'
 import type {
   PortableCryptoSelection,
   PortableFailure,
@@ -43,8 +48,6 @@ import {
   describePortableWiring,
   portableCryptoSelectionOf,
   resolvePortableCryptoSelection,
-  exportPortableArchive,
-  formatExportReceipt,
   formatImportPreview,
   PORTABLE_MIME_TYPE,
   preparePortableImport,
@@ -162,6 +165,24 @@ const newSalt = (): Uint8Array => {
   return salt
 }
 
+/**
+ * 交付出口（写缓存 → 系统分享面板），MIME 与面板标题由调用方给：
+ * 普通 ZIP 导出走 `application/zip`；旧加密归档（保留的 JLPK 路径）走它自己的 MIME。
+ * 先清扫旧的导出缓存（宽限期 60 分钟，不会删本次文件），再写本次文件、拉起分享。
+ * 分享面板拉起即 resolve，不代表对方读完 —— 所以绝不在 shareAsync 之后立刻删。
+ */
+const shareDeliver =
+  (mimeType: string, dialogTitle: string) =>
+  async (bytes: Uint8Array, fileName: string) =>
+    deliverExportFile({
+      fileName,
+      bytes,
+      io: createNativeExportCacheIo(),
+      writeCache: writeCacheBytes,
+      shareAvailable: () => Sharing.isAvailableAsync(),
+      share: (uri) => Sharing.shareAsync(uri, { mimeType, dialogTitle }),
+    })
+
 /** 会话 id 列表：`listSessions` 在壳里被包过一层，数组与 `{ sessions: [...] }` 两种形状都认。 */
 const sessionIdsOf = (value: unknown): readonly string[] => {
   const rows = Array.isArray(value)
@@ -180,11 +201,18 @@ export interface ProtectionArchiveNotice {
   readonly text: string
   /** 补充一句；规格表里的句子已自带「怎么办」，通常为 null */
   readonly hint: string | null
+  /** 这条提示属于哪一行（页面把它画在对应行的下面） */
+  readonly origin: ProtectionArchiveOrigin
+  /** 导入成功：提示旁给「去查看」（回聊天页） */
+  readonly viewChats: boolean
 }
 
-/** 口令输入阶段。`import` 方向是先选文件、识别成鲸落备份文件后才要口令。 */
+/** 动作来源：导出 / 选文件导入 / 从链接导入。 */
+export type ProtectionArchiveOrigin = 'export' | 'import' | 'link'
+
+/** 密码输入阶段：先选文件、识别成带密码的旧文件（JLPK）后才会出现；普通 ZIP 不问。 */
 export interface ProtectionArchivePrompt {
-  readonly purpose: 'export' | 'import'
+  readonly purpose: 'import'
   readonly value: string
   readonly fileName: string | null
   readonly error: string | null
@@ -197,13 +225,15 @@ export interface ImportConfirmView {
 }
 
 export interface ProtectionArchiveState {
-  /** 导出链路是否接线（加密引擎 + history + 分享出口，由真实端口算出来） */
+  /** 导出链路是否接线（只需要 history 用例：导出是不设密码的普通 ZIP，不依赖加密引擎） */
   readonly wired: boolean
-  /** 导入入口是否可用（只需要 history 用例；加密引擎缺失只影响鲸落备份文件，不影响 DeepSeek ZIP） */
+  /** 导入入口是否可用（只需要 history 用例；加密引擎缺失只影响带密码的旧文件，不影响普通 ZIP） */
   readonly importWired: boolean
   /** 缺哪几项（只进诊断区） */
   readonly missing: readonly string[]
   readonly busyText: string | null
+  /** 最近一次动作来自哪一行（忙碌文字挂在那一行） */
+  readonly origin: ProtectionArchiveOrigin
   readonly prompt: ProtectionArchivePrompt | null
   /** 非 null = 应当显示确认弹窗 */
   readonly confirm: ImportConfirmView | null
@@ -229,9 +259,6 @@ export interface ProtectionArchiveApi {
   readonly onCancel: () => void
   readonly dismissNotice: () => void
 }
-
-/** 导出口令的最短长度（规格 §2）。 */
-export const EXPORT_PASSPHRASE_MIN_LENGTH = 6
 
 /** DeepSeek ZIP 一路的错误 → 结论码（再交给 `toUserMessage`；原始原因另存诊断区）。 */
 const importFailureCodeOf = (error: unknown): string => {
@@ -275,6 +302,8 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
   const [rawError, setRawError] = useState<string | null>(null)
   const [previewDetail, setPreviewDetail] = useState<string | null>(null)
   const [picked, setPicked] = useState<{ readonly name: string; readonly bytes: Uint8Array } | null>(null)
+  /** 最近一次动作来自哪一行：之后产生的提示都挂在那一行下面 */
+  const originRef = useRef<ProtectionArchiveOrigin>('import')
 
   /** 装配真实端口；任何一项缺失都不塞假实现（缺就是缺，界面照实禁用，原因进诊断区） */
   const ports = useMemo(() => {
@@ -304,23 +333,33 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
           attachments: [],
         }),
         now: () => Date.now(),
-        deliver: async (bytes: Uint8Array, fileName: string) =>
-          // 先清扫旧的导出缓存（宽限期 60 分钟，不会删本次文件），再写本次文件、拉起分享。
-          // 分享面板拉起即 resolve，不代表对方读完 —— 所以绝不在 shareAsync 之后立刻删。
-          deliverExportFile({
-            fileName,
-            bytes,
-            io: createNativeExportCacheIo(),
-            writeCache: writeCacheBytes,
-            shareAvailable: () => Sharing.isAvailableAsync(),
-            share: (uri) => Sharing.shareAsync(uri, { mimeType: PORTABLE_MIME_TYPE, dialogTitle: '导出备份文件' }),
-          }),
+        // 旧加密归档（JLPK）的交付出口：主界面不再走导出，保留给折叠区与测试
+        deliver: shareDeliver(PORTABLE_MIME_TYPE, '导出聊天记录'),
       },
     }
   }, [runtime.container])
 
-  const wired = ports.wiring.wired
+  /** 普通 ZIP 导出的端口：只依赖 history 用例 + ZIP 打包 + 系统分享，不依赖加密引擎 */
+  const plainPorts: PlainExportPorts | null = useMemo(
+    () =>
+      ports.history === null
+        ? null
+        : {
+            history: ports.history,
+            pack: zipArchive,
+            now: () => Date.now(),
+            deliver: shareDeliver(PLAIN_ARCHIVE_MIME, '导出聊天记录'),
+          },
+    [ports.history],
+  )
+
+  const wired = plainPorts !== null
   const importWired = ports.history !== null
+
+  /** 一条提示 → 挂在最近动作的那一行下面 */
+  const showNotice = useCallback((tone: 'ok' | 'error', text: string, viewChats = false) => {
+    setNotice({ tone, text, hint: null, origin: originRef.current, viewChats })
+  }, [])
 
   const resetFlow = useCallback(() => {
     setPrompt(null)
@@ -335,14 +374,10 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
       const rawText = rawReasonOf(raw)
       console.warn(`[protection] ${context} 失败 code=${code}：${rawText}`)
       setRawError(`${code}${rawText === '' ? '' : ` | ${rawText}`}`)
-      setNotice({
-        tone: 'error',
-        text: joinUserMessage(toUserMessage({ code, reason: classifyAs ?? briefReasonOf(raw) }, context)),
-        hint: null,
-      })
+      showNotice('error', joinUserMessage(toUserMessage({ code, reason: classifyAs ?? briefReasonOf(raw) }, context)))
       setReceipt(null)
     },
-    [],
+    [showNotice],
   )
 
   const reportPortableFailure = useCallback(
@@ -358,18 +393,45 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
     [reportFailure],
   )
 
+  /**
+   * 导出所有聊天记录：**不设密码**，点一下直接打成普通 ZIP 并拉起系统分享。
+   * 失败走 `toUserMessage`（`empty-export` / `share-unavailable` / 兜底句）；原始原因只进诊断区。
+   */
   const onExport = useCallback(() => {
+    originRef.current = 'export'
     setNotice(null)
     setReceipt(null)
     setRawError(null)
-    if (!wired || ports.value === null) {
-      reportFailure('crypto-unavailable', 'export', ports.wiring.missing.join('；'))
+    if (plainPorts === null) {
+      reportFailure('export-failed', 'export', ports.wiring.missing.join('；'))
+      return
+    }
+    if (busyText !== null) {
       return
     }
     setPending(null)
     setPicked(null)
-    setPrompt({ purpose: 'export', value: '', fileName: null, error: null })
-  }, [wired, ports, reportFailure])
+    setPrompt(null)
+    setBusyText(COPY.busyExporting)
+    void exportPlainArchive(plainPorts)
+      .then((result) => {
+        if (!result.ok) {
+          reportFailure(result.code, 'export', result.raw, result.code)
+          return
+        }
+        setRawError(null)
+        setReceipt(
+          `已交给系统分享面板：${result.fileName}（${String(result.bytes)} 字节；${String(result.sessions)} 个会话 / ${String(result.attachments)} 个附件；普通 ZIP，未加密）`,
+        )
+        showNotice('ok', COPY.exportDone)
+      })
+      .catch((error: unknown) => {
+        reportFailure('export-failed', 'export', error)
+      })
+      .finally(() => {
+        setBusyText(null)
+      })
+  }, [plainPorts, ports, busyText, reportFailure, showNotice])
 
   /** 拿到字节之后的统一处理：按文件头识别，再分别走鲸落备份文件 / DeepSeek ZIP 两条链路。 */
   const importBytes = useCallback(
@@ -417,6 +479,7 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
   )
 
   const onImport = useCallback(() => {
+    originRef.current = 'import'
     setNotice(null)
     setReceipt(null)
     setRawError(null)
@@ -451,15 +514,16 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
       } catch (error) {
         console.warn(`[protection] 读取文件失败：${rawReasonOf(error)}`)
         setRawError(`read-file | ${rawReasonOf(error)}`)
-        setNotice({ tone: 'error', text: COPY.readFileFailed, hint: null })
+        showNotice('error', COPY.readFileFailed)
       } finally {
         setBusyText(null)
       }
     })()
-  }, [importWired, ports, options.readOnly, importBytes, reportFailure])
+  }, [importWired, ports, options.readOnly, importBytes, reportFailure, showNotice])
 
   const onImportFromLink = useCallback(
     (url: string) => {
+      originRef.current = 'link'
       setNotice(null)
       setRawError(null)
       if (!importWired || busyText !== null) {
@@ -469,18 +533,20 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
         reportFailure('read-only', 'import', '只读安全模式下不能导入')
         return
       }
-      const trimmed = url.trim()
-      if (!/^https?:\/\//i.test(trimmed)) {
-        setNotice({ tone: 'error', text: COPY.linkInvalid, hint: null })
+      // 只收 https://：Android 默认禁止明文 http，放行只会得到一句含糊的「下载没有成功」
+      const checked = checkImportLink(url)
+      if (!checked.ok) {
+        showNotice('error', COPY.linkInvalid)
         return
       }
+      const trimmed = checked.url
       setBusyText(COPY.busyDownloading)
       void (async () => {
         try {
           const response = await fetch(trimmed)
           if (!response.ok) {
             setRawError(`download | HTTP ${String(response.status)}`)
-            setNotice({ tone: 'error', text: COPY.linkDownloadFailed, hint: null })
+            showNotice('error', COPY.linkDownloadFailed)
             return
           }
           const bytes = new Uint8Array(await response.arrayBuffer())
@@ -489,13 +555,13 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
         } catch (error) {
           console.warn(`[protection] 下载失败：${rawReasonOf(error)}`)
           setRawError(`download | ${rawReasonOf(error)}`)
-          setNotice({ tone: 'error', text: COPY.linkDownloadFailed, hint: null })
+          showNotice('error', COPY.linkDownloadFailed)
         } finally {
           setBusyText(null)
         }
       })()
     },
-    [importWired, busyText, options.readOnly, importBytes, reportFailure],
+    [importWired, busyText, options.readOnly, importBytes, reportFailure, showNotice],
   )
 
   const onChangePassphrase = useCallback((text: string) => {
@@ -510,32 +576,6 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
     const passphrase = prompt.value
     setNotice(null)
     setReceipt(null)
-
-    if (prompt.purpose === 'export') {
-      if (passphrase.length < EXPORT_PASSPHRASE_MIN_LENGTH) {
-        setPrompt({ ...prompt, error: COPY.exportPassphraseTooShort })
-        return
-      }
-      setBusyText(COPY.busyExporting)
-      void exportPortableArchive({ ports: active, passphrase })
-        .then((result) => {
-          if (!result.ok) {
-            reportPortableFailure(result.failure, 'export')
-            return
-          }
-          setRawError(null)
-          setReceipt(formatExportReceipt(result.receipt))
-          setNotice({ tone: 'ok', text: COPY.exportDone, hint: null })
-        })
-        .catch((error: unknown) => {
-          reportFailure('export-failed', 'export', error)
-        })
-        .finally(() => {
-          setBusyText(null)
-          resetFlow()
-        })
-      return
-    }
 
     if (passphrase.trim() === '') {
       setPrompt({ ...prompt, error: COPY.importPassphraseRequired })
@@ -556,7 +596,7 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
       .then((result) => {
         if (!result.ok) {
           if (result.failure.code === 'passphrase-or-tamper') {
-            // 口令错：留在口令框里重试（不丢掉已选的文件），原始原因进诊断区
+            // 密码错：留在密码框里重试（不丢掉已选的文件），原始原因进诊断区
             setRawError(`${result.failure.code} | ${result.failure.title}`)
             setPrompt({ ...prompt, error: IMPORT_MESSAGES.wrongPassphrase })
             return
@@ -587,7 +627,7 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
 
     const done = (added: number, merged: number): void => {
       setRawError(null)
-      setNotice({ tone: 'ok', text: COPY.importDone(added, merged), hint: null })
+      showNotice('ok', COPY.importDone(added, merged), true)
       setReceipt(null)
       options.onImported()
     }
@@ -642,7 +682,7 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
         setBusyText(null)
         resetFlow()
       })
-  }, [pending, busyText, ports, options, reportFailure, reportPortableFailure, resetFlow])
+  }, [pending, busyText, ports, options, reportFailure, reportPortableFailure, resetFlow, showNotice])
 
   const onCancel = useCallback(() => {
     resetFlow()
@@ -667,6 +707,7 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
       importWired,
       missing: ports.wiring.missing,
       busyText,
+      origin: originRef.current,
       prompt,
       confirm,
       notice,
