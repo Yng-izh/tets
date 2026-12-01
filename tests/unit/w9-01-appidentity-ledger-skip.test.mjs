@@ -11,10 +11,13 @@
 //   ① 机制层（临时目录）：同一份内容、同一个文件名，只改**目录名**——
 //      `02-交付台账/` 下不许命中，`02-交付台账-复刻/` 下必须命中。
 //      这一层是真正的负向对照：证明「扫不到台账」是 skip 生效，而不是扫描器恒假 / 目录没扫到。
-//   ② 真实仓库层：`scanIdentityLiterals(REPO_ROOT)` 不返回任何台账区命中，且台账区确实有可扫的
-//      文本文件（否则那条断言是空跑）。
+//   ② 真实仓库层：台账本体在仓外、本机不一定有，所以在真仓根**临时**造一份
+//      `02-交付台账/__probe__.md`（含应用包名），断言 `scanIdentityLiterals(REPO_ROOT)` 不返回它、
+//      `.gitignore` 挡住它；`try/finally` 删掉探针（目录是本次新建的连目录一起删），结束后
+//      `git status --porcelain` 不得有残留。
 import assert from 'node:assert/strict'
-import fs, { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -33,17 +36,6 @@ const makeFixtureRoot = (identitySource) => {
   return root
 }
 
-
-/** 台账区在**仓库根**（worktree 之外）。向上找含 refactor-deliverables/acceptance-report.md 的那层。 */
-const ledgerRoot = (() => {
-  let dir = REPO_ROOT
-  for (let i = 0; i < 6; i += 1) {
-    const cand = path.join(dir, '02-交付台账', 'refactor-deliverables')
-    if (fs.existsSync(path.join(cand, 'acceptance-report.md'))) return path.join(dir, '02-交付台账')
-    dir = path.dirname(dir)
-  }
-  throw new Error('找不到台账区 02-交付台账/refactor-deliverables/acceptance-report.md')
-})()
 
 test('身份扫描跳过 02-交付台账/：同内容换目录名，台账里漏不掉、对照目录照样被抓', () => {
   // 身份配置用真仓库那一份：既保证字段齐全，也让「要扫的字面量」与生产完全同源。
@@ -86,26 +78,40 @@ test('身份扫描跳过 02-交付台账/：同内容换目录名，台账里漏
   }
 })
 
-test('真实仓库：台账区没有一条身份命中，且该区域确实有可扫文本文件（不是空跑）', () => {
-  // 空跑防护：台账目录必须真的存在、目录里确实有文本扩展名的文件 ——
-  // 否则「扫描结果里没有台账文件」只说明那里没东西，跟 skip 无关。
-  const ledgerAbs = ledgerRoot
-  assert.ok(statSync(ledgerAbs).isDirectory(), `台账目录不存在：${ledgerAbs}（改路径了就要同步 SKIP_DIR_NAMES）`)
-  const textFiles = []
-  const walk = (dir) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name)
-      if (entry.isDirectory()) walk(full)
-      else if (/\.(?:md|json|ts|js|mjs|txt|yml|yaml)$/u.test(entry.name)) textFiles.push(full)
-    }
-  }
-  walk(ledgerAbs)
-  assert.ok(textFiles.length > 0, `台账目录下没有可扫的文本文件，这条断言会变成空跑：${ledgerAbs}`)
+const git = (args) => {
+  const result = spawnSync('git', ['-c', 'core.quotepath=false', ...args], { cwd: REPO_ROOT, encoding: 'utf8' })
+  return { status: result.status, stdout: String(result.stdout ?? ''), stderr: String(result.stderr ?? '') }
+}
 
-  const offenders = scanIdentityLiterals(REPO_ROOT).filter((hit) => hit.file.startsWith(`${LEDGER_DIR_NAME}/`))
-  assert.deepEqual(
-    offenders.map((hit) => `${hit.file}:${hit.line}`),
-    [],
-    `台账区又进了身份扫描结果（SKIP_DIR_NAMES 里的 ${LEDGER_DIR_NAME} 被谁删掉了？）`
-  )
+test('真实仓库：临时放进 02-交付台账/ 的含包名探针不进扫描结果、被 .gitignore 挡住、结束后无残留', () => {
+  const { applicationId } = loadAppIdentity(REPO_ROOT)
+  const ledgerAbs = path.join(REPO_ROOT, LEDGER_DIR_NAME)
+  const probeRel = `${LEDGER_DIR_NAME}/__probe__.md`
+  const probeAbs = path.join(REPO_ROOT, probeRel)
+  assert.ok(!existsSync(probeAbs), `探针文件已存在（上次没清干净？）：${probeAbs}`)
+
+  const createdDir = !existsSync(ledgerAbs)
+  try {
+    mkdirSync(ledgerAbs, { recursive: true })
+    writeFileSync(probeAbs, `# W9-01 探针\n\n本行含应用包名 ${applicationId}，扫描器不该看到它。\n`, 'utf8')
+
+    const hits = scanIdentityLiterals(REPO_ROOT)
+    assert.deepEqual(
+      hits.filter((hit) => hit.file === probeRel || hit.file.startsWith(`${LEDGER_DIR_NAME}/`)).map((hit) => `${hit.file}:${hit.line}`),
+      [],
+      `台账区又进了身份扫描结果（SKIP_DIR_NAMES 里的 ${LEDGER_DIR_NAME} 被谁删掉了？）`
+    )
+
+    const ignored = git(['check-ignore', '-q', probeRel])
+    assert.equal(ignored.status, 0, `.gitignore 没挡住 ${probeRel}（台账会在下一次 git add -A 时进索引）：${ignored.stderr}`)
+  } finally {
+    rmSync(probeAbs, { force: true })
+    if (createdDir) rmSync(ledgerAbs, { recursive: true, force: true })
+  }
+
+  assert.ok(!existsSync(probeAbs), `探针没删掉：${probeAbs}`)
+  if (createdDir) assert.ok(!existsSync(ledgerAbs), `本次新建的台账目录没删掉：${ledgerAbs}`)
+  const status = git(['status', '--porcelain', '--ignored', '--', LEDGER_DIR_NAME])
+  assert.equal(status.status, 0, `git status 跑不起来：${status.stderr}`)
+  assert.equal(status.stdout.includes('__probe__'), false, `git status 里还有探针残留：\n${status.stdout}`)
 })

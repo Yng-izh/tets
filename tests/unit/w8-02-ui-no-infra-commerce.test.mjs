@@ -57,12 +57,13 @@ const uiHitsOf = (violations, file) =>
  * 目录复制：这里不用 `fs.cpSync` —— 本机 Node 在 Windows 上对它整棵 `src/` 会直接把进程打死
  * （exit 0xC0000409，连 TAP 头都来不及输出），所以用一个显式的 readdir 递归，行为可预期。
  */
-const copyTree = (from, to) => {
+const copyTree = (from, to, { skip = [] } = {}) => {
   fs.mkdirSync(to, { recursive: true })
   for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+    if (skip.includes(entry.name)) continue
     const src = path.join(from, entry.name)
     const dst = path.join(to, entry.name)
-    if (entry.isDirectory()) copyTree(src, dst)
+    if (entry.isDirectory()) copyTree(src, dst, { skip })
     else if (entry.isFile()) fs.copyFileSync(src, dst)
   }
 }
@@ -132,8 +133,11 @@ test('负控：注回违规 import（含 @capacitor/browser 直连）必须报 A
   // 整棵 src 复制一份：相对 import 全部能解析，扫出来的是真实依赖图（不是玩具样例）。
   // `shared/` 也要带上：src 里有 `../../shared/build-types.mjs` 这类逃出 src 的相对 import，
   // 缺了它扫描器会按「解析不到 = 工具故障」报错（那是另一回事，会盖住本用例要看的红）。
+  // `packages/` 同理（Phase 2 起，a905d62）：src 下的门面是 `export * from '../../../packages/core/src/…'`，
+  // 真源在包里。只带源码，不带包内 node_modules（扫描器只认相对 import，外部包不落盘解析）。
   copyTree(path.join(ROOT, 'src'), path.join(dir, 'src'))
   copyTree(path.join(ROOT, 'shared'), path.join(dir, 'shared'))
+  copyTree(path.join(ROOT, 'packages'), path.join(dir, 'packages'), { skip: ['node_modules'] })
   const file = 'src/components/settings/OursServicesDialog.tsx'
   const target = path.join(dir, file)
   const original = fs.readFileSync(target, 'utf8')

@@ -120,7 +120,7 @@
 | 类别 | 文件数 | 代表错误 | 归因 |
 |---|---|---|---|
 | 测试夹具已被删 | 13 | `Cannot find module tests/adversarial/lib/zip.mjs`（domain05-* 五个、p3g-* 两个、p3h-* 三个、w4a-archive-lossless、w7-evolution-e01-e12、import-hardening） | **存量红**：`zip.mjs` 早在 `fdf703f`（Phase 1 提交 `21afd42` 的父提交）被「剔除过程产物与死代码」删除，工作树中已不存在，与 Phase 1 无关 |
-| 源文件已被删 | 1 | `memory-embedding-api`：`Cannot find module src/services/api/embedding.ts` | **存量红**：`embedding.ts` 同样在 `fdf703f` 被删除 |
+| 源文件已被删 | 1 | `memory-embedding-api`：`Cannot find module …/services/api/embedding.ts`（原 api 层 `embedding.ts`） | **存量红**：`embedding.ts` 已在 `823a141`（v3 UI 改造）中移除，仓库内没有替代实现 |
 | 仓库外目录缺失 | 2 | `w9-08-deliverables`、`w9-01-appidentity-ledger-skip`：`找不到台账区 02-交付台账/…` | **存量红**；其中 `w9-08` 即任务书已声明的既有红，`w9-01` 同源（依赖仓库外的台账目录） |
 | 构建期宏未注入 | 4 | `__API_ORIGIN__ is not defined`（w14-01-assembly、w15-02-full-assembly、w16-auto-title、w16-builtin-model-and-announcements） | **环境 / 配置**：`__API_ORIGIN__` 仅在 `rspack.config.ts:209` 作为 define 注入，单测 harness 未注入该全局变量 |
 | 依赖互操作 | 3 | `@capacitor/core does not provide an export named 'registerPlugin'`（contract-c7-download-terminal、w9-05-platform-shell-wiring）；`ReactCurrentDispatcher` 读取 undefined（payment-trail-card-lookup） | **环境 / 依赖**：与 contracts 门面无关。单独以 ESM 导入 `@capacitor/core@8.6.2` 可正常取到 `registerPlugin`，属测试内模块解析 / CJS 互操作差异 |
@@ -130,7 +130,7 @@
 
 **与 Phase 1 的相关性结论**：**0 个失败可归因于本次 Phase 1 改动**。支撑证据：(a) 类型检查 0 错、三个门禁全绿、构建全绿，说明门面 `export *` 未造成类型或导出断裂；(b) 缺失的 `zip.mjs` / `embedding.ts` 均在 Phase 1 之前的 `fdf703f` 已被删除；(c) 失败文件集合两次运行完全一致，且 `DataError` 一类单独运行即绿。
 
-**遗留待办（非本次 Phase 1 阻塞）**：若要清掉存量红，需补回 `tests/adversarial/lib/zip.mjs` 与 `src/services/api/embedding.ts`、把 `02-交付台账/` 放回仓库外约定位置、给单测 harness 注入 `__API_ORIGIN__`，并修掉 `DataError` 的批量串扰。
+**遗留待办（非本次 Phase 1 阻塞）**：若要清掉存量红，需补回 `tests/adversarial/lib/zip.mjs` 与原 api 层的 `embedding.ts`（已在 `823a141` 中移除）、把 `02-交付台账/` 放回仓库外约定位置、给单测 harness 注入 `__API_ORIGIN__`，并修掉 `DataError` 的批量串扰。
 
 ### 文案与预期不符之处（不影响判定，供后续对齐）
 
@@ -180,7 +180,7 @@ $ pnpm run type
 exit code = 0
 --- 输出尾部（最后 15 行）---
 
-> deepseek-app@1.4.0-beta.10 type /home/pkpm/jingluo-core
+> deepseek-app@1.4.0-beta.10 type <repo>
 > tsc -p tsconfig.json
 
 ```
@@ -238,7 +238,7 @@ $ pnpm build
 exit code = 0
 --- 输出尾部（最后 15 行）---
 
-> deepseek-app@1.4.0-beta.10 build /home/pkpm/jingluo-core
+> deepseek-app@1.4.0-beta.10 build <repo>
 > node scripts/build.mjs
 
 [build] variant=standard NODE_ENV=production
@@ -277,7 +277,7 @@ $ pnpm run check:bundle-target
 exit code = 0
 --- 输出尾部（最后 15 行）---
 
-> deepseek-app@1.4.0-beta.10 check:bundle-target /home/pkpm/jingluo-core
+> deepseek-app@1.4.0-beta.10 check:bundle-target <repo>
 > node scripts/check-bundle-target.mjs
 
 产物门禁 E-1/E-2：dist/

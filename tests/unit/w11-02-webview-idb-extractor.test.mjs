@@ -22,7 +22,9 @@ const bridge = await loadTsModule('src/infrastructure/storage/bridgeMigration/in
 
 // ───────────────────────── db.ts 是唯一事实来源（现场读源码） ─────────────────────────
 
-const dbSource = await readFile(path.join(ROOT, 'src/services/chat/db.ts'), 'utf8')
+// 建库语句已随 9d2b350 从 src/services/chat/db.ts 下沉到 IDB 仓储（db.ts 现在只是门面）
+const DB_SOURCE_FILE = 'packages/infrastructure/src/storage/idb/idbSessionRepository.ts'
+const dbSource = await readFile(path.join(ROOT, DB_SOURCE_FILE), 'utf8')
 
 /** `db.ts` 建库语句里的全部 object store：建库循环的数组 + 单独 `createObjectStore('x', …)` 的字面量。 */
 const storesDeclaredInDb = () => {
@@ -41,8 +43,14 @@ const storesDeclaredInDb = () => {
 
 /** `openDB<ChatDB>('chat-demo', DB_VERSION, …)` 的字面量库名。 */
 const dbNameDeclared = () => {
-  const match = /openDB(?:<[^>]*>)?\(\s*'([^']+)'\s*,\s*DB_VERSION\b/.exec(dbSource)
+  // 库名可能是字面量（旧写法），也可能是本文件里的常量（现在是 CHAT_DB_NAME）：常量就解析回它的字面量。
+  const match = /openDB(?:<[^>]*>)?\(\s*(?:'([^']+)'|([A-Z_][A-Z0-9_]*))\s*,\s*DB_VERSION\b/.exec(dbSource)
   assert.ok(match, 'db.ts 里找不到 openDB(…) 的库名字面量')
+  if (match[1] === undefined) {
+    const constant = new RegExp(`const ${match[2]} = '([^']+)'`).exec(dbSource)
+    assert.ok(constant, `openDB 用了常量 ${match[2]}，但建库源里找不到它的字面量定义`)
+    return constant[1]
+  }
   return match[1]
 }
 
@@ -222,8 +230,12 @@ test('合法导出：解析成功，且字段与 exportLegacySnapshot 的输入�
   // 1) 提取器交出的字段（= 页面上报的那一份）
   assert.equal(exported.dbName, dbNameDeclared())
   assert.equal(exported.version, dbVersionDeclared())
-  assert.deepEqual([...exported.storeNames].sort(), storesDeclaredInDb(), 'store 清单必须与 db.ts 的建库语句一致')
-  assert.deepEqual([...exported.stores.map((store) => store.name)].sort(), storesDeclaredInDb())
+  // 这份 fixture 是一台 v12 设备：只有 v12 就有的 6 张强制层 store（W13-01 A 的两层口径）。
+  // 所以它报的清单必须**恰好**等于强制层，且强制层的每一张都必须出现在建库语句里（不许写死第二份）。
+  const requiredDeclared = storesDeclaredInDb().filter((name) => bridge.LEGACY_IDB_REQUIRED_STORES.includes(name))
+  assert.deepEqual(requiredDeclared, [...bridge.LEGACY_IDB_REQUIRED_STORES].sort(), '强制层的每一张 store 都必须在建库语句里')
+  assert.deepEqual([...exported.storeNames].sort(), requiredDeclared, 'v12 设备报的 store 清单必须恰好是强制层')
+  assert.deepEqual([...exported.stores.map((store) => store.name)].sort(), requiredDeclared)
   assert.deepEqual(
     exported.stores.map((store) => [store.name, store.keyPath, store.rows.length]),
     [
@@ -264,7 +276,7 @@ test('合法导出：解析成功，且字段与 exportLegacySnapshot 的输入�
   assert.deepEqual(Object.keys(source).sort(), ['close', 'readAll', 'readOriginal', 'storeNames', 'version'])
   assert.deepEqual(Object.keys(settings).sort(), ['readAll'])
   assert.equal(await source.version(), dbVersionDeclared())
-  assert.deepEqual([...(await source.storeNames())].sort(), storesDeclaredInDb())
+  assert.deepEqual([...(await source.storeNames())].sort(), requiredDeclared)
   assert.deepEqual(await source.readAll('sessions'), sessionRows(), '会话行必须原样（不增不减不改）')
   assert.equal(await source.readOriginal('file-2'), undefined, '没有原件的附件读出来是 undefined（由导出器判 absent）')
   const originalBytes = await source.readOriginal('file-1')

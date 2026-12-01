@@ -53,7 +53,8 @@ const readNumberConst = (relative, name) => {
   return value
 }
 
-const ZIP_READER = 'src/services/chat/history/zipReader.ts'
+// 真源随 9d2b350（Phase 4）迁到 infrastructure 包；src/services/chat/history/zipReader.ts 只剩 `export *` 门面。
+const ZIP_READER = 'packages/infrastructure/src/archive/zipReader.ts'
 const MAX_INFLATE_TOTAL_BYTES = readNumberConst(ZIP_READER, 'MAX_INFLATE_TOTAL_BYTES')
 const MAX_INFLATE_RATIO = readNumberConst(ZIP_READER, 'MAX_INFLATE_RATIO')
 const requiredBytesPerSec = LIMITS.importMaxBytes / (LIMITS.importMaxTotalMs / 1000)

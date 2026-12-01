@@ -7,7 +7,6 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { createNodePort } from '../helpers/p3g-node-port.mjs'
 
-const enc = await import('../../src/services/chat/history/encryptedArchive.ts')
 const { installBuildDefines, installHooks, stubOf } = await import('../fixtures/domain05/hooks.mjs')
 const { png } = await import('../fixtures/domain05/archive.mjs')
 const fakeDB = `data:text/javascript,${encodeURIComponent(`
@@ -28,6 +27,9 @@ installHooks((specifier, parent) => {
   return null
 })
 await installBuildDefines()
+// 加密信封已下沉到 `@jingluo/infrastructure/archive`（Phase 4，9d2b350）；门面里是 `.js` 相对 import，
+// 必须在上面的 installHooks（内含 .js→.ts 解析）装好之后再动态 import。
+const enc = await import('../../src/services/chat/history/encryptedArchive.ts')
 const { exportArchive } = await import('../../src/services/chat/history/exportArchive.ts')
 const { importArchive } = await import('../../src/services/chat/history/importArchive.ts')
 const { listArchivePaths } = await import('../../src/services/chat/history/zipReader.ts')
@@ -101,7 +103,9 @@ test('加密文件不会被 importArchive 当成 zip（走现有「无法识别�
 })
 
 test('端口边界：加密核心文件不直接触碰 crypto / 时钟 / Math.random / window / node: / 运行时 import', () => {
-  const dir = new URL('../../src/services/chat/history/', import.meta.url)
+  // 真源已在 9d2b350 迁到 packages/infrastructure/src/archive/（src/services/chat/history/ 下只剩 `export *` 门面），
+  // 端口边界钉真源：门面本身只有一行 re-export，读它等于什么都没测。
+  const dir = new URL('../../packages/infrastructure/src/archive/', import.meta.url)
   const core = readFileSync(new URL('encryptedArchive.ts', dir), 'utf8')
   const stripped = core.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '')
   for (const re of [/\bcrypto\b/, /\bDate\b/, /Math\.random/, /\bwindow\b/, /\bsetTimeout\b/, /\bnode:/, /^import(?!\s+type)/m]) {

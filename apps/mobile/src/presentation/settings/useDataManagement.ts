@@ -108,9 +108,10 @@ export const useDataManagement = (): DataManagementApi => {
       try {
         const entries = await unzipArchive(bytes)
         const outcome = await runArchiveImport(ports, entries, mode)
+        // 计数一律取自计划的 action（新增 = insert，合并 = merge，覆盖 = replace），不拿「包里有几个会话」冒充「新增了几个」。
         setStatus({
           tone: 'ok',
-          text: `导入完成：${outcome.sessions} 个会话、${outcome.attachments} 个附件原件；跳过 ${outcome.skipped} 个已存在会话。`,
+          text: `导入完成：新增 ${outcome.added} 个会话、合并 ${outcome.merged} 个、覆盖 ${outcome.replaced} 个、跳过 ${outcome.skipped} 个已存在会话；${outcome.attachments} 个附件原件。`,
         })
         setSessionCount(null)
       } catch (error) {

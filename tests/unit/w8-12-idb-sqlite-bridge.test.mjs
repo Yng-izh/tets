@@ -215,7 +215,7 @@ const legacyFixture = ({ withBranchSession = false } = {}) => ({
             title: '从第一章分出来的分支',
             createdAt: 400,
             updatedAt: 420,
-            branchOf: 'sess-a',
+            branchOf: { sessionId: 'sess-a', messageId: 'a3' },
             messages: [{ id: 'c1', role: 'user', content: '另起一支', createdAt: 410 }],
           },
         ]
@@ -399,7 +399,7 @@ test('v15 旧库：meta 只登记不搬运，会话 branchOf 原样保留', asyn
     const result = await bridge.runBridgeMigration(deps)
     assert.equal(result.action, 'migrated')
     assert.equal(result.reconcile.ok, true)
-    assert.equal(staging.getRow('sessions', 'sess-c').branchOf, 'sess-a', 'branchOf 必须原样过去')
+    assert.deepEqual(staging.getRow('sessions', 'sess-c').branchOf, { sessionId: 'sess-a', messageId: 'a3' }, 'branchOf 必须原样过去')
     assert.equal(await staging.readMeta(bridge.STAGING_META_KEYS.migratedFrom), '15')
     assert.equal(staging.tables().includes('meta'), false, '旧 meta 不得变成 staging 的表')
     assert.equal(await staging.readMeta(bridge.STAGING_META_KEYS.committedAt) !== undefined, true)
@@ -629,6 +629,14 @@ test('对账：改动 settings / 树形 / 原件字节 / 记录数中的任意�
     assert.equal(checkById(report).get('session-branch').ok, false)
     await staging.transaction(async (tx) => { await tx.putRows('sessions', [sessionC]) })
 
+    // 4b) 真实对象形状里只改分叉点 messageId（sessionId 不变）→ session-branch 也必须红。
+    //     旧实现只认字符串 branchOf，对象形状两侧都折成 null，这类改写会被静默放过。
+    staging.patchRow('sessions', 'sess-c', { branchOf: { sessionId: 'sess-a', messageId: 'a2' } })
+    report = await bridge.reconcileStaged(deps, snapshot)
+    assert.equal(checkById(report).get('session-branch').ok, false, '分叉点被改写必须被对账发现')
+    await staging.transaction(async (tx) => { await tx.putRows('sessions', [sessionC]) })
+    assert.equal((await bridge.reconcileStaged(deps, snapshot)).ok, true, '补回去必须重新变绿')
+
     // 5) 少一条记录 → record-counts 与 record-ids 同时红
     staging.removeRow('sessions', 'sess-b')
     report = await bridge.reconcileStaged(deps, snapshot)
@@ -640,6 +648,23 @@ test('对账：改动 settings / 树形 / 原件字节 / 记录数中的任意�
     report = await bridge.reconcileStaged(deps, snapshot)
     assert.equal(checkById(report).get('source-fingerprint').ok, false)
     assert.equal(report.ok, false, '任何一项不一致即整体失败')
+  } finally {
+    await source.close()
+  }
+})
+
+// ───────────────────────── 负向对照：非对象形状的 branchOf 失败关闭 ─────────────────────────
+
+test('branchOf 不是对象（字符串旧形状）：branch-projection 失败关闭并点名会话，不提交', async () => {
+  const data = legacyFixture({ withBranchSession: true })
+  data.sessions = data.sessions.map((session) => (session.id === 'sess-c' ? { ...session, branchOf: 'sess-a' } : session))
+  const { deps, source } = await arena({ version: 15, data })
+  try {
+    await assert.rejects(bridge.runBridgeMigration(deps), (error) => {
+      assert.match(String(error.message), /branch-projection/)
+      assert.match(String(error.message), /sess-c（sessions：branchOf 不是对象（string））/)
+      return true
+    })
   } finally {
     await source.close()
   }

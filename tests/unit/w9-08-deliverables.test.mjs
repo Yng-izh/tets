@@ -13,8 +13,10 @@
 //   [6] 三件套表头（生成时间 / 数据来源 / 证据等级）齐全 —— 与 `verify-refactor.mjs --only deliverables` 同一口径
 //   [7] 负向对照：①磁盘级临时移走一份必交文件，缺失检查必须红；②注入「含已批准」的 ADR 文本与
 //       「步骤没有命令块」的 runbook 文本，判定函数必须红；还原/换回必须绿
+import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
+import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -65,11 +67,8 @@ const locateDeliverablesDir = () => {
   return existing.find(looksLikeLedger) ?? existing[0] ?? null
 }
 
-const DIR = locateDeliverablesDir()
-if (!DIR) {
-  console.error('✗ 找不到 `02-交付台账/refactor-deliverables`：台账按设计不入 git，必须存在于磁盘')
-  process.exit(1)
-}
+// 台账在用例开头才定位（不在模块顶层退出），找不到就 assert.fail 一条环境说明：依然是红，但红得明白。
+let DIR = null
 const readFile = (rel) => fs.readFileSync(path.join(DIR, rel), 'utf8')
 const resolveFile = (rel) => path.join(DIR, rel)
 
@@ -170,135 +169,153 @@ const TRIPLE = [
 const tripleProblems = (text) =>
   TRIPLE.filter(([pattern]) => !new RegExp(pattern).test(text)).map(([, name]) => `缺「${name}」标注`)
 
-// ───────────────────────────────────────────────────────── [1] 目录与清单
-console.log('\n[1] 台账目录与 18 §12.1 清单')
-truthy(fs.existsSync(DIR), `台账目录存在：${DIR}`)
-eq(missingIn(DIR), [], '§12.1 清单 + adr/ADR-001…ADR-011 全部存在（缺一项即红）')
-
-// ───────────────────────────────────────────────────────── [2] 本 WP 交付的 9 份 ADR
-console.log('\n[2] 本 WP 补建的 9 份 ADR（001–007、009、010）')
-const OWN_ADRS = [
-  'adr/ADR-001.md',
-  'adr/ADR-002.md',
-  'adr/ADR-003.md',
-  'adr/ADR-004.md',
-  'adr/ADR-005.md',
-  'adr/ADR-006.md',
-  'adr/ADR-007.md',
-  'adr/ADR-009.md',
-  'adr/ADR-010.md',
-]
-for (const rel of OWN_ADRS) {
-  const text = readFile(rel)
-  truthy(/^# ADR-\d{3}：/m.test(text), `${rel}：有一级标题「# ADR-00N：…」`)
-  truthy(/^## \d+\. /m.test(text), `${rel}：有正文分节（不是空壳）`)
-  truthy(text.split('\n').length >= 40, `${rel}：正文 ≥ 40 行（有决策/支撑点/缺口，不是占位）`)
-  eq(tripleProblems(text), [], `${rel}：三件套表头齐全（生成时间 / 数据来源 / 证据等级）`)
-  truthy(
-    /\*\*状态\*\*：/.test(text) && /(已批准|未批准|起草|待负责人确认)/.test(text),
-    `${rel}：写明了真实批准状态（不冒充）`,
-  )
-}
-
-console.log('\n[3] ADR-001（Capacitor → Expo + RN）必须是「起草未批准」')
-{
-  const adr1 = readFile('adr/ADR-001.md')
-  eq(adrDraftProblems(adr1), [], 'ADR-001：含「未批准」、无「已批准」、前置条件两项齐备')
-  truthy(/Expo/.test(adr1) && /Capacitor/.test(adr1), 'ADR-001：明确是 Capacitor → Expo + RN 的迁移决策')
-  truthy(!/^\s*-\s*\*\*状态\*\*：\s*已决/m.test(adr1), 'ADR-001：状态行不是「已决」')
-}
-
-// ───────────────────────────────────────────────────────── [3] 两份 runbook
-console.log('\n[4] 两份 runbook：每个步骤都有命令块 + 期望输出 + 失败时怎么办')
-for (const rel of ['recovery-runbook.md', 'rollback-runbook.md']) {
-  const text = readFile(rel)
-  eq(runbookStepProblems(text), [], `${rel}：逐步可执行（命令 / 期望输出 / 失败时怎么办）`)
-  eq(tripleProblems(text), [], `${rel}：三件套表头齐全`)
-  truthy(!/^\s*本文件只是概念/m.test(text), `${rel}：不是概念说明`)
-}
-
-// ───────────────────────────────────────────────────────── [4] 顶层演进矩阵
-console.log('\n[5] 顶层 product-evolution-matrix.md 覆盖七个演进方向')
-{
-  const matrix = readFile('product-evolution-matrix.md')
-  const DIRECTIONS = [
-    ['专业化创作工作台', '创作工作台'],
-    ['模块化记忆', '记忆'],
-    ['人物', '人物/世界观'],
-    ['多时间线', '多时间线/多视角'],
-    ['Fork', '作品 Fork'],
-    ['共创社区', '内容共创社区'],
-    ['多模态', '多模态'],
-  ]
-  for (const [keyword, label] of DIRECTIONS) {
-    const hit = new RegExp(keyword).test(matrix)
-    truthy(hit, `演进方向「${label}」有独立小节（关键字 ${keyword}）`)
-  }
-  for (const keyword of ['当前代码支撑点', '缺口', '前置依赖']) {
-    const count = (matrix.match(new RegExp(keyword, 'g')) ?? []).length
-    truthy(count >= 6, `每条演进方向都写了「${keyword}」（出现 ${count} 次，应 ≥ 6 条方向）`)
-  }
-  eq(tripleProblems(matrix), [], '矩阵：三件套表头齐全')
-  truthy(/PASS = 0/.test(matrix) || /PASS 0/.test(matrix), '矩阵：如实写明 PASS 数量（不得注水）')
-  truthy(!/真机验证通过|真机已验/.test(matrix), '矩阵：没有把真机写成已验（真机证据 = 0）')
-}
-
-// ───────────────────────────────────────────────────────── [5] 负向对照（文本注入）
-console.log('\n[6] 负向对照：注入违规文本，判定函数必须红')
-{
-  const goodAdr = readFile('adr/ADR-001.md')
-  const lyingAdr = goodAdr.replace(/未批准/g, '已批准')
-  truthy(adrDraftProblems(lyingAdr).length > 0, '把 ADR-001 的「未批准」改成「已批准」→ 必须红')
-  truthy(
-    adrDraftProblems(goodAdr.replace(/真机/g, '某机器').replace(/迁移/g, '搬运')).length > 0,
-    '把两个前置条件的字面词抹掉（只留一句空话）→ 必须红',
-  )
-
-  const goodRunbook = readFile('recovery-runbook.md')
-  const noCommand = goodRunbook.replace(/```bash\n[\s\S]*?```/g, '（没有命令）')
-  truthy(runbookStepProblems(noCommand).length > 0, '把 runbook 的命令块全删掉 → 必须红')
-  truthy(
-    runbookStepProblems(goodRunbook.replace(/失败时怎么办/g, '注意事项')).length > 0,
-    '把「失败时怎么办」改名 → 必须红',
-  )
-  truthy(
-    tripleProblems('只有正文，没有表头').length === 3,
-    '三件套全缺 → 必须红（3 项）',
-  )
-}
-
-// ───────────────────────────────────────────────────────── [6] 负向对照（磁盘级）
-console.log('\n[7] 负向对照：临时移走一份必交文件，缺失检查必须红，还原后必须绿')
-{
-  const victim = 'product-evolution-matrix.md'
-  const original = resolveFile(victim)
-  const parked = `${original}.w908-parked`
-  let restored = false
-  const restore = () => {
-    if (restored) return
-    if (fs.existsSync(parked)) fs.renameSync(parked, original)
-    restored = true
-  }
-  // 进程异常退出也不能把台账文件留在被移走的状态
-  process.on('exit', restore)
-  try {
-    fs.renameSync(original, parked)
-    const missing = missingIn(DIR)
-    truthy(
-      missing.includes(victim),
-      '移走 product-evolution-matrix.md 后，缺失检查必须红（缺项里点名该文件）',
+test('W9-08：18 §12.1 必交交付物齐备且没说谎', () => {
+  DIR = locateDeliverablesDir()
+  if (!DIR) {
+    const envDir = process.env.REFACTOR_DELIVERABLES_DIR
+    assert.fail(
+      [
+        '环境缺失：找不到交付台账目录 `02-交付台账/refactor-deliverables`。',
+        '这是「仓外台账，本机不存在」：台账按设计不入 git（fdf703f 已删除仓内 refactor-deliverables/，.gitignore 挡住 02-交付台账/），',
+        '本用例只能在有台账的机器上判定。',
+        envDir
+          ? `已设置 REFACTOR_DELIVERABLES_DIR=${envDir}，但该路径不存在。`
+          : '未设置 REFACTOR_DELIVERABLES_DIR，且从仓库根向上 6 层都没找到 02-交付台账/refactor-deliverables。',
+        '修法：设 REFACTOR_DELIVERABLES_DIR 指向仓外台账的 refactor-deliverables 目录本身',
+        '（即 <台账根>/02-交付台账/refactor-deliverables，使 $REFACTOR_DELIVERABLES_DIR/acceptance-report.md 与 adr/ 存在，',
+        '也就是 <台账根>/02-交付台账/refactor-deliverables/acceptance-report.md）。',
+      ].join('\n')
     )
-  } finally {
-    restore()
   }
-  truthy(!fs.existsSync(parked), '临时文件已还原（不存在残留 .w908-parked）')
-  eq(missingIn(DIR), [], '还原后缺失检查恢复全绿（证明前面的红来自文件不在，而不是断言的假阳性）')
-}
 
-console.log('')
-if (failures.length > 0) {
-  console.error(`✗ ${failures.length} 项失败（共 ${checks.n} 项检查）`)
-  for (const failure of failures) console.error(`  - ${failure}`)
-  process.exit(1)
-}
-console.log(`✓ 全部通过（${checks.n} 项检查）`)
+  // ───────────────────────────────────────────────────────── [1] 目录与清单
+  console.log('\n[1] 台账目录与 18 §12.1 清单')
+  truthy(fs.existsSync(DIR), `台账目录存在：${DIR}`)
+  eq(missingIn(DIR), [], '§12.1 清单 + adr/ADR-001…ADR-011 全部存在（缺一项即红）')
+
+  // ───────────────────────────────────────────────────────── [2] 本 WP 交付的 9 份 ADR
+  console.log('\n[2] 本 WP 补建的 9 份 ADR（001–007、009、010）')
+  const OWN_ADRS = [
+    'adr/ADR-001.md',
+    'adr/ADR-002.md',
+    'adr/ADR-003.md',
+    'adr/ADR-004.md',
+    'adr/ADR-005.md',
+    'adr/ADR-006.md',
+    'adr/ADR-007.md',
+    'adr/ADR-009.md',
+    'adr/ADR-010.md',
+  ]
+  for (const rel of OWN_ADRS) {
+    const text = readFile(rel)
+    truthy(/^# ADR-\d{3}：/m.test(text), `${rel}：有一级标题「# ADR-00N：…」`)
+    truthy(/^## \d+\. /m.test(text), `${rel}：有正文分节（不是空壳）`)
+    truthy(text.split('\n').length >= 40, `${rel}：正文 ≥ 40 行（有决策/支撑点/缺口，不是占位）`)
+    eq(tripleProblems(text), [], `${rel}：三件套表头齐全（生成时间 / 数据来源 / 证据等级）`)
+    truthy(
+      /\*\*状态\*\*：/.test(text) && /(已批准|未批准|起草|待负责人确认)/.test(text),
+      `${rel}：写明了真实批准状态（不冒充）`,
+    )
+  }
+
+  console.log('\n[3] ADR-001（Capacitor → Expo + RN）必须是「起草未批准」')
+  {
+    const adr1 = readFile('adr/ADR-001.md')
+    eq(adrDraftProblems(adr1), [], 'ADR-001：含「未批准」、无「已批准」、前置条件两项齐备')
+    truthy(/Expo/.test(adr1) && /Capacitor/.test(adr1), 'ADR-001：明确是 Capacitor → Expo + RN 的迁移决策')
+    truthy(!/^\s*-\s*\*\*状态\*\*：\s*已决/m.test(adr1), 'ADR-001：状态行不是「已决」')
+  }
+
+  // ───────────────────────────────────────────────────────── [3] 两份 runbook
+  console.log('\n[4] 两份 runbook：每个步骤都有命令块 + 期望输出 + 失败时怎么办')
+  for (const rel of ['recovery-runbook.md', 'rollback-runbook.md']) {
+    const text = readFile(rel)
+    eq(runbookStepProblems(text), [], `${rel}：逐步可执行（命令 / 期望输出 / 失败时怎么办）`)
+    eq(tripleProblems(text), [], `${rel}：三件套表头齐全`)
+    truthy(!/^\s*本文件只是概念/m.test(text), `${rel}：不是概念说明`)
+  }
+
+  // ───────────────────────────────────────────────────────── [4] 顶层演进矩阵
+  console.log('\n[5] 顶层 product-evolution-matrix.md 覆盖七个演进方向')
+  {
+    const matrix = readFile('product-evolution-matrix.md')
+    const DIRECTIONS = [
+      ['专业化创作工作台', '创作工作台'],
+      ['模块化记忆', '记忆'],
+      ['人物', '人物/世界观'],
+      ['多时间线', '多时间线/多视角'],
+      ['Fork', '作品 Fork'],
+      ['共创社区', '内容共创社区'],
+      ['多模态', '多模态'],
+    ]
+    for (const [keyword, label] of DIRECTIONS) {
+      const hit = new RegExp(keyword).test(matrix)
+      truthy(hit, `演进方向「${label}」有独立小节（关键字 ${keyword}）`)
+    }
+    for (const keyword of ['当前代码支撑点', '缺口', '前置依赖']) {
+      const count = (matrix.match(new RegExp(keyword, 'g')) ?? []).length
+      truthy(count >= 6, `每条演进方向都写了「${keyword}」（出现 ${count} 次，应 ≥ 6 条方向）`)
+    }
+    eq(tripleProblems(matrix), [], '矩阵：三件套表头齐全')
+    truthy(/PASS = 0/.test(matrix) || /PASS 0/.test(matrix), '矩阵：如实写明 PASS 数量（不得注水）')
+    truthy(!/真机验证通过|真机已验/.test(matrix), '矩阵：没有把真机写成已验（真机证据 = 0）')
+  }
+
+  // ───────────────────────────────────────────────────────── [5] 负向对照（文本注入）
+  console.log('\n[6] 负向对照：注入违规文本，判定函数必须红')
+  {
+    const goodAdr = readFile('adr/ADR-001.md')
+    const lyingAdr = goodAdr.replace(/未批准/g, '已批准')
+    truthy(adrDraftProblems(lyingAdr).length > 0, '把 ADR-001 的「未批准」改成「已批准」→ 必须红')
+    truthy(
+      adrDraftProblems(goodAdr.replace(/真机/g, '某机器').replace(/迁移/g, '搬运')).length > 0,
+      '把两个前置条件的字面词抹掉（只留一句空话）→ 必须红',
+    )
+
+    const goodRunbook = readFile('recovery-runbook.md')
+    const noCommand = goodRunbook.replace(/```bash\n[\s\S]*?```/g, '（没有命令）')
+    truthy(runbookStepProblems(noCommand).length > 0, '把 runbook 的命令块全删掉 → 必须红')
+    truthy(
+      runbookStepProblems(goodRunbook.replace(/失败时怎么办/g, '注意事项')).length > 0,
+      '把「失败时怎么办」改名 → 必须红',
+    )
+    truthy(
+      tripleProblems('只有正文，没有表头').length === 3,
+      '三件套全缺 → 必须红（3 项）',
+    )
+  }
+
+  // ───────────────────────────────────────────────────────── [6] 负向对照（磁盘级）
+  console.log('\n[7] 负向对照：临时移走一份必交文件，缺失检查必须红，还原后必须绿')
+  {
+    const victim = 'product-evolution-matrix.md'
+    const original = resolveFile(victim)
+    const parked = `${original}.w908-parked`
+    let restored = false
+    const restore = () => {
+      if (restored) return
+      if (fs.existsSync(parked)) fs.renameSync(parked, original)
+      restored = true
+    }
+    // 进程异常退出也不能把台账文件留在被移走的状态
+    process.on('exit', restore)
+    try {
+      fs.renameSync(original, parked)
+      const missing = missingIn(DIR)
+      truthy(
+        missing.includes(victim),
+        '移走 product-evolution-matrix.md 后，缺失检查必须红（缺项里点名该文件）',
+      )
+    } finally {
+      restore()
+    }
+    truthy(!fs.existsSync(parked), '临时文件已还原（不存在残留 .w908-parked）')
+    eq(missingIn(DIR), [], '还原后缺失检查恢复全绿（证明前面的红来自文件不在，而不是断言的假阳性）')
+  }
+
+  console.log('')
+  if (failures.length > 0) {
+    assert.fail(`✗ ${failures.length} 项失败（共 ${checks.n} 项检查）：\n${failures.map((failure) => `  - ${failure}`).join('\n')}`)
+  }
+  console.log(`✓ 全部通过（${checks.n} 项检查）`)
+})

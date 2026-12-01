@@ -28,14 +28,14 @@
 1. **病灶 1：伪 Monorepo —— `apps/mobile` 用相对路径穿透根 `src/`（总计 240+ 处）**
    - `pnpm-workspace.yaml` 只声明了 `apps/*` 和 `packages/*`，核心代码仍滞留在根 `src/`。
    - `apps/mobile/metro.config.js:35` 靠 `watchFolders = [repoRoot]` 强行把根 `src/` 拖进打包；`apps/mobile/tsconfig.json:37-40` 靠 `paths` 手动把 `expo-file-system` / `expo-secure-store` / `expo-sqlite` 硬指回 `./node_modules/...`，因为根 `src/infrastructure/platform/native/*` 往上找 `node_modules` 找不到兄弟目录的原生包。
-   - **更严重的越界**：`apps/mobile/app/(screen)/data-protection.tsx:19`（路由/页面层）直接 `import { readAvailableDiskSpaceBytes } from '../../../../src/infrastructure/platform/native/filePortNative.js'`；`apps/mobile/src/presentation/data-protection/protectionRuntime.ts:31-36` 直接 import `src/infrastructure/backup/privateDirBackupAdapter.js`；`apps/mobile/src/presentation/settings/dataManagementRuntime.ts:17-18` 深层穿透 `src/features/history/inspect.js` 和 `types.js`（违反 D01 & D03）。
+   - **更严重的越界**：`apps/mobile/app/(screen)/data-protection.tsx:19`（路由/页面层）直接 `import { readAvailableDiskSpaceBytes } from '../../../../src/infrastructure/platform/native/filePortNative.js'`；`apps/mobile/src/presentation/data-protection/protectionRuntime.ts:31-36` 直接 import `src/infrastructure/backup/privateDirBackupAdapter.ts`（当时以 `.js` 说明符 import）；`apps/mobile/src/presentation/settings/dataManagementRuntime.ts:17-18` 深层穿透 `src/features/history/inspect.ts`（当时以 `.js` 说明符 import；真源现为 `packages/core/src/history/inspect.ts`） 和 `types.js`（违反 D01 & D03）。
 2. **病灶 2：契约层（Contracts）与旧 Services 反向纠缠**
-   - 本应零依赖的 `src/features/attachments/types.ts:15`、`src/features/history/types.ts:14`、`src/features/attachments/parserPort.ts:19` 反向 import 了 `../../services/chat/protection/types.js`（取 `HashFn`）与 `../../services/limits.js`。
+   - 本应零依赖的 `src/features/attachments/types.ts`、`src/features/history/types.ts`、`src/features/attachments/parserPort.ts`（行号见基线 `fdf703f`；三者现已改为指向 `packages/core/src/{assets,history}/` 的一行门面，反向依赖随之消除） 反向 import 了 `../../services/chat/protection/types.js`（取 `HashFn`）与 `../../services/limits.js`。
    - `src/infrastructure/storage/sqlite/repository.ts:17-24` 反向 import `../../../services/chat/storage/{capabilities,integrity,sessionRepository}.js` 和 `../../../services/chat/types.js`。
    - 底层原语 `FilePort` / `SecureStorePort` 散落在 `src/services/platform/`，而同类端口 `DataProtectionPort` / `LifecyclePort` 却在 `src/infrastructure/platform/` —— 契约没有统一真源。
 3. **病灶 3：存储与文件存在「双套并行实现」，Web 与 Mobile 语义分裂**
    - **附件**：Web 用 `src/services/attachments.ts`（耦合 Zustand + `ApiError` + `File` DOM 对象）+ `db.ts` 的 `files` object store；Mobile 用 `src/features/attachments/*` + `src/infrastructure/attachments/attachmentRepository.ts`（SQLite 三表 `attachment_meta`/`file_objects`/`attachment_texts`）。
-   - **原件落盘违背真机约束**：`src/infrastructure/storage/sqlite/schema.ts:58` 注释已明写 `file_objects` 当前把整份原件 `bytes BLOB` 塞进了 SQLite（`repository.ts:450,730` 甚至直接 `new Blob([bytes])`），而非「`FilePort` 落盘路径 + `sha256` + SQLite 存引用」，100MB 附件场景极易 OOM 且违背 `FILE-ENGINE-LAYER.md §4.2`（staging + flush + hash 后提交引用）。
+   - **原件落盘违背真机约束**：`src/infrastructure/storage/sqlite/schema.ts:58` 注释已明写 `file_objects` 当前把整份原件 `bytes BLOB` 塞进了 SQLite（`src/infrastructure/storage/sqlite/repository.ts` 当时有两处直接 `new Blob([bytes])`，行号见基线 `fdf703f`；路径化后只剩读旧 BLOB 兼容行的一处），而非「`FilePort` 落盘路径 + `sha256` + SQLite 存引用」，100MB 附件场景极易 OOM 且违背 `FILE-ENGINE-LAYER.md §4.2`（staging + flush + hash 后提交引用）。
    - **备份/恢复两套机制**：Web 用 `src/services/chat/protection/idbAdapter.ts` + `restoreIdb.ts` + `snapshotCrypto.ts`（存在 IDB 里）；Mobile 用 `src/infrastructure/backup/privateDirBackupAdapter.ts`（通过 `FilePort` 写私有目录 ZIP），二者在 manifest 结构、加密封装、tombstone/deletionContract 接线上未统一到同一套 `BackupRepository` 契约。
    - **归档两套实现**：Web 用 `src/services/chat/history/*`（含 1,446 行 `urlImport.ts`、自研 `zipReader/zipWriter` + `encryptedArchive`）；Mobile 用 `src/features/history/*`（依赖自造 `ArchiveDocument` 与 `fflate`）。
    - **两套迁移子系统**：`src/services/chat/storage/migration/*`（boot/journal/migrator/state）与 `src/infrastructure/storage/bridgeMigration/*`（12 文件 / 3,500 行，目前仅 `expoSqliteDriver.ts` 单点引用）职责重叠，定义重复的 `Clock`/`IdSource`/`Checksum` 端口。
@@ -103,10 +103,10 @@ flowchart TD
 |---|---|---|
 | `src/services/platform/filePort.ts` | `packages/contracts/src/files.ts` | **抽离迁移**：契约 + `normalizeLogicalPath` + `FilePortError` 进 contracts；旧路径过渡期保留 `export * from '@jingluo/contracts/files'` |
 | `src/services/platform/secureStore.ts` | `packages/contracts/src/security.ts` | **抽离迁移**：同上 |
-| `src/services/chat/storage/sessionRepository.ts`、`capabilities.ts`、`integrity.ts` | `packages/contracts/src/storage.ts` + `packages/infrastructure/src/storage/shared/integrity.ts` | **升级迁移**：去掉 `Blob` 泄漏，改为 `BinarySource`/`Uint8Array` + 显式 `FileObjectRef`；Web 侧保留薄兼容适配器 |
-| `src/services/chat/protection/types.ts`、`canonical.ts`、`restoreTypes.ts`、`snapshotCryptoTypes.ts` | `packages/contracts/src/backup.ts` + `packages/infrastructure/src/backup/canonical.ts` | **抽离收敛**：统一 `HashFn`、`SnapshotManifest`、`RecordCounts`、`DestructiveOperation` |
+| `src/services/chat/storage/sessionRepository.ts`、`capabilities.ts`、`integrity.ts` | `packages/contracts/src/storage.ts` + 原定落点 infrastructure 包 storage/shared 下的 integrity 模块（未建）——实际仍在 `src/services/chat/storage/integrity.ts` | **升级迁移**：去掉 `Blob` 泄漏，改为 `BinarySource`/`Uint8Array` + 显式 `FileObjectRef`；Web 侧保留薄兼容适配器 |
+| `src/services/chat/protection/types.ts`、`canonical.ts`、`restoreTypes.ts`、`snapshotCryptoTypes.ts` | 原定落点 contracts 包的 backup 契约 + infrastructure 包 backup 下的 canonical 模块（均未建）——实际：契约在 `packages/core/src/data-protection/backup.ts`，规范化落在 `packages/infrastructure/src/migration/canonical.ts` | **抽离收敛**：统一 `HashFn`、`SnapshotManifest`、`RecordCounts`、`DestructiveOperation` |
 | `src/services/chat/storage/migration/{ports,types}.ts` + `src/infrastructure/storage/bridgeMigration/{ports,types,errors}.ts` | `packages/contracts/src/migration.ts` | **合并去重**：消灭重复的 `Clock`/`IdSource`/`Checksum` 端口，统一迁移状态机与 journal 契约 |
-| `src/services/limits.ts`（附件/导入上限部分）、`src/services/uploadExts.ts` | `packages/contracts/src/limits.ts`、`packages/contracts/src/uploadExts.ts` | **抽离为单一真源**（D06），供 Web `attachments.ts` 与 `@jingluo/core/assets` 共同消费 |
+| `src/services/limits.ts`（附件/导入上限部分）、`src/services/uploadExts.ts` | `packages/contracts/src/limits.ts`、原定落点 contracts 包的 uploadExts 模块（未建）——实际仍在 `src/services/uploadExts.ts` | **抽离为单一真源**（D06），供 Web `attachments.ts` 与 `@jingluo/core/assets` 共同消费 |
 | `src/features/attachments/*` | `packages/core/src/assets/*` | **整体迁入**：业务编排（add/parse/upload/resolve/release/refCounts/contextBuilder/providerCapabilityGate）；清零对 `src/services/*` 的反向 import |
 | `src/features/history/*` + `src/services/chat/history/{format,schema,mergeSessions,importLimit,paths,toArchive,toLocal,errors}.ts` | `packages/core/src/history/*` | **合并去重**：归档逻辑校验、合并计划、导入限额统一归 `@jingluo/core/history`；ZIP/加密字节编解码下沉至 `infrastructure` |
 | `src/features/data-protection/*` + `src/services/chat/protection/{guard,mergeGuard,restorePreview,restoreRetention,restoreSafeMode,scopeIsolation,deletionContract,verifySnapshot,activeScope,streamCheckpoint}.ts` | `packages/core/src/data-protection/*` | **合并收敛**：纯逻辑策略（保留期、空间判断、恢复准入、删除契约、验证、检查点节奏）统一归 core，**零存储库依赖** |
@@ -115,14 +115,14 @@ flowchart TD
 | `src/infrastructure/storage/sqlite/{driver,schema,repository,expoSqliteDriver}.ts` | `packages/infrastructure/src/storage/sqlite/*` | **迁入并改造 `file_objects`**：`file_objects` 改为「外部 `ContentAddressedFileStore` 路径 + `sha256` + `byte_length`」，停止把大附件字节直接塞 SQLite BLOB |
 | `src/infrastructure/storage/outboxJournal.ts` | `packages/infrastructure/src/storage/outbox/*` | **迁入并接双端**：同时实现 IDB 事务型 Outbox 与 SQLite 事务型 Outbox |
 | `src/infrastructure/storage/bridgeMigration/*` + `src/services/chat/storage/migration/{boot,journal,launch,migrator,state,idbPorts}.ts` | `packages/infrastructure/src/migration/*` | **收敛合并**：一套启动决策（boot/state/journal）+ 一套桥接抽取（WebView IDB extractor → staging SQLite + staging files → reconcile → atomic commit） |
-| `src/services/chat/db.ts` | `packages/infrastructure/src/storage/idb/legacyIdbRepository.ts`（过渡期保留 `src/services/chat/db.ts` 薄门面） | **分阶段瘦身**：先抽离 `idb` 仓库实现，保留现有 `db.ts` 导出签名保障 Web 零回归 |
-| `src/services/platform/{filePortWeb,filePortIdb,secureStoreWeb}.ts` | `packages/infrastructure/src/filesystem/{web,idb}.ts`、`packages/infrastructure/src/security/web.ts` | **迁入 Web 端隔离入口** |
+| `src/services/chat/db.ts` | 原定名 legacyIdbRepository（未采用）——实际落在 `packages/infrastructure/src/storage/idb/idbSessionRepository.ts`（过渡期保留 `src/services/chat/db.ts` 薄门面） | **分阶段瘦身**：先抽离 `idb` 仓库实现，保留现有 `db.ts` 导出签名保障 Web 零回归 |
+| `src/services/platform/{filePortWeb,filePortIdb,secureStoreWeb}.ts` | `packages/infrastructure/src/filesystem/{web,idb}.ts`、原定落点 infrastructure 包 security 下的 web 实现（未建）——Web 安全存储实际仍在 `src/services/platform/secureStoreWeb.ts` | **迁入 Web 端隔离入口** |
 | `src/infrastructure/platform/native/{filePortNative,secureStoreNative}.ts` | `packages/infrastructure/src/filesystem/native.ts`、`packages/infrastructure/src/security/native.ts` | **迁入 Native 端隔离入口**；抽离 `expo-file-system` / `expo-secure-store` 声明为 optional peerDependencies |
-| `src/infrastructure/attachments/{attachmentRepository,externalImportPort,parsers/*}` | `packages/infrastructure/src/storage/sqlite/attachmentRepository.ts`、`packages/infrastructure/src/parsers/*`、`packages/infrastructure/src/filesystem/externalImport.ts` | **按职责拆清**：仓储归 `storage/sqlite`，解析器归 `parsers/`，外部文件导入归 `filesystem/` |
+| `src/infrastructure/attachments/{attachmentRepository,externalImportPort,parsers/*}` | 原定落点 infrastructure 包 storage/sqlite 下的附件仓储（未建）——实际仍在 `src/infrastructure/attachments/attachmentRepository.ts`、`packages/infrastructure/src/parsers/*`、`packages/infrastructure/src/filesystem/external-import.ts`（实际文件名用连字符） | **按职责拆清**：仓储归 `storage/sqlite`，解析器归 `parsers/`，外部文件导入归 `filesystem/` |
 | `src/services/chat/history/{zipReader,zipWriter,encryptedArchive,encryptedArchiveWebCrypto,urlImport}.ts` | `packages/infrastructure/src/archive/{zip,encrypted-archive,url-import}.ts` | **下沉基础设施**：统一 ZIP（含 Zip Slip / 炸弹防护）与加密归档编解码，供 Web 与 Mobile 共享 |
 | `src/services/platform/{filePortFake,secureStoreFake}.ts`、`src/infrastructure/storage/sqlite/memoryDriver.ts`、`src/infrastructure/platform/*Fake.ts` | `packages/testing/src/fakes/*` | **彻底剥离出生产代码树**（解决病灶 4） |
 | `src/services/attachments.ts`、`src/services/exportText.ts` | 保留在 Web 应用层（瘦身为调用 `@jingluo/core/assets` + `@jingluo/infrastructure/filesystem/web` 的 UI Store 胶水） | **去重瘦身**：移除重复校验与上传分类逻辑 |
-| `src/infrastructure/platform/dataProtectionPort*.ts` | 合并入 `packages/contracts/src/backup.ts` + `packages/core/src/data-protection/` | **合并去重**：消灭与 F15 `data-protection` 重叠的第二套快照确认票据编排 |
+| `src/infrastructure/platform/dataProtectionPort*.ts` | 合并入 原定落点 contracts 包的 backup 契约（未建）——实际契约在 `packages/core/src/data-protection/backup.ts` + `packages/core/src/data-protection/` | **合并去重**：消灭与 F15 `data-protection` 重叠的第二套快照确认票据编排 |
 
 ---
 
@@ -313,14 +313,14 @@ export interface StorageTx {
 
 - **目标**：把 SQLite 仓储、IDB 仓储、附件仓储、Outbox/Journal 全部收口到 `@jingluo/infrastructure/storage/*`，实现 `file_objects` 路径化（告别 SQLite 大 BLOB），并在双端打通同事务 L2 Outbox。
 - **具体操作**：
-  1. **SQLite Schema v2 演进 (`packages/infrastructure/src/storage/sqlite/schema.ts`)**：
+  1. **SQLite Schema v2 演进 (原定迁入 infrastructure 包 storage/sqlite（未迁）——schema 实际仍在 `src/infrastructure/storage/sqlite/schema.ts`)**：
      - 按 `FILE-ENGINE-LAYER.md §2.1` 演进纪律：`file_objects` 表版本 `1 -> 2`，新增 `storage_path TEXT` 列与迁移脚本（不直接删旧 `bytes` 列，先增列 + 回填导出到 `ContentAddressedStorePort` + 校验哈希一致 + 独立清理，旧列保留至过渡窗口结束）。
      - 新增 `stream_outbox` 表（或统一 `outbox_journal` 表），确保流式检查点与主消息写入在同一 SQLite 事务提交（满足 DS01 / B02）。
      - 未知更高 `schema_version` 继续严格 fail-closed 抛 `UnsupportedSchemaVersionError`。
   2. **仓储迁入与解耦 (`packages/infrastructure/src/storage/sqlite/`)**：
      - 迁入 `driver.ts`、`schema.ts`、`repository.ts`、`expoSqliteDriver.ts` 与 `attachmentRepository.ts`。
      - 将 `repository.ts` 中的 `Blob` 依赖替换为 `@jingluo/contracts/storage` 的 `StoredFileObjectRef` + 注入 `ContentAddressedStorePort`；`saveSession` 严格执行「Step 1 原件先 durable 写入 → Step 2 SQLite 事务提交引用 + Outbox」。
-     - 将 `memoryDriver.ts` 移至 `packages/testing/src/fakes/sqlite-memory-driver.ts`；`@jingluo/infrastructure/storage/sqlite` 仅导出真实 driver/schema/repository，不导出 memoryDriver。
+     - 将 `memoryDriver.ts` 移至 原定移入 testing 包 fakes 下的 sqlite 内存驱动（未建）——内存驱动实际落在 `packages/infrastructure/src/storage/sqlite/memoryDriver.ts`；`@jingluo/infrastructure/storage/sqlite` 仅导出真实 driver/schema/repository，不导出 memoryDriver。
   3. **Web IDB 适配层 (`packages/infrastructure/src/storage/idb/`)**：
      - 将 `src/services/chat/db.ts` 拆为两层：核心 IDB 事务实现迁入 `packages/infrastructure/src/storage/idb/idbSessionRepository.ts`（实现与 SQLite 完全一致的 `@jingluo/contracts/storage` 契约，在边缘做 `Blob <-> Uint8Array` 转换）；原 `src/services/chat/db.ts` 保留为兼容门面，不破坏 `src/services/chat/store.ts` 及现有 10 处调用方。
   4. **Outbox/Journal 双端统一 (`packages/infrastructure/src/storage/outbox/`)**：
@@ -419,7 +419,7 @@ Monorepo 在高频 AI 编程下最大的风险是**AI 为了省事写一条 `../
 | `MONO-CONTRACTS-ZERO` | §2 | `packages/contracts/**` 禁止任何外部依赖与上层包导入，纯 TS 零依赖 |
 | `MONO-PRES-NO-INFRA` | D03 | `apps/mobile/app/**`、`apps/mobile/src/presentation/**`、`src/components/**`、`src/app/**` 禁止直接 import `@jingluo/infrastructure/*` 或 `expo-sqlite` / `expo-file-system` / `idb` |
 | `MONO-NO-FAKE-IN-PROD` | §6.2 | `apps/**`（不含 `*.test.*`）、`packages/core/**`、`packages/infrastructure/**` 严禁 import `@jingluo/testing` 或 `*Fake*` / `memoryDriver` |
-| `MONO-PLATFORM-ISOLATION` | D05 | `expo-file-system` 只允许出现在 `packages/infrastructure/src/filesystem/native.ts`；`expo-sqlite` 只允许出现在 `packages/infrastructure/src/storage/sqlite/expoSqliteDriver.ts`；`expo-secure-store` 只允许出现在 `packages/infrastructure/src/security/native.ts`；`idb` 只允许出现在 `packages/infrastructure/src/storage/idb/` 与 `filesystem/idb.ts` |
+| `MONO-PLATFORM-ISOLATION` | D05 | `expo-file-system` 只允许出现在 `packages/infrastructure/src/filesystem/native.ts`；`expo-sqlite` 只允许出现在 infrastructure 包 storage/sqlite 下的 expoSqliteDriver（门禁 `scripts/check-mono-boundaries.mjs` 已预留该位，文件未建）；真实驱动仍在 `src/infrastructure/storage/sqlite/expoSqliteDriver.ts`；`expo-secure-store` 只允许出现在 `packages/infrastructure/src/security/native.ts`；`idb` 只允许出现在 `packages/infrastructure/src/storage/idb/` 与 `filesystem/idb.ts` |
 
 ### 5.3 引入 `dependency-cruiser` 作为独立第二道防线
 

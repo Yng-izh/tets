@@ -1,7 +1,7 @@
 // W8-19 仓库卫生 + 测试加载钩子统一的门禁（Issue #362 阶段二的收尾项）
 //
 // 三条断言，对应本工作包的三件事：
-//   ① 台账区 `02-交付台账/` 不再入库（它按设计是过程记录，不入产品仓库）；
+//   ① 台账区 `02-交付台账/` 不再入库（它按设计是过程记录，不入产品仓库），且仓库不跟踪任何过程产物；
 //   ② `tests/flaky-registry.json` 必须在且是合法 JSON（runner 会往里写登记，缺了它 flaky 判定静默失效）；
 //   ③ `.js→.ts` 解析钩子的**共享加载器**一律走 `tests/helpers/dom-env.mjs:installTsResolve()`，
 //      不许再各抄一份 `registerHooks`。
@@ -15,7 +15,7 @@
 // ①② 用「命令本身必须能返回非空结果」验证不是「命令没跑成 → 空 → 通过」的假绿。
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import fs, { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -34,16 +34,23 @@ const abs = (relative) => path.join(ROOT, relative)
 // ───────────────────────── ① 台账区不入库 ─────────────────────────
 
 
-/** 台账区在**仓库根**（worktree 之外）。向上找含 refactor-deliverables/acceptance-report.md 的那层。 */
-const ledgerRoot = (() => {
-  let dir = ROOT
-  for (let i = 0; i < 6; i += 1) {
-    const cand = path.join(dir, '02-交付台账', 'refactor-deliverables')
-    if (fs.existsSync(path.join(cand, 'acceptance-report.md'))) return path.join(dir, '02-交付台账')
-    dir = path.dirname(dir)
-  }
-  throw new Error('找不到台账区 02-交付台账/refactor-deliverables/acceptance-report.md')
-})()
+// 台账本体在仓外（fdf703f 删除仓内 refactor-deliverables/ 时注明「真台账在仓外」），本机不一定有。
+// 所以这里**不在模块顶层定位台账**：下面的判据只依赖 git 索引 / .gitignore / 仓内路径，
+// 不需要台账本体在盘上；与台账无关的 ②③ 也不会因为台账缺席而跑不起来。
+
+/**
+ * 过程产物判定（纯函数，便于负向对照直接喂假清单）：
+ *   - 任意层级的 `02-交付台账/`、`refactor-deliverables/` 目录下的文件；
+ *   - 仓库根目录的 `W*-REPORT.md`（工作包过程报告）。
+ * 入参是 `git ls-files` 风格的仓内相对路径（`/` 分隔），返回命中的那些。
+ */
+const PROCESS_ARTIFACT_PATTERNS = [
+  /(?:^|\/)02-交付台账\//u,
+  /(?:^|\/)refactor-deliverables\//u,
+  /^W[^/]*-REPORT\.md$/u,
+]
+const processArtifactOffenders = (paths) =>
+  paths.filter((rel) => PROCESS_ARTIFACT_PATTERNS.some((pattern) => pattern.test(rel)))
 
 test('台账区 02-交付台账/ 不得留在 git 索引里', () => {
   // 负向对照先跑：如果 git 没跑起来 / cwd 不对，`src` 也会是空 —— 那样下面的「空」就成了假绿。
@@ -64,10 +71,6 @@ test('台账区 02-交付台账/ 不得留在 git 索引里', () => {
   // 写死 7 于是把「worktree 环境差异」判成「证据被误删」——假红，且只能靠往盘上补造历史证据来修，
   // 那等于伪造交付记录。换成下面这种两端都在 git/磁盘上可核的写法：谁用 `git rm`（漏了 --cached）
   // 把盘上文件一起删掉，这里立刻红；台账按设计不入库，跟踪清单会自然收敛到空。
-  const evidenceDir = path.join(ledgerRoot, 'refactor-deliverables', 'evidence')
-  assert.ok(statSync(evidenceDir).isDirectory(), `台账 evidence/ 目录不见了：${evidenceDir}`)
-  assert.ok(readdirSync(evidenceDir).length > 0, `台账 evidence/ 目录被清空了：${evidenceDir}`)
-
   const trackedLedger = git(['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', 'HEAD', '--', '02-交付台账/'])
   assert.equal(trackedLedger.status, 0, `git ls-tree 台账失败：${trackedLedger.stderr}`)
   const trackedPaths = trackedLedger.stdout === '' ? [] : trackedLedger.stdout.split('\n')
@@ -86,6 +89,44 @@ test('台账区 02-交付台账/ 不得留在 git 索引里', () => {
   // 并且确实被 .gitignore 挡住（否则下一次 `git add -A` 又会把它加回来）
   const ignored = git(['check-ignore', '-q', '02-交付台账/refactor-deliverables/evidence/w5-1-report.md'])
   assert.equal(ignored.status, 0, '.gitignore 里没有 02-交付台账/ —— 台账会在下一次 git add -A 时被重新加回索引')
+})
+
+test('仓库不得跟踪过程产物（02-交付台账/、refactor-deliverables/、根目录 W*-REPORT.md）', () => {
+  const listed = spawnSync('git', ['-c', 'core.quotepath=false', 'ls-files', '-z'], { cwd: ROOT, encoding: 'utf8' })
+  assert.equal(listed.status, 0, `git ls-files 跑不起来：${listed.stderr}`)
+  const tracked = String(listed.stdout ?? '').split('\0').filter(Boolean)
+  // 空跑防护：索引清单必须真的拿到了（含本文件自己），否则「没有过程产物」是假绿
+  assert.ok(
+    tracked.includes('tests/unit/w8-19-hygiene.test.mjs'),
+    `负向对照失败：git ls-files 没列出本测试文件自己（共 ${tracked.length} 条），说明清单没取对`
+  )
+
+  // 负向对照：构造一份含各类过程产物的假清单，判定函数必须逐条点名；正常路径必须放过
+  const fake = [
+    'src/services/api/client.ts',
+    '02-交付台账/refactor-deliverables/acceptance-report.md',
+    'refactor-deliverables/evidence/w9-01-report.md',
+    'docs/refactor-deliverables/adr/ADR-001.md',
+    'W8-19-REPORT.md',
+    'docs/W8-19-REPORT.md',
+    'tests/unit/w8-19-hygiene.test.mjs',
+  ]
+  assert.deepEqual(
+    processArtifactOffenders(fake),
+    [
+      '02-交付台账/refactor-deliverables/acceptance-report.md',
+      'refactor-deliverables/evidence/w9-01-report.md',
+      'docs/refactor-deliverables/adr/ADR-001.md',
+      'W8-19-REPORT.md',
+    ],
+    '负向对照失败：判定函数没有把假清单里的过程产物全部报出来（或误报了正常路径）'
+  )
+
+  assert.deepEqual(
+    processArtifactOffenders(tracked),
+    [],
+    `这些过程产物被仓库跟踪了（台账 / 交付报告按设计在仓外，不入产品仓库）：\n${processArtifactOffenders(tracked).join('\n')}`
+  )
 })
 
 // ───────────────────────── ② flaky 登记簿 ─────────────────────────
@@ -115,7 +156,9 @@ test('tests/flaky-registry.json 必须在且是合法 JSON', () => {
  * 「共享加载器」= 被多个用例文件复用的装配代码（helpers / fixtures / tools / 门禁脚本）。
  * 它们抄一份钩子，等于让 90 个文件共享一份没人负责的 loader 约定。
  */
-const HOOK_SCAN_DIRS = ['tests/helpers', 'tests/fixtures', 'tests/tools', 'tests/adversarial/lib', 'scripts']
+// tests/tools/ 与 tests/adversarial/lib/{harness,url-harness}.mjs 已在 fdf703f（剔除过程产物）中删除，
+// 扫描范围只列仓库里真实存在的加载器目录（列一个不存在的目录 = 扫描范围虚挂）。
+const HOOK_SCAN_DIRS = ['tests/helpers', 'tests/fixtures', 'tests/adversarial/lib', 'scripts']
 
 /**
  * 允许自己装 `registerHooks` 的**例外**（每条都必须写清为什么公共入口覆盖不到）。
@@ -130,14 +173,6 @@ const HOOK_ALLOWLIST = new Map([
   [
     'tests/fixtures/domain06-07/harness.mjs',
     '还要挂 load 钩子编译 .tsx，并在「解析后 URL」上再换桩 —— installTsResolve 只覆盖 resolve 阶段',
-  ],
-  [
-    'tests/adversarial/lib/harness.mjs',
-    '对抗层私有 harness：靠 nextResolve 抛错后改 .ts，未接公共入口（本轮不跑对抗层，不迁）',
-  ],
-  [
-    'tests/adversarial/lib/url-harness.mjs',
-    '对抗层私有 harness：纯桩表，未接公共入口（同上）',
   ],
 ])
 
@@ -176,6 +211,10 @@ test('共享加载器里只有 dom-env.mjs 可以自己装 registerHooks（其�
   assert.equal(usesRegisterHooks('// registerHooks() 已迁走'), false, '负向对照失败：检测器把注释也当成调用')
   assert.equal(usesRegisterHooks("/** 原先 registerHooks 各抄一份 */\nconst x = 1"), false, '负向对照失败：块注释被当成调用')
 
+  // 扫描范围不能虚挂：列出的目录必须真实存在（否则「没有违规」只是因为根本没扫）
+  const missingDirs = HOOK_SCAN_DIRS.filter((dir) => !existsSync(abs(dir)))
+  assert.deepEqual(missingDirs, [], `扫描目录不存在（已删除就从 HOOK_SCAN_DIRS 去掉）：\n${missingDirs.join('\n')}`)
+
   const offenders = []
   for (const dir of HOOK_SCAN_DIRS) {
     for (const file of listMjs(dir)) {
@@ -201,7 +240,6 @@ test('共享加载器里只有 dom-env.mjs 可以自己装 registerHooks（其�
   const migrated = [
     'scripts/check-redact.mjs',
     'scripts/perf-bench.mjs',
-    'tests/tools/log-313-probe.mjs',
     'tests/helpers/contract.mjs',
     'tests/helpers/chat-host-stubs.mjs',
     'tests/fixtures/domain05/hooks.mjs',

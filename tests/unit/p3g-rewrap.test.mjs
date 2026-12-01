@@ -5,6 +5,11 @@ import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { test } from 'node:test'
 import { createNodePort } from '../helpers/p3g-node-port.mjs'
+import { installTsResolve } from '../helpers/dom-env.mjs'
+
+// 加密信封已下沉到 `@jingluo/infrastructure/archive`（Phase 4，9d2b350）；旧路径是 `export *` 门面，
+// 门面里的相对 import 写的是 `.js`（NodeNext 约定），裸 Node 不会自己换后缀 —— 与 p3g-encrypted-archive 同一套钩子。
+installTsResolve()
 
 const enc = await import('../../src/services/chat/history/encryptedArchive.ts')
 const web = await import('../../src/services/chat/history/encryptedArchiveWebCrypto.ts')

@@ -45,6 +45,7 @@
  * 维护提示：这个门禁验的是「引用还指得着」，**不验**「文档描述的行为是否还对」。后者只能读代码
  * 复核；别把这里变绿当成文档正确。
  */
+import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -140,16 +141,40 @@ const collectDocs = (dir, out) => {
   return out
 }
 
+/**
+ * 被 .gitignore 忽略的目录（例如 `expo prebuild` 生成的 `apps/mobile/android/`）。
+ *
+ * 它们不是「仓库里的文件」：本机 prebuild 过一次，里面就多出 3 份 AndroidManifest.xml，
+ * 文档里本来唯一的裸文件名立刻变成「有 4 个同名文件，无法定位」—— 门禁的结论随本机构建状态漂移。
+ * 不是 git 仓库（或 git 不可用）时返回空集，回落到原来只按目录名跳过的行为。
+ */
+const gitIgnoredDirs = () => {
+  const res = spawnSync('git', ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], {
+    cwd: ROOT,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  })
+  if (res.status !== 0) return new Set()
+  return new Set(
+    res.stdout
+      .split('\0')
+      .filter((entry) => entry.endsWith('/'))
+      .map((entry) => entry.slice(0, -1)),
+  )
+}
+
 /** 全仓索引：仓库相对路径集合 + basename → 路径列表 */
 const buildIndex = () => {
   const paths = new Set()
   const byBasename = new Map()
+  const ignored = gitIgnoredDirs()
   const walk = (dir) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name)
       const rel = toPosix(path.relative(ROOT, full))
       if (entry.isDirectory()) {
         if (skipForIndex(rel, entry.name)) continue
+        if (ignored.has(rel) && !INDEX_ALWAYS_DIRS.has(rel)) continue
         paths.add(`${rel}/`)
         walk(full)
       } else if (entry.isFile()) {

@@ -40,10 +40,19 @@ import { fileURLToPath } from 'node:url'
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const DEFAULT_PROJECT_ROOT = path.resolve(HERE, '..')
 
-/** 本机实测路径优先（W10-08 任务书给的就是这一组），之后才看环境变量。 */
-const PREFERRED_JDK = ['D:/android-tools/jdk-21.0.13+9']
-const PREFERRED_SDK = ['D:/android-sdk']
-const PREFERRED_GRADLE = ['D:/android-tools/gradle-8.14.3']
+/**
+ * 默认候选路径。
+ *   · Windows 开发机：本机实测路径优先（W10-08 任务书给的就是这一组），之后才看环境变量。
+ *   · 其它平台（Linux 构建机）：与 `scripts/build-android-release.sh` 同一口径 ——
+ *     SDK 走 ANDROID_HOME → ANDROID_SDK_ROOT → `$HOME/鲸落/android-sdk`；
+ *     JDK 走 JAVA_HOME → PATH 上 `java` 反推（脚本里是 `readlink -f $(command -v java)` 上两级）。
+ *     D:/ 在 POSIX 上会被 path.resolve 拼成「仓库根/D:/…」这种假路径，所以不放进候选。
+ */
+const IS_WIN = process.platform === 'win32'
+const PREFERRED_JDK = IS_WIN ? ['D:/android-tools/jdk-21.0.13+9'] : []
+const PREFERRED_SDK = IS_WIN ? ['D:/android-sdk'] : [path.join(os.homedir(), '鲸落', 'android-sdk')]
+const PREFERRED_GRADLE = IS_WIN ? ['D:/android-tools/gradle-8.14.3'] : []
+const describeList = (list, fallback) => (list.length > 0 ? list.join(' / ') : fallback)
 
 const MIN_JAVA_MAJOR = 21
 const MIN_GRADLE_MAJOR = 8
@@ -214,10 +223,37 @@ const readJavaVersion = (javaHome) => {
   return major === null ? null : { version: match[1], major, source: 'java -version' }
 }
 
+/**
+ * PATH 上 `java` 反推出的 JAVA_HOME（`<home>/bin/java` 的上两级，先解开软链）。
+ * 与 build-android-release.sh 的 `dirname(dirname(readlink -f java))` 一致；找不到返回 null。
+ */
+const javaHomeFromPath = () => {
+  const exeName = IS_WIN ? 'java.exe' : 'java'
+  for (const dir of String(process.env.PATH ?? '').split(path.delimiter)) {
+    if (!dir) continue
+    const exe = path.join(dir, exeName)
+    if (!isFile(exe)) continue
+    try {
+      return path.dirname(path.dirname(fs.realpathSync(exe)))
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+const defaultJavaCandidates = () => {
+  const list = [...PREFERRED_JDK]
+  if (process.env.JAVA_HOME) list.push(process.env.JAVA_HOME)
+  if (!IS_WIN) {
+    const fromPath = javaHomeFromPath()
+    if (fromPath) list.push(fromPath)
+  }
+  return [...new Set(list.map((item) => path.resolve(item)))]
+}
+
 const probeJava = (explicit, errors, missing) => {
-  const candidates = explicit
-    ? [explicit]
-    : [...PREFERRED_JDK, ...(process.env.JAVA_HOME ? [process.env.JAVA_HOME] : [])]
+  const candidates = explicit ? [explicit] : defaultJavaCandidates()
   const tried = []
   for (const candidate of candidates) {
     const dir = path.resolve(candidate)
@@ -240,7 +276,9 @@ const probeJava = (explicit, errors, missing) => {
 
   // 失败关闭：把每个候选的真实情况都摆出来，不合并成一句「JDK 不可用」。
   if (tried.length === 0) {
-    errors.push(`未找到 JDK：${PREFERRED_JDK.join(' / ')} 不存在，且环境变量 JAVA_HOME 未设置`)
+    errors.push(
+      `未找到 JDK：${describeList(PREFERRED_JDK, 'PATH 上没有 java')}，且环境变量 JAVA_HOME 未设置`,
+    )
   }
   for (const item of tried) {
     if (!item.exists) {
@@ -285,9 +323,11 @@ const inspectSdk = (sdkDir) => {
 }
 
 const probeSdk = (explicit, errors, missing, warnings) => {
+  // 显式环境变量在 POSIX 上排在约定位置之前（同 build-android-release.sh 的 `${ANDROID_HOME:-${ANDROID_SDK_ROOT:-…}}`）
+  const fromEnv = [process.env.ANDROID_HOME, process.env.ANDROID_SDK_ROOT].filter(Boolean)
   const candidates = explicit
     ? [explicit]
-    : [...PREFERRED_SDK, ...[process.env.ANDROID_HOME, process.env.ANDROID_SDK_ROOT].filter(Boolean)]
+    : [...new Set((IS_WIN ? [...PREFERRED_SDK, ...fromEnv] : [...fromEnv, ...PREFERRED_SDK]).map((item) => path.resolve(item)))]
   const inspected = []
   for (const candidate of candidates) {
     const dir = path.resolve(candidate)
@@ -305,7 +345,7 @@ const probeSdk = (explicit, errors, missing, warnings) => {
   }
 
   if (inspected.length === 0) {
-    errors.push(`未找到 Android SDK：${PREFERRED_SDK.join(' / ')} 不存在，且 ANDROID_HOME / ANDROID_SDK_ROOT 未设置`)
+    errors.push(`未找到 Android SDK：${describeList(PREFERRED_SDK, '无默认路径')} 不存在，且 ANDROID_HOME / ANDROID_SDK_ROOT 未设置`)
   }
   for (const item of inspected) {
     if (!item.exists) {
@@ -338,6 +378,13 @@ const readGradleVersion = (gradleHome) => {
     /* 读不到就当没有 */
   }
   return null
+}
+
+const readWrapperVersion = (projectRoot) => {
+  const file = path.join(projectRoot, 'android', 'gradle', 'wrapper', 'gradle-wrapper.properties')
+  if (!isFile(file)) return null
+  const match = fs.readFileSync(file, 'utf8').match(/^\s*distributionUrl\s*=.*gradle-(\d+\.\d+(?:\.\d+)?)-(?:all|bin)\.zip/m)
+  return match ? match[1] : null
 }
 
 const probeGradle = (explicit, projectRoot, errors, missing, warnings) => {
@@ -376,14 +423,24 @@ const probeGradle = (explicit, projectRoot, errors, missing, warnings) => {
   // 没有发行版就看 wrapper：有 wrapper 不算环境错（RN 0.88 的 android 工程本来就带 gradlew）。
   const wrapper = path.join(projectRoot, 'android', process.platform === 'win32' ? 'gradlew.bat' : 'gradlew')
   if (isFile(wrapper)) {
-    warnings.push(`未找到 Gradle 发行版 ${PREFERRED_GRADLE.join(' / ')}，将回退到 ${toPosix(wrapper)}（wrapper）`)
+    warnings.push(
+      `未找到 Gradle 发行版 ${describeList(PREFERRED_GRADLE, '（GRADLE_HOME 未设置）')}，将回退到 ${toPosix(wrapper)}（wrapper）`,
+    )
+    // wrapper 的版本写在 gradle-wrapper.properties 的 distributionUrl 里（gradle-8.14.3-all.zip）；
+    // 读不到就留 null，不猜。
+    const wrapperVersion = readWrapperVersion(projectRoot)
+    if (wrapperVersion && Number(wrapperVersion.split('.')[0]) < MIN_GRADLE_MAJOR) {
+      errors.push(`Gradle wrapper 声明的版本为 ${wrapperVersion}，需要 >= ${MIN_GRADLE_MAJOR}`)
+      missing.push('gradle>=8')
+      return { found: null, tried }
+    }
     return {
-      found: { home: null, version: null, command: toPosix(wrapper), source: 'wrapper' },
+      found: { home: null, version: wrapperVersion, command: toPosix(wrapper), source: 'wrapper' },
       tried,
     }
   }
   errors.push(
-    `未找到 Gradle：${PREFERRED_GRADLE.join(' / ')} 不存在，GRADLE_HOME 未设置，${toPosix(wrapper)} 也不存在`,
+    `未找到 Gradle：${describeList(PREFERRED_GRADLE, '无默认发行版')} 不存在，GRADLE_HOME 未设置，${toPosix(wrapper)} 也不存在`,
   )
   missing.push('gradle>=8')
   return { found: null, tried }

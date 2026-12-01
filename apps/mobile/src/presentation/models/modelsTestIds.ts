@@ -6,10 +6,11 @@
  * 但「testID 必须唯一、必须由 `testId()/itemTestId()` 派生、不许内联字面量」这三条不能因为
  * 跨范围就松掉 —— 所以：
  *   · 全部经 ui-native 的 `testId()/itemTestId()` 生成（形状非法直接抛，不是靠自觉）；
- *   · 用**相对路径** import（不是 `@jingluo/ui-native`）：仓库没有 workspace 链接（不许 install），
- *     裸包名只在 tsc 的 paths 下能解析，node 侧跑不了；而这张表要在用例里被加载（断言不与管理表撞号）。
+ *   · 经 `@jingluo/ui-native/testIDs` 子路径 import（不是包根 `@jingluo/ui-native`，包根会拖进 .tsx 组件）：
+ *     这张表要在用例里被加载（断言不与管理表撞号）。
  */
-import { itemTestId, testId } from '@jingluo/ui-native'
+// 走 exports 的 `./testIDs` 子路径而不是包根：包根 re-export 了 .tsx 组件，node --test 加载这张表时会被拖进 RN 组件树。
+import { itemTestId, testId } from '@jingluo/ui-native/testIDs'
 
 export const MODELS_IDS = Object.freeze({
   screen: testId('models', 'screen'),

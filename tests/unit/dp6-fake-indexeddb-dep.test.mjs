@@ -41,7 +41,9 @@ const cleanEnv = () => {
 }
 const run = (file, block) => spawnSync(
   process.execPath,
-  [...(block ? ['--import', `data:text/javascript,${encodeURIComponent(BLOCK)}`] : []), '--import', './tests/helpers/injected.mjs', `tests/unit/${file}.test.mjs`],
+  // 固定用 TAP 报告器：下面的断言看的是 TAP 的 `# skipped N` 行。Node 24 的默认报告器在非 TTY 下
+  // 改成了 spec 风格（`ℹ skipped 0`），不固定的话「是否静默 skip」这条判据会随 Node 版本失效。
+  [...(block ? ['--import', `data:text/javascript,${encodeURIComponent(BLOCK)}`] : []), '--import', './tests/helpers/injected.mjs', '--test-reporter=tap', `tests/unit/${file}.test.mjs`],
   { cwd: new URL('.', ROOT), encoding: 'utf8', timeout: 120_000, env: cleanEnv() },
 )
 

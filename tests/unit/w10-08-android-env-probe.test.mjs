@@ -84,8 +84,17 @@ test('W10-08 环境探测：--json 给出 javaHome / androidHome / gradle，且 
   assert.ok(good.json, 'stdout 必须是可解析的 JSON')
   assert.equal(good.json.ok, true)
   assert.equal(typeof good.json.javaHome, 'string')
-  assert.match(good.json.javaHome, /jdk-21/, 'JDK 应取 D:/android-tools/jdk-21.0.13+9')
+  // 「路径里带 jdk-21」只在作者那台 Windows 机器上成立（D:/android-tools/jdk-21.0.13+9）；
+  // Linux 发行版装的 JDK 是 /usr/lib/jvm/java-21-openjdk-amd64 这类名字。要钉的是「探测选中的
+  // 那个 JDK 真的是 >= 21」，所以直接拿该 javaHome 自己的 release 文件复核主版本，比看路径名更严。
+  if (process.platform === 'win32') {
+    assert.match(good.json.javaHome, /jdk-21/, 'JDK 应取 D:/android-tools/jdk-21.0.13+9')
+  }
   assert.ok(good.json.javaVersion.major >= 21, `JDK 主版本必须 >= 21，实际 ${good.json.javaVersion.major}`)
+  const releaseText = readFileSync(path.join(good.json.javaHome, 'release'), 'utf8')
+  const releaseMajor = Number(/JAVA_VERSION="(\d+)/.exec(releaseText)?.[1])
+  assert.ok(releaseMajor >= 21, `选中的 javaHome 自己的 release 文件必须是 >= 21，实际 ${String(releaseMajor)}`)
+  assert.equal(releaseMajor, good.json.javaVersion.major, '报告的主版本必须与选中 JDK 的 release 文件一致')
   assert.equal(typeof good.json.androidHome, 'string')
   assert.match(good.json.androidHome, /android-sdk$/)
   assert.ok(good.json.gradle && typeof good.json.gradle === 'object', 'gradle 字段必须在')
@@ -156,7 +165,12 @@ test('local.properties：生成带转义的 sdk.dir，幂等；sdk.dir 指错且
   const line = text.split(/\r?\n/).find((row) => row.startsWith('sdk.dir='))
   assert.ok(line, 'local.properties 必须含 sdk.dir 行')
   const raw = line.slice('sdk.dir='.length)
-  assert.ok(raw.includes('\\:'), `Windows 盘符冒号必须转义，实际 ${raw}`)
+  // 盘符冒号只有 Windows 路径才有（D:/…）；Linux/macOS 的 SDK 路径里没有冒号，无从转义。
+  // 规则本身不变：只要路径里出现冒号，就必须写成 \\:（.properties 里冒号是键值分隔符）。
+  if (/^[A-Za-z]:/.test(expected) || process.platform === 'win32') {
+    assert.ok(raw.includes('\\:'), `Windows 盘符冒号必须转义，实际 ${raw}`)
+  }
+  assert.ok(!/(^|[^\\]):/.test(raw), `sdk.dir 里出现了未转义的冒号，实际 ${raw}`)
   if (process.platform === 'win32') {
     assert.ok(raw.includes('\\\\'), `Windows 路径反斜杠必须转义，实际 ${raw}`)
   }

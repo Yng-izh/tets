@@ -143,21 +143,23 @@ const treeSignature = (sessions: readonly LegacyRow[]): string => {
   return canonicalJson(facts)
 }
 
-/** 会话级分支来源。`branchOf` 缺省 = 不是分支会话（null），与「写了个空值」等价。 */
+/**
+ * 会话级分支来源。`branchOf` 缺省 = 不是分支会话（null），与「写了个空值」等价。
+ *
+ * 真实形状是对象 `{ sessionId, messageId }`（W13-05 `features/sessions/domain/fork.ts`，上游 #831）。
+ * 早期实现用 `textOf(branchOf)` 只认字符串：真实对象被折算成 null，源与 staging 两侧都是 null，
+ * 「分支来源被抹掉」在本项里永远对账成功、且计数恒为 0 —— 这一项对真实数据是瞎的。
+ * 现在按**原值的规范化 JSON** 比对：任何改写 / 丢失（含 messageId 被改）都会让签名不等。
+ *
+ * 不在这里判「父会话必须存在」：W13-05 明确「删父会话不会带走子会话」，父会话已删的分支会话是
+ * 合法数据；形状是否合法由 `branch-projection`（`parseBranchOrigin` 三分账）负责，失败关闭。
+ */
+const branchValueOf = (session: LegacyRow): unknown =>
+  session.branchOf === undefined || session.branchOf === null ? null : session.branchOf
+
 const branchSignature = (sessions: readonly LegacyRow[]): string => {
-  const ids = new Set(sessions.map(sessionIdOf))
   const facts = sessions
-    .map((session) => {
-      const sessionId = sessionIdOf(session)
-      const branchOf = textOf(session.branchOf)
-      if (branchOf === null) {
-        return { sessionId, branchOf: null }
-      }
-      if (!ids.has(branchOf)) {
-        throw new ReconcileMismatch(`会话 ${sessionId} 的 branchOf=${branchOf} 指向不存在的会话`)
-      }
-      return { sessionId, branchOf }
-    })
+    .map((session) => ({ sessionId: sessionIdOf(session), branchOf: branchValueOf(session) }))
     .sort(bySessionId)
   return canonicalJson(facts)
 }
@@ -294,7 +296,7 @@ export const reconcileStaged = async (
       if (actual !== expected) {
         throw new ReconcileMismatch('会话 branchOf 不一致：分支来源被改写或丢失')
       }
-      const branches = sessions.records.filter((session) => textOf(session.branchOf) !== null).length
+      const branches = sessions.records.filter((session) => branchValueOf(session) !== null).length
       return `branchOf 一致（${branches} 个分支会话）`
     }),
   )

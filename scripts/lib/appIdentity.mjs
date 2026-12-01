@@ -24,6 +24,7 @@
  *   - `allowInsecureUpdateTransport === false` 时，更新链路的清单/下载地址里不许有 `http://`；
  *   - `res/values/strings.xml` 不许再声明那四个由 `resValue` 生成的字符串（否则资源重复）。
  */
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -251,14 +252,56 @@ const collectTextFiles = (root, dir, out, depth = 0) => {
 }
 
 /**
+ * 在 git 工作树根上，只扫 git 管的文件（已跟踪 + 未跟踪但没被 .gitignore 忽略的）。
+ *
+ * 为什么：`apps/mobile/android/` 是 `expo prebuild` 的生成物（.gitignore 已忽略、永不入库），
+ * 里面的 build.gradle / AndroidManifest.xml / MainActivity.kt 天然带包名。按目录遍历会把它们当成
+ * 「又添了一份身份副本」，于是本机只要 prebuild 过一次，check:identity 就永远红。
+ * 身份一致性的对象是「仓库里的源」，被忽略的生成物不属于它。
+ *
+ * 不是 git 根（例如测试用的临时副本）就返回 null，调用方回落到原来的目录遍历，语义不变。
+ * 跳过名单（SKIP_DIR_NAMES）照样生效，避免 git 列表把被跳过的目录重新带回来。
+ */
+const gitListedTextFiles = (root) => {
+  let top
+  try {
+    const res = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: root, encoding: 'utf8' })
+    if (res.status !== 0) return null
+    top = res.stdout.trim()
+  } catch {
+    return null
+  }
+  if (path.resolve(top) !== path.resolve(root)) return null
+  const res = spawnSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
+    cwd: root,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  })
+  if (res.status !== 0) return null
+  const out = []
+  for (const rel of res.stdout.split('\0')) {
+    if (rel === '') continue
+    const parts = rel.split('/')
+    if (parts.slice(0, -1).some((part) => SKIP_DIR_NAMES.has(part))) continue
+    if (!TEXT_EXTENSIONS.has(path.extname(rel).toLowerCase())) continue
+    if (!fs.existsSync(path.join(root, rel))) continue
+    out.push(rel)
+  }
+  return out
+}
+
+/**
  * 全仓找身份字面量。允许清单外的命中 = 又添了一份副本（必须收敛回 config/appIdentity.json）。
  * @returns {{file: string, line: number, needle: string, text: string}[]}
  */
 export const scanIdentityLiterals = (root = REPO_ROOT, { needles = null } = {}) => {
   const identity = loadAppIdentity(root)
   const targets = needles ?? [...new Set([identity.applicationId, identity.namespace, ...LEGACY_APPLICATION_IDS])]
-  const files = []
-  collectTextFiles(root, '', files)
+  const files = gitListedTextFiles(root) ?? (() => {
+    const walked = []
+    collectTextFiles(root, '', walked)
+    return walked
+  })()
   const hits = []
   for (const rel of files) {
     if (IDENTITY_LITERAL_ALLOWED.some((re) => re.test(rel))) continue

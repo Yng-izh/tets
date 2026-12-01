@@ -70,10 +70,16 @@ const emptyManifest = async () => {
   return m
 }
 
-test('静态钉：DB 名与版本与 db.ts 一致（W13-01 起为 15）', () => {
-  const dbSrc = readFileSync(new URL('../../src/services/chat/db.ts', import.meta.url), 'utf8')
+test('静态钉：DB 名与版本与建库源一致（W13-01 起为 15）', () => {
+  // 建库语句已随 9d2b350 从 src/services/chat/db.ts 下沉到 IDB 仓储（db.ts 现在只是门面）。
+  // 库名也从字面量改成了常量 CHAT_DB_NAME：这里既钉常量的值，也钉 openDB 真的用了它（不只是声明了）。
+  const dbSrc = readFileSync(
+    new URL('../../packages/infrastructure/src/storage/idb/idbSessionRepository.ts', import.meta.url),
+    'utf8',
+  )
   assert.match(dbSrc, /const DB_VERSION = 15\b/)
-  assert.match(dbSrc, /openDB<ChatDB>\('chat-demo', DB_VERSION/)
+  assert.match(dbSrc, /export const CHAT_DB_NAME = 'chat-demo'/)
+  assert.match(dbSrc, /openDB<[^>]+>\(CHAT_DB_NAME, DB_VERSION/)
 })
 
 // ───────────── IDB 后端（fake-indexeddb） ─────────────

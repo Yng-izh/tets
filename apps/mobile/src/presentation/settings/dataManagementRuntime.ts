@@ -17,6 +17,10 @@
 import type { ArchiveInspection } from '@jingluo/core/history'
 import type { ArchiveEntry, ExistingTarget, ImportPlan } from '@jingluo/core/history'
 
+// 「本机已有会话」与回执计数的唯一实现：认 `SessionResult` 的 `{ ok, value }`；`ok:false` / 认不出 → 抛错。
+// 这里曾有一份只认「数组 / { sessions }」的本地副本，认不出 `value` → 已有会话恒为空 → 重复导入全被判成新增。
+import { existingTargetOf, receiptCountsOf } from '../data-protection/existingSessions.js'
+
 /** 导入方式（旧版三选：合并 / 跳过已存在 / 整包覆盖） */
 export type ImportMode = 'merge' | 'skip' | 'replace'
 
@@ -43,22 +47,16 @@ export interface DataManagementPorts {
   }
 }
 
-/** 从任意形状的会话列表里取 id（`listSessions` 的返回结构在壳里被包过一层，两种都认） */
-const sessionIdsOf = (value: unknown): readonly string[] => {
-  const rows = Array.isArray(value)
-    ? value
-    : typeof value === 'object' && value !== null && Array.isArray((value as { sessions?: unknown }).sessions)
-      ? ((value as { sessions: unknown[] }).sessions)
-      : []
-  return rows
-    .map((row) => (typeof row === 'object' && row !== null ? (row as { id?: unknown }).id : undefined))
-    .filter((id): id is string => typeof id === 'string')
-}
-
 export interface ImportOutcome {
   readonly sessions: number
   readonly attachments: number
   readonly skipped: number
+  /** 计划里 action=insert 的会话数（本机原本没有） */
+  readonly added: number
+  /** 计划里 action=merge 的会话数（本机已有、做并集） */
+  readonly merged: number
+  /** 计划里 action=replace 的会话数（本机已有、整条覆盖） */
+  readonly replaced: number
 }
 
 /** 条目 → 校验 → 计划 → 写入。任一步失败都抛错，由调用方显示原因（不吞异常）。 */
@@ -68,19 +66,21 @@ export const runArchiveImport = async (
   mode: ImportMode,
 ): Promise<ImportOutcome> => {
   const inspection = ports.history.inspect(entries)
-  const existing: ExistingTarget = {
-    sessionIds: sessionIdsOf(await ports.sessions.list()),
-    // 附件判重按「已存在同 id 且 sha256 一致」走；本机拿不到附件摘要时传空表，
-    // 结果是已存在附件按新增处理（commit 端口按 id 写入，重复写同一 id 不会产生第二份）。
-    attachments: [],
-  }
+  // 读不出本机会话（`ok:false` / 形状认不出）→ 抛错，不当成「本机没有」继续导。
+  // 附件摘要本机拿不到：按新增处理（commit 按 id 写入，重复写同一 id 不会产生第二份）。
+  const existing: ExistingTarget = await existingTargetOf(() => ports.sessions.list())
   const plan = ports.history.plan(inspection, existing, { strategy: mode })
   await ports.history.commit({ plan, document: inspection.document, originals: inspection.originals })
   const skipped = plan.sessions.filter((session) => session.action === 'skip').length
+  const replaced = plan.sessions.filter((session) => session.action === 'replace').length
+  const { added, merged } = receiptCountsOf(plan)
   return {
     sessions: inspection.document.sessions.length,
     attachments: inspection.originals.size,
     skipped,
+    added,
+    merged,
+    replaced,
   }
 }
 

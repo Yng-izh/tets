@@ -5,12 +5,13 @@
  * 本 WP 的写入范围只有 `app/index.tsx` 与 `src/presentation/chat/**`（WP-BRIEF 铁律 1）。
  * 但「testID 必须唯一、必须由 `testId()` 派生、不许内联字面量」这三条不能因为跨范围就松掉：
  *   · 全部经 ui-native 的 `testId()/itemTestId()` 生成（形状由它校验，非法直接抛）；
- *   · 用**相对路径** import ui-native 的 testIDs 实现（不是 `@jingluo/ui-native`）：
- *     仓库里没有 workspace 链接（不许 install），`@jingluo/ui-native` 只能在 tsc 的 paths 下解析，
- *     node 侧跑不了；而这张表要在用例里被加载（断言不与管理表撞号）。
+ *   · 经 `@jingluo/ui-native/testIDs` 子路径 import（Phase 5 起不再用相对路径；tsc 走 paths，
+ *     node 侧由 tests/helpers/dom-env.mjs 的 resolveWorkspacePackage 映射）。**不要**改成包根
+ *     `@jingluo/ui-native`：包根会拖进 .tsx 组件，而这张表要在用例里被加载（断言不与管理表撞号）。
  *   · 与 `TEST_IDS` 的**不撞号**由 tests/unit/w11-06 断言，不是靠自觉。
  */
-import { itemTestId, testId } from '@jingluo/ui-native'
+// 走 exports 的 `./testIDs` 子路径而不是包根：包根 re-export 了 .tsx 组件，node --test 加载这张表时会被拖进 RN 组件树。
+import { itemTestId, testId } from '@jingluo/ui-native/testIDs'
 
 export const CHAT_WORKBENCH_IDS = Object.freeze({
   /** 分支切换器整行（一行一个位置） */

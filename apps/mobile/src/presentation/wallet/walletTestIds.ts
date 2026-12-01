@@ -3,10 +3,10 @@
  *
  * 同 models 侧的理由：`packages/ui-native/src/testIDs.ts` 不在本工作包的写入范围，
  * 但「testID 唯一 / 由 `testId()/itemTestId()` 派生 / 不内联字面量」三条不能松。
- * 相对路径 import ui-native 的 testIDs 实现（不是 `@jingluo/ui-native`）：仓库没有 workspace 链接，
- * 裸包名只在 tsc 的 paths 下能解析，node 侧跑不了，而这张表要被用例加载。
+ * 经 `@jingluo/ui-native/testIDs` 子路径 import（不是包根，包根会拖进 .tsx 组件），这张表要被用例加载。
  */
-import { itemTestId, testId } from '@jingluo/ui-native'
+// 走 exports 的 `./testIDs` 子路径而不是包根：包根 re-export 了 .tsx 组件，node --test 加载这张表时会被拖进 RN 组件树。
+import { itemTestId, testId } from '@jingluo/ui-native/testIDs'
 
 export const WALLET_IDS = Object.freeze({
   screen: testId('wallet', 'screen'),

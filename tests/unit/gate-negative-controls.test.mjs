@@ -76,10 +76,13 @@ import {
  * （自动建父目录），本文件两个注入点 + 一个临时副本都够用。**别换回 cpSync**：
  * 换回去不会「报错」，会直接把这个文件打成静默硬崩。
  */
-const copyTree = (from, to) => {
+const copyTree = (from, to, { skip = () => false } = {}) => {
   if (statSync(from).isDirectory()) {
     mkdirSync(to, { recursive: true })
-    for (const entry of readdirSync(from)) copyTree(path.join(from, entry), path.join(to, entry))
+    for (const entry of readdirSync(from)) {
+      if (skip(entry)) continue
+      copyTree(path.join(from, entry), path.join(to, entry), { skip })
+    }
     return
   }
   mkdirSync(path.dirname(to), { recursive: true })
@@ -281,6 +284,12 @@ test('N3 build（rspack）：往仓库临时副本注入语法错模块 → 构�
   for (const entry of ['src', 'shared', 'config', 'scripts', 'LICENSE', 'package.json', 'rspack.config.ts', 'tsconfig.json']) {
     copyTree(path.join(ROOT, entry), path.join(dir, entry))
   }
+  // packages/ 也要拷：src/ 里很多老路径已经是一行 `export * from '../../../packages/…'` 的门面，
+  // 真源在 packages/ 下（Monorepo 下沉后）。不拷它，副本里的构建会先因门面解析不到而失败，
+  // 「正例必须通过」这条就失去了对照意义。各包自己的 node_modules / 构建产物不拷（与根 node_modules 同理）。
+  copyTree(path.join(ROOT, 'packages'), path.join(dir, 'packages'), {
+    skip: (name) => name === 'node_modules' || name === 'dist' || name === '.turbo',
+  })
   symlinkSync(path.join(ROOT, 'node_modules'), path.join(dir, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir')
 
   const entryFile = path.join(dir, 'src/main.tsx')

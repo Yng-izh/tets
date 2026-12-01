@@ -201,6 +201,7 @@ test('T9 重放幂等：同 seq 同内容写两次只有一条', async () => {
   const env = setupOutbox()
   const journal = env.open()
   const first = await journal.append(1, { text: '第一段', at: T })
+  const writesAfterFirst = env.log.length
   const second = await journal.append(1, { text: '第一段', at: T })
   assert.equal(first.kind, 'appended')
   assert.equal(second.kind, 'duplicate')
@@ -210,7 +211,14 @@ test('T9 重放幂等：同 seq 同内容写两次只有一条', async () => {
   assert.equal(replayed.length, 1)
   assert.equal(replayed[0].text, '第一段')
   // 只写了一次盘（第二次连 store.write 都没发生）：幂等不能靠「覆盖成一样的内容」来实现。
-  assert.equal(env.log.length, 1)
+  // W13-01 起每次 append 落两次写：正文 JSONL 一行 + 旁路索引（outboxIndexKey，先正文后索引）。
+  // 这里钉死第一次恰好是这两次写，第二次（重复）一次写都没有。
+  assert.deepEqual(
+    env.log.map((item) => item.key),
+    [outbox.outboxKey('m-1'), outbox.outboxIndexKey('m-1')],
+    '第一次 append：正文一行 + 索引；重复 append 不得再写任何键'
+  )
+  assert.equal(env.log.length, writesAfterFirst, '重复 append 不得产生任何 store.write')
   assert.match(env.files.get(outbox.outboxKey('m-1')), /^\{.*"kind":"stream-outbox"/)
 })
 
@@ -295,8 +303,10 @@ test('T14 同事务：主记录与 journal 清理都在注入的事务里，且�
     [
       ['messages', 1],
       [outbox.outboxKey('m-1'), 1],
+      // W13-01 旁路索引：清空 journal 后同步重写索引，也必须在同一事务内、排在主记录之后。
+      [outbox.outboxIndexKey('m-1'), 1],
     ],
-    '两次写都必须在事务内（depth=1），且主记录在前'
+    '所有写都必须在事务内（depth=1），且主记录在前'
   )
 })
 

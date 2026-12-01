@@ -63,6 +63,7 @@ import {
 import type { ThemePreference } from '../../src/presentation/settings/settingsViewModel.js'
 import type { StorageFacts } from '../../src/presentation/settings/storageMigrationStatus.js'
 import { noReadOnly, unknownStorageFacts } from '../../src/presentation/settings/storageMigrationStatus.js'
+import { sessionIdsOf } from '../../src/presentation/data-protection/existingSessions.js'
 import { MODEL_CREDENTIAL_KEY_PREFIX } from '../../src/shell/adapters/modelsDeps.js'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useShellRuntime } from '../../src/shell/providers.js'
@@ -251,12 +252,9 @@ export const useSettingsRouteModel = (openRoute: (route: SettingsExternalRoute) 
         if (sessions === undefined) {
           return
         }
-        const listed = await sessions.list()
-        if (!listed.ok) {
-          return
-        }
-        for (const summary of listed.value) {
-          await sessions.remove(summary.id)
+        // 读不出会话列表（`ok:false`）必须抛错：静默 return 会被 runDangerous 记成「已删除」，实际一条没删。
+        for (const id of sessionIdsOf(await sessions.list())) {
+          await sessions.remove(id)
         }
       },
       /**
