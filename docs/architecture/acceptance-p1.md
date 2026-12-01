@@ -132,6 +132,8 @@
 
 **遗留待办（非本次 Phase 1 阻塞）**：若要清掉存量红，需补回 `tests/adversarial/lib/zip.mjs` 与原 api 层的 `embedding.ts`（已在 `823a141` 中移除）、把 `02-交付台账/` 放回仓库外约定位置、给单测 harness 注入 `__API_ORIGIN__`，并修掉 `DataError` 的批量串扰。
 
+> **后续决定（2026-12-01）**：向量嵌入能力确认下线，**不补回** `embedding.ts`。`memory-embedding-api` 测试、`tests/domain-map.json` 里 `src/services/memory/**` 的映射、`src/services/api/providers.ts` 里无人读取的 `paths.embedding` 字段已一并删除。上表保留当时的失败归因原样。
+
 ### 文案与预期不符之处（不影响判定，供后续对齐）
 
 1. `check-mono-boundaries.mjs` 输出为「债务余额 … 其它规则 0 违例」，与任务书预期的「✓ 包边界 0 违例」字面量不同（退出码与语义一致）。

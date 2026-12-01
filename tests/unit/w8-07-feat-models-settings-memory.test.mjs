@@ -158,6 +158,27 @@ const scanCopiedConstants = (source) => {
   )
 }
 
+/**
+ * 唯一例外：`domain/protocolDetect.ts`（W13-03 协议自动适配）。
+ *
+ * 那里的 `'anthropic'` 是**线协议名**（与 `'openai-compatible'` 二选一，决定请求体格式），
+ * 不是渠道名。渠道清单（deepseek / anthropic / openai / ours 这些来源）仍只能来自目录端口；
+ * 协议判定本身就是这两个协议值的真源，没有别处可以 import（models 模块按 D06 不许 import providers.ts）。
+ *
+ * 例外是**按文件 + 按字面量**的精确放行，不是整文件豁免：
+ *   · 只抹掉 `'anthropic'` 这一个协议名，其余三种渠道名（deepseek / openai / ours）与另外两条规则照样扫；
+ *   · 只对这一个文件生效，别的文件写 `'anthropic'` 仍然命中。
+ */
+const PROTOCOL_LITERAL_EXCEPTIONS = new Map([
+  ['src/features/models/domain/protocolDetect.ts', [/['"]anthropic['"]/gu]],
+])
+
+const scanCopiedConstantsIn = (relative, source) => {
+  const exceptions = PROTOCOL_LITERAL_EXCEPTIONS.get(relative) ?? []
+  const masked = exceptions.reduce((text, pattern) => text.replace(pattern, "'__protocol__'"), source)
+  return scanCopiedConstants(masked)
+}
+
 const listTsFiles = (dir) =>
   readdirSync(dir).flatMap((name) => {
     const full = path.join(dir, name)
@@ -171,8 +192,31 @@ test('D06 features/models 里没有渠道常量副本（负向对照：违规样
   const files = listTsFiles(path.join(ROOT, 'src/features/models'))
   assert.equal(files.length > 0, true)
   for (const file of files) {
-    assert.deepEqual(scanCopiedConstants(readFileSync(file, 'utf8')), [], `${file} 出现了目录常量的副本`)
+    const relative = path.relative(ROOT, file).split(path.sep).join('/')
+    assert.deepEqual(scanCopiedConstantsIn(relative, readFileSync(file, 'utf8')), [], `${file} 出现了目录常量的副本`)
   }
+
+  // 例外条目不能虚挂：列出的文件必须存在，且确实还在用那个协议名（不用了就该删条目）
+  for (const [relative, patterns] of PROTOCOL_LITERAL_EXCEPTIONS) {
+    const source = readFileSync(path.join(ROOT, relative), 'utf8')
+    for (const pattern of patterns) {
+      assert.equal(new RegExp(pattern.source, 'u').test(source), true, `${relative} 已不再使用 ${pattern}，请删除这条例外`)
+    }
+  }
+
+  // 例外只放行协议名：同一个文件里若出现别的渠道名，必须照样报出
+  const leaked = "export const P = 'anthropic'\nconst fallback = 'deepseek'"
+  assert.equal(
+    scanCopiedConstantsIn('src/features/models/domain/protocolDetect.ts', leaked).length,
+    1,
+    '负向对照失败：例外文件里的其它渠道名没被报出（例外放得太宽）',
+  )
+  // 例外只对这一个文件：别的文件写 anthropic 必须照样命中
+  assert.equal(
+    scanCopiedConstantsIn('src/features/models/domain/other.ts', "const p = 'anthropic'").length,
+    1,
+    '负向对照失败：例外泄漏到了别的文件',
+  )
 
   // 负向对照：同一套判定喂一段故意违规的源码，必须命中
   const violating = [
