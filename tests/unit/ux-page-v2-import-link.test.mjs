@@ -68,8 +68,9 @@ test('IMPORT-2 只收 https://：http:// 被拒并给新句，https 通过', () 
 
   // 源码钉：先检查再发请求；旧的 http(s) 放行正则不得回来
   const hook = code(read(`${DP}/useProtectionArchive.ts`))
-  assert.ok(hook.indexOf('checkImportLink(url)') > 0)
-  assert.ok(hook.indexOf('checkImportLink(url)') < hook.indexOf('fetch(trimmed)'), '先检查链接再 fetch')
+  assert.ok(hook.indexOf('decideLinkSubmit(url)') > 0)
+  assert.ok(hook.indexOf('decideLinkSubmit(url)') < hook.indexOf('fetch(trimmed)'), '先检查链接再 fetch')
+  assert.match(code(read(`${DP}/noticePlacement.ts`)), /checkImportLink\(input\)/, 'decideLinkSubmit 仍然走 checkImportLink')
   assert.equal(/https\?:/.test(hook), false, '不得再放行 http://')
 })
 
@@ -101,7 +102,10 @@ test('IMPORT-3 导入回执如实：三种句子，数字来自真实导入计�
   assert.equal(COPY.confirmImportBody(3, 3), '识别到 3 个对话、3 个附件。导入后将与现有记录合并，不会覆盖当前对话。')
   // 源码钉：回执的数字来自 plan / preview，不写死
   const hook = code(read(`${DP}/useProtectionArchive.ts`))
-  assert.match(hook, /plan\.sessions\.filter\(\(session\) => session\.action === 'insert'\)\.length/)
+  assert.match(hook, /receiptCountsOf\(plan\)/, 'ZIP 回执计数来自计划')
+  const counting = code(read(`${DP}/existingSessions.ts`))
+  assert.match(counting, /plan\.sessions\.filter\(\(session\) => session\.action === 'insert'\)\.length/)
+  assert.match(counting, /plan\.sessions\.filter\(\(session\) => session\.action === 'merge'\)\.length/)
   assert.match(hook, /showNotice\('ok', COPY\.importDone\(added, merged\), true\)/)
 })
 

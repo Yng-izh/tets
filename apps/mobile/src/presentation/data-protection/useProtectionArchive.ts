@@ -32,8 +32,10 @@ import type { ArchiveInspection, ImportPlan } from '@jingluo/core/history'
 import { unzipArchive, zipArchive } from '../settings/archiveZip.js'
 import { createNativeExportCacheIo, removeImportCopy } from './exportCacheNativeIo.js'
 import { deliverExportFile, readImportCopyThenDiscard } from './exportCacheSweep.js'
+import { existingTargetOf, receiptCountsOf } from './existingSessions.js'
 import { detectImportFormat } from './importDetect.js'
-import { checkImportLink } from './linkImport.js'
+import { buildNotice, decideLinkSubmit, linkDownloadFailedNotice } from './noticePlacement.js'
+import type { PlacedNotice } from './noticePlacement.js'
 import { exportPlainArchive, PLAIN_ARCHIVE_MIME } from './plainExport.js'
 import type { PlainExportPorts } from './plainExport.js'
 import type {
@@ -183,29 +185,7 @@ const shareDeliver =
       share: (uri) => Sharing.shareAsync(uri, { mimeType, dialogTitle }),
     })
 
-/** 会话 id 列表：`listSessions` 在壳里被包过一层，数组与 `{ sessions: [...] }` 两种形状都认。 */
-const sessionIdsOf = (value: unknown): readonly string[] => {
-  const rows = Array.isArray(value)
-    ? value
-    : typeof value === 'object' && value !== null && Array.isArray((value as { sessions?: unknown }).sessions)
-      ? (value as { sessions: unknown[] }).sessions
-      : []
-  return rows
-    .map((row) => (typeof row === 'object' && row !== null ? (row as { id?: unknown }).id : undefined))
-    .filter((id): id is string => typeof id === 'string')
-}
-
-export interface ProtectionArchiveNotice {
-  readonly tone: 'ok' | 'error'
-  /** 已经是人话（经过 `toUserMessage`），可直接显示 */
-  readonly text: string
-  /** 补充一句；规格表里的句子已自带「怎么办」，通常为 null */
-  readonly hint: string | null
-  /** 这条提示属于哪一行（页面把它画在对应行的下面） */
-  readonly origin: ProtectionArchiveOrigin
-  /** 导入成功：提示旁给「去查看」（回聊天页） */
-  readonly viewChats: boolean
-}
+export type ProtectionArchiveNotice = PlacedNotice
 
 /** 动作来源：导出 / 选文件导入 / 从链接导入。 */
 export type ProtectionArchiveOrigin = 'export' | 'import' | 'link'
@@ -327,11 +307,8 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
         unpack: unzipArchive,
         sha256: async (bytes: Uint8Array) => sha256Hex(bytes),
         newSalt: selected.newSalt ?? newSalt,
-        existing: async () => ({
-          sessionIds: sessionIdsOf(await listSessions()),
-          // 本机没有「附件摘要」查询端口：附件按新增处理（commit 端口按 id upsert，不会写重复行）
-          attachments: [],
-        }),
+        // 本机已有会话的真源：features.sessions.list()（SessionResult 形状，见 existingSessions.ts）
+        existing: () => existingTargetOf(listSessions),
         now: () => Date.now(),
         // 旧加密归档（JLPK）的交付出口：主界面不再走导出，保留给折叠区与测试
         deliver: shareDeliver(PORTABLE_MIME_TYPE, '导出聊天记录'),
@@ -358,7 +335,7 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
 
   /** 一条提示 → 挂在最近动作的那一行下面 */
   const showNotice = useCallback((tone: 'ok' | 'error', text: string, viewChats = false) => {
-    setNotice({ tone, text, hint: null, origin: originRef.current, viewChats })
+    setNotice(buildNotice(originRef.current, tone, text, viewChats))
   }, [])
 
   const resetFlow = useCallback(() => {
@@ -461,7 +438,7 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
         try {
           const entries = await unzipArchive(bytes)
           const inspection = history.inspect(entries)
-          const existing = { sessionIds: sessionIdsOf(await ports.listSessions()), attachments: [] }
+          const existing = await existingTargetOf(ports.listSessions)
           const plan = history.plan(inspection, existing, { strategy: 'merge' })
           setPreviewDetail(
             `ZIP 导入预览：${String(inspection.stats.sessions)} 个会话 / ${String(inspection.stats.messages)} 条消息 / ` +
@@ -534,19 +511,20 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
         return
       }
       // 只收 https://：Android 默认禁止明文 http，放行只会得到一句含糊的「下载没有成功」
-      const checked = checkImportLink(url)
-      if (!checked.ok) {
-        showNotice('error', COPY.linkInvalid)
+      const decision = decideLinkSubmit(url)
+      if (decision.kind === 'invalid') {
+        // 提示的 origin 固定是 'link'：页面把它画在链接输入框正下方
+        setNotice(decision.notice)
         return
       }
-      const trimmed = checked.url
+      const trimmed = decision.url
       setBusyText(COPY.busyDownloading)
       void (async () => {
         try {
           const response = await fetch(trimmed)
           if (!response.ok) {
             setRawError(`download | HTTP ${String(response.status)}`)
-            showNotice('error', COPY.linkDownloadFailed)
+            setNotice(linkDownloadFailedNotice())
             return
           }
           const bytes = new Uint8Array(await response.arrayBuffer())
@@ -555,7 +533,7 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
         } catch (error) {
           console.warn(`[protection] 下载失败：${rawReasonOf(error)}`)
           setRawError(`download | ${rawReasonOf(error)}`)
-          showNotice('error', COPY.linkDownloadFailed)
+          setNotice(linkDownloadFailedNotice())
         } finally {
           setBusyText(null)
         }
@@ -669,10 +647,8 @@ export const useProtectionArchive = (options: UseProtectionArchiveOptions): Prot
     void history
       .commit({ plan, document: inspection.document, originals: inspection.originals })
       .then(() => {
-        done(
-          plan.sessions.filter((session) => session.action === 'insert').length,
-          plan.sessions.filter((session) => session.action === 'merge').length,
-        )
+        const counts = receiptCountsOf(plan)
+        done(counts.added, counts.merged)
       })
       .catch((error: unknown) => {
         // 提交是单个事务：抛错 = 已整体回滚

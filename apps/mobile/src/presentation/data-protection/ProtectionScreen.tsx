@@ -17,7 +17,7 @@
  */
 import type { ReactNode } from 'react'
 import { useState } from 'react'
-import { Pressable, ScrollView, StyleSheet, Text as RNText, TextInput, View } from 'react-native'
+import { Keyboard, Pressable, ScrollView, StyleSheet, Text as RNText, TextInput, View } from 'react-native'
 
 import { AppText, Modal, contentColumnStyle, pickTokens, testId, useTokens } from '@jingluo/ui-native'
 import type { TextTone } from '@jingluo/ui-native'
@@ -25,6 +25,7 @@ import type { TextTone } from '@jingluo/ui-native'
 import { SETTINGS_PAGE_PADDING_H, SettingsGroup, SettingsRow } from '../settings/SettingsScreen.js'
 import type { DiagnosticsPanelProps } from './DiagnosticsPanel.js'
 import { DiagnosticsPanel } from './DiagnosticsPanel.js'
+import { noticeShownAt } from './noticePlacement.js'
 import type { StorageCardView } from './storageCardView.js'
 import { COPY } from './userMessages.js'
 
@@ -111,8 +112,8 @@ export function ProtectionScreen(props: ProtectionScreenProps) {
   const busyOn = (origin: TransferView['origin']): string | null =>
     transferBusy && transfer.origin === origin ? transfer.busyText : null
   const noticeFor = (origin: TransferView['origin']): ReactNode => {
-    const notice = transfer.notice
-    if (notice === null || notice.origin !== origin) {
+    const notice = noticeShownAt(transfer.notice, origin)
+    if (notice === null) {
       return null
     }
     return (
@@ -205,12 +206,23 @@ export function ProtectionScreen(props: ProtectionScreenProps) {
               keyboardType="url"
               style={[styles.input, { color: tokens.color.text, borderColor: tokens.color.border }]}
             />
+            {/* 链接区的提示（https:// 校验失败 / 下载失败 / 成功 + 去查看）就画在输入框正下方、提交行之上：
+                同一张卡片里，软键盘收起后与输入框同屏，不会落到卡片外面被键盘盖住 */}
+            {noticeFor('link')}
             <SettingsRow
               testID={testId('dataProtection', 'uxLinkSubmit')}
               label={COPY.linkImportSubmit}
               chevron
               dividerBefore
-              {...(importEnabled && linkUrl.trim() !== '' ? { onPress: () => props.onImportFromLink(linkUrl) } : {})}
+              {...(importEnabled
+                ? {
+                    onPress: () => {
+                      // 先收键盘，提示才不会被盖住；空链接也照常提交，由 hook 给出「请使用以 https:// 开头的链接」
+                      Keyboard.dismiss()
+                      props.onImportFromLink(linkUrl)
+                    },
+                  }
+                : {})}
             />
           </>
         ) : null}
@@ -221,8 +233,10 @@ export function ProtectionScreen(props: ProtectionScreenProps) {
             {COPY.linkImportNote}
           </AppText>
         </View>
-      ) : null}
-      {noticeFor('link')}
+      ) : (
+        // 输入区收起时（比如导入成功后用户收起了它）提示仍要看得见：回退到卡片下面
+        noticeFor('link')
+      )}
       <Gap />
 
       {/* 存储：「已使用 X」是右侧值行，不可点；读不到时显示说明，不显示 0 */}
